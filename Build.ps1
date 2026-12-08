@@ -14,6 +14,7 @@ if (-not $outputRoot.StartsWith($buildRoot + [IO.Path]::DirectorySeparatorChar, 
 }
 $originalPath = $env:PATH
 $originalCargoTarget = $env:CARGO_TARGET_DIR
+$originalRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 
 if (-not (Test-Path -LiteralPath (Join-Path $cargoBin 'cargo.exe') -PathType Leaf)) {
     throw 'Rust Cargo was not found in the current user .cargo\bin directory.'
@@ -27,6 +28,15 @@ try {
     $env:PATH = $cargoBin + [IO.Path]::PathSeparator + $originalPath
     # Keep the expected output path even when another project set CARGO_TARGET_DIR.
     $env:CARGO_TARGET_DIR = $targetRoot
+    # Rust keeps the source paths of libraries in the program for its error messages. Those sources lie
+    # in the user folder, so its name would ship in every build: the flag writes that folder as ~.
+    # The encoded form keeps a user folder with spaces in one flag.
+    $flagSeparator = [string][char]0x1f
+    $rustFlags = if ($originalRustFlags) { $originalRustFlags -split $flagSeparator }
+        elseif ($env:RUSTFLAGS) { $env:RUSTFLAGS.Trim() -split '\s+' }
+        else { @() }
+    $userProfile = [Environment]::GetFolderPath('UserProfile')
+    $env:CARGO_ENCODED_RUSTFLAGS = (@($rustFlags) + "--remap-path-prefix=$userProfile=~") -join $flagSeparator
     $npmCommand = (Get-Command npm.cmd -ErrorAction Stop).Source
 
     if (-not (Test-Path -LiteralPath (Join-Path $buildRoot 'node_modules') -PathType Container)) {
@@ -83,5 +93,6 @@ try {
 } finally {
     $env:PATH = $originalPath
     $env:CARGO_TARGET_DIR = $originalCargoTarget
+    $env:CARGO_ENCODED_RUSTFLAGS = $originalRustFlags
     Pop-Location
 }
