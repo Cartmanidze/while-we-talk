@@ -59,6 +59,7 @@ fn catalog(
     Ok(DeviceCatalog {
         microphones,
         loopbacks,
+        ..Default::default()
     })
 }
 
@@ -222,12 +223,13 @@ mod tests {
             Path::new(&python),
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/whisper_worker.py"),
             Path::new(""),
+            "auto",
         )
         .unwrap();
         whisper.warmup().unwrap();
         let mut session = start_capture(
-            Some("wwt_test_mic".into()),
-            Some("wwt_test_output.monitor".into()),
+            Some(Endpoint::Fixed("wwt_test_mic".into())),
+            Some(Endpoint::Fixed("wwt_test_output.monitor".into())),
         )
         .unwrap();
         let playback = thread::spawn(move || {
@@ -268,7 +270,9 @@ mod tests {
         session.join().unwrap();
         playback.join().unwrap();
         for segment in captured.into_iter().flatten() {
-            let result = whisper.transcribe(&segment.samples).unwrap();
+            let result = whisper
+                .transcribe(&segment.samples, "", crate::core::SpeechLanguage::Ru)
+                .unwrap();
             println!(
                 "{:?}: {} ({:.2}s)",
                 segment.source, result.text, result.seconds

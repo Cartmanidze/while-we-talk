@@ -1,5 +1,7 @@
 import { Icon } from './icons';
 import { ModelPicker } from './model-picker';
+import { TranslationModelPicker } from './translation-model-picker';
+import { translationModelKey } from './room-helpers';
 import { connectionPhase, providerNames } from './provider-connection';
 import { providerReady } from './ui-state';
 import type { AppState, ProviderId, RunCommand, Settings } from './types';
@@ -52,6 +54,7 @@ export function ConnectionCard({ id, state, connected, pending, run, onChange }:
     {id === 'antigravity' && <p className="connection-budget-note">While We Talk запрашивает ответы без дополнительных кредитов Antigravity.</p>}
     <div className="connection-model-area"><ModelPicker id={`connection-model-${id}`} label={`Модель ${name}`} providerId={id} provider={provider} locked={modelLocked} run={run} />
       <p className="connection-small">{provider.models.length ? `Моделей в каталоге: ${provider.models.length}` : 'Список моделей появится после проверки входа.'}{provider.catalogSource ? ` · ${provider.catalogSource}` : ''}</p>
+      <TranslationModelPicker id={`connection-translation-model-${id}`} providerId={id} provider={provider} selected={state.settings[translationModelKey(id)] ?? null} locked={modelLocked || commandPending(pending, 'select_translation_model', id)} run={run} />
       <button className={`button ${selected ? 'button-secondary' : 'button-primary'}`} type="button" aria-pressed={selected} disabled={locked || !ready || selected || pending.has('update_settings')} onClick={() => onChange({ ...state.settings, provider: id })}>{selected ? 'Выбран для ответов' : 'Выбрать для ответов'}</button>
     </div>
   </section>;

@@ -21,6 +21,12 @@ test('a menu request pending before the initial state opens settings without oth
   expect(data.calls).toEqual([]);
 });
 
+test('the settings name the keys for a screenshot', async ({ page }) => {
+  await load(page); await createRoom(page);
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await expect(controls(page).getByRole('group', { name: 'Горячие клавиши' })).toContainText('Ctrl+Alt+S Снимок экрана');
+});
+
 test('each menu request opens once, while a later request reopens the closed menu', async ({ page }) => {
   await load(page); await createRoom(page);
   await page.evaluate(() => window.__SOBESEDNIK_TEST__.hotkeyMenu());
@@ -37,8 +43,8 @@ test('each menu request opens once, while a later request reopens the closed men
 test('a global menu request replaces the advanced settings dialog', async ({ page }) => {
   await load(page); await createRoom(page);
   await page.getByRole('button', { name: 'Настройки', exact: true }).click();
-  await controls(page).getByRole('button', { name: 'Пути к программам', exact: true }).click();
-  const advanced = page.getByRole('dialog', { name: 'Пути к программам', exact: true });
+  await controls(page).getByRole('button', { name: 'Программы и распознавание', exact: true }).click();
+  const advanced = page.getByRole('dialog', { name: 'Программы и распознавание', exact: true });
   await expect(advanced).toBeVisible();
   await page.evaluate(() => window.__SOBESEDNIK_TEST__.hotkeyMenu());
   await expect(advanced).not.toBeVisible();

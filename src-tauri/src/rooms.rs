@@ -1,4 +1,4 @@
-use crate::core::{AnswerState, TranscriptEntry};
+use crate::core::{AnswerState, RoomPrep, SpeechLanguage, TranscriptEntry, SCREENSHOT_TEXT, UNRELIABLE_MARK};
 use serde::{Deserialize, Serialize};
 use std::{fs::{self, File, OpenOptions}, io::{ErrorKind, Write}, path::{Path, PathBuf}, sync::Mutex};
 use rand::{rngs::OsRng, RngCore};
@@ -21,6 +21,18 @@ pub struct Room {
     pub summary_through: usize,
     pub memory: String,
     pub memory_through: usize,
+    /// A model has seen the screenshots among this many first entries.
+    #[serde(default)]
+    pub screenshots_through: usize,
+    /// The language speech in this room is decoded in.
+    #[serde(default)]
+    pub language: SpeechLanguage,
+    /// New phrases of speech wait for a translation into the other language.
+    #[serde(default)]
+    pub translate: bool,
+    /// What the user wrote for the model: the room's goal, context and how to answer.
+    #[serde(default)]
+    pub prep: RoomPrep,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -78,8 +90,16 @@ impl Room {
         if title.is_empty() || title.chars().count() > 120 { return Err("Название должно содержать от 1 до 120 символов".into()); }
         self.title = title; self.title_manual = true; self.updated_at = now(); Ok(())
     }
-    pub fn markdown(&self) -> String {
-        let mut result = format!("# {}\n\nСоздана: {}  \nОбновлена: {}\n", self.title, self.created_at, self.updated_at);
+    /// The screenshots no model has seen yet: their places in the history and their pictures.
+    pub fn unseen_screenshots(&self) -> Vec<(usize, &str)> {
+        self.entries.iter().enumerate().skip(self.screenshots_through)
+            .filter_map(|(index, entry)| entry.image.as_deref().map(|name| (index, name))).collect()
+    }
+    /// The room as text for copying, with the times of this computer.
+    pub fn markdown(&self) -> String { self.markdown_in(&chrono::Local) }
+    fn markdown_in<Tz: chrono::TimeZone>(&self, zone: &Tz) -> String {
+        let moment = |at: &str| local_time(at, zone).map_or_else(|| at.to_string(), |time| format!("{}, {}", day_label(&time), clock_label(&time)));
+        let mut result = format!("# {}\n\nСоздана: {}  \nОбновлена: {}\n", self.title, moment(&self.created_at), moment(&self.updated_at));
         if !self.summary.trim().is_empty() {
             result.push_str("\n## Краткие итоги\n\n");
             result.push_str(&self.summary);
@@ -88,9 +108,30 @@ impl Room {
         }
         result.push_str("\n## Полная история\n");
         if self.entries.is_empty() { result.push_str("\n_История пока пуста._\n"); }
+        // The history reads as it does on screen: a line for each day, and phrases that follow each other
+        // from one source under one heading. A model answer and a screenshot always have a heading of their own.
+        // The text has no room for the picture of a screenshot: its heading alone marks where it was taken.
+        let mut day = None;
+        let mut previous: Option<(&str, Option<i64>)> = None;
         for entry in &self.entries {
-            let label = match entry.source.as_str() { "microphone" => "Микрофон", "system" => "Системный звук", "assistant" => "Ответ", _ => "Реплика" };
-            result.push_str(&format!("\n### {label} · {}\n\n{}\n", entry.at, entry.text));
+            let screenshot = entry.source == "screenshot";
+            let label = match entry.source.as_str() { "microphone" => "Микрофон", "system" => "Звук компьютера", "assistant" => "Ответ модели", "screenshot" => SCREENSHOT_TEXT, _ => "Заметка" };
+            let time = local_time(&entry.at, zone);
+            let at = time.as_ref().map(chrono::DateTime::timestamp_millis);
+            let mut heading = entry.source == "assistant" || screenshot || match previous {
+                Some((source, Some(before))) => source != entry.source || at.is_none_or(|at| at - before >= BLOCK_PAUSE_MS || at.div_euclid(TIME_MARK_MS) != before.div_euclid(TIME_MARK_MS)),
+                _ => true,
+            };
+            if let Some(time) = &time {
+                if day != Some(time.date_naive()) {
+                    day = Some(time.date_naive()); heading = true;
+                    result.push_str(&format!("\n### {}\n", day_label(time)));
+                }
+            }
+            if heading { result.push_str(&format!("\n#### {label} · {}\n", time.as_ref().map_or_else(|| entry.at.clone(), clock_label))); }
+            if !screenshot { result.push_str(&format!("\n{}\n", entry.text)); }
+            if let Some(translation) = &entry.translation { result.push_str(&format!("\n_Перевод:_ {translation}\n")); }
+            previous = Some((entry.source.as_str(), at));
         }
         if !self.answer.text.trim().is_empty() && !self.entries.iter().any(|entry|entry.source=="assistant" && entry.text==self.answer.text) {
             result.push_str(if self.answer.streaming { "\n## Незавершённый ответ\n\n" } else { "\n## Последний ответ\n\n" });
@@ -102,6 +143,24 @@ impl Room {
 
 fn now() -> String { chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true) }
 
+/// A pause after which the same source starts a new block: the same as in the history on screen.
+const BLOCK_PAUSE_MS: i64 = 120_000;
+/// Long speech repeats its time on this grid of the clock. The window uses the same grid.
+const TIME_MARK_MS: i64 = 300_000;
+const MONTHS: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
+
+fn local_time<Tz: chrono::TimeZone>(at: &str, zone: &Tz) -> Option<chrono::DateTime<Tz>> {
+    chrono::DateTime::parse_from_rfc3339(at).ok().map(|time| time.with_timezone(zone))
+}
+fn day_label<Tz: chrono::TimeZone>(time: &chrono::DateTime<Tz>) -> String {
+    use chrono::Datelike;
+    format!("{} {} {} г.", time.day(), MONTHS[time.month0() as usize], time.year())
+}
+fn clock_label<Tz: chrono::TimeZone>(time: &chrono::DateTime<Tz>) -> String {
+    use chrono::Timelike;
+    format!("{:02}:{:02}", time.hour(), time.minute())
+}
+
 fn random_id() -> Result<String,String> {
     let mut bytes = [0u8;16];
     OsRng.try_fill_bytes(&mut bytes).map_err(|_| "Не удалось создать безопасный идентификатор комнаты")?;
@@ -109,9 +168,13 @@ fn random_id() -> Result<String,String> {
 }
 
 pub(crate) fn valid_id(id:&str) -> bool { id.len()==32 && id.bytes().all(|b|b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
+/// Screenshots get random names, so a name from a room file cannot point outside its folder.
+fn valid_screenshot_name(name:&str) -> bool { name.strip_suffix(".png").is_some_and(valid_id) }
+/// A screenshot is at most 1920 pixels wide: even without compression it is far below this size.
+const MAX_SCREENSHOT_BYTES:u64 = 32*1024*1024;
 
 fn topic_title(text:&str) -> Option<String> {
-    let text = text.trim().strip_prefix("[Возможен пропуск речи]").unwrap_or(text.trim());
+    let text = text.trim().strip_prefix(UNRELIABLE_MARK).unwrap_or(text.trim());
     let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let normalized: String = compact.to_lowercase().chars().map(|ch|if ch.is_alphanumeric(){ch}else{' '}).collect();
     let words: Vec<_> = normalized.split_whitespace().collect();
@@ -141,10 +204,15 @@ fn validate_room(room:&Room) -> Result<(),String> {
     if (room.summary_through > 0 && room.summary.trim().is_empty()) || (room.memory_through > 0 && room.memory.trim().is_empty()) {
         return Err("Для отмеченной истории отсутствуют итоги или память".into());
     }
+    if room.screenshots_through > room.entries.len() {
+        return Err("Отметка показанных снимков ссылается на отсутствующую историю".into());
+    }
     for entry in &room.entries {
-        if !["microphone", "system", "user", "assistant"].contains(&entry.source.as_str()) {
+        if !["microphone", "system", "user", "assistant", "screenshot"].contains(&entry.source.as_str()) {
             return Err("В истории комнаты указан неизвестный источник реплики".into());
         }
+        let picture_fits = match &entry.image { Some(name) => entry.source == "screenshot" && valid_screenshot_name(name), None => entry.source != "screenshot" };
+        if !picture_fits { return Err("В истории комнаты указан неверный снимок экрана".into()); }
         if chrono::DateTime::parse_from_rfc3339(&entry.at).is_err() {
             return Err("В истории комнаты указана некорректная дата реплики".into());
         }
@@ -309,7 +377,9 @@ impl RoomStore {
         }
         Ok((ids.into_iter().collect(),issues))
     }
-    pub fn create(&self) -> Result<Room,String> {
+    pub fn create(&self) -> Result<Room,String> { self.create_with(RoomPrep::default(),SpeechLanguage::Ru) }
+    /// A new empty room that starts with this preparation and speech language.
+    pub fn create_with(&self,prep:RoomPrep,language:SpeechLanguage) -> Result<Room,String> {
         let _guard=self.access.lock().map_err(|_| "Хранилище комнат требует перезапуска после ошибки")?;
         for _ in 0..10 {
             let id=random_id()?;
@@ -318,7 +388,9 @@ impl RoomStore {
             let created=now();
             let room=Room { id,title:"Новая комната".into(),title_manual:false,pinned:false,
                 created_at:created.clone(),updated_at:created,entries:vec![],answer:AnswerState::default(),
-                summary:String::new(),summary_through:0,memory:String::new(),memory_through:0 };
+                summary:String::new(),summary_through:0,memory:String::new(),memory_through:0,screenshots_through:0,
+                // A new room never spends the subscription on translation until asked to.
+                language,translate:false,prep };
             self.write_room(&room)?; return Ok(room);
         }
         Err("Не удалось подобрать уникальный идентификатор комнаты".into())
@@ -330,6 +402,41 @@ impl RoomStore {
     pub fn save(&self,room:&Room) -> Result<(),String> {
         let _guard=self.access.lock().map_err(|_| "Хранилище комнат требует перезапуска после ошибки")?;
         self.write_room(room)
+    }
+    /// The screenshots of a room live in `screenshots/<room id>/`, a PNG file each.
+    fn screenshot_folder(&self,id:&str,create:bool)->Result<PathBuf,String> {
+        if !valid_id(id) { return Err("Некорректный идентификатор комнаты".into()); }
+        let mut folder=self.root.clone();
+        for part in ["screenshots",id] {
+            folder.push(part);
+            if create {
+                match fs::create_dir(&folder) { Ok(())=>{},Err(error) if error.kind()==ErrorKind::AlreadyExists=>{},Err(_)=>return Err(format!("Не удалось создать папку снимков: {}",folder.display())) }
+            }
+            let metadata=fs::symlink_metadata(&folder).map_err(|_|format!("Не найдена папка снимков: {}",folder.display()))?;
+            if !metadata.is_dir()||is_link(&metadata) { return Err(format!("Папка снимков должна быть обычной папкой: {}",folder.display())); }
+        }
+        Ok(folder)
+    }
+    /// Saves the picture of a new screenshot and returns its name.
+    pub fn save_screenshot(&self,id:&str,png:&[u8])->Result<String,String> {
+        let _guard=self.access.lock().map_err(|_| "Хранилище комнат требует перезапуска после ошибки")?;
+        if png.len() as u64>MAX_SCREENSHOT_BYTES { return Err("Снимок экрана слишком большой".into()); }
+        let folder=self.screenshot_folder(id,true)?;
+        for _ in 0..10 {
+            let name=format!("{}.png",random_id()?);
+            let path=folder.join(&name);
+            if file_exists(&path)? { continue; }
+            atomic_write(&path,png)?;
+            return Ok(name);
+        }
+        Err("Не удалось подобрать имя для снимка экрана".into())
+    }
+    pub fn read_screenshot(&self,id:&str,name:&str)->Result<Vec<u8>,String> {
+        if !valid_screenshot_name(name) { return Err("Некорректное имя снимка экрана".into()); }
+        let path=self.screenshot_folder(id,false)?.join(name);
+        let metadata=fs::symlink_metadata(&path).map_err(|_|format!("Снимок экрана не найден: {}",path.display()))?;
+        if !metadata.is_file()||is_link(&metadata)||metadata.len()>MAX_SCREENSHOT_BYTES { return Err(format!("Некорректный файл снимка экрана: {}",path.display())); }
+        fs::read(&path).map_err(|_|format!("Не удалось прочитать снимок экрана: {}",path.display()))
     }
     /// Returns matches in healthy rooms; callers must display file issues from list_available().
     pub fn search(&self,query:&str)->Result<Vec<RoomSearchHit>,String> {
@@ -518,6 +625,7 @@ mod tests {
     }
     impl Drop for TestDirectory {
         fn drop(&mut self) {
+            let _=fs::remove_dir_all(self.0.join("screenshots"));
             if let Ok(entries)=fs::read_dir(&self.0) {
                 for entry in entries.flatten() {
                     if entry.file_name()=="trash"&&entry.file_type().is_ok_and(|kind|kind.is_dir()) {
@@ -529,7 +637,7 @@ mod tests {
             let _=fs::remove_dir(&self.0);
         }
     }
-    fn entry(id:usize,text:&str)->TranscriptEntry { TranscriptEntry{id:id.to_string(),source:"microphone".into(),text:text.into(),at:"2026-11-16T00:00:00Z".into()} }
+    fn entry(id:usize,text:&str)->TranscriptEntry { TranscriptEntry{id:id.to_string(),source:"microphone".into(),text:text.into(),at:"2026-11-16T00:00:00Z".into(),..Default::default()} }
     #[test]
     fn trash_survives_restart_and_preserves_full_primary_and_backup() {
         let dir=TestDirectory::new();let id;let primary;let backup;
@@ -661,6 +769,212 @@ mod tests {
         assert_eq!(room.memory,"Рабочая память");assert_eq!(room.summary_through,70);assert_eq!(room.answer.text,"Последний ответ");
         assert!(room.info().summary_stale);
         let markdown=room.markdown();assert!(markdown.contains("номер 0")&&markdown.contains("номер 74")&&markdown.contains("Итоги разговора")&&markdown.contains("Последний ответ"));
+    }
+    fn said(id: usize, source: &str, at: &str, text: &str) -> TranscriptEntry {
+        TranscriptEntry { id: id.to_string(), source: source.into(), text: text.into(), at: at.into(), ..Default::default() }
+    }
+    fn shot(id: usize, at: &str) -> TranscriptEntry {
+        TranscriptEntry { image: Some(format!("{}.png", "a".repeat(32))), ..said(id, "screenshot", at, "Снимок экрана") }
+    }
+    #[test]
+    fn a_screenshot_is_kept_next_to_its_room_and_read_back() {
+        let dir = TestDirectory::new(); let store = RoomStore::open(dir.0.clone()).unwrap(); let room = store.create().unwrap();
+        let name = store.save_screenshot(&room.id, b"\x89PNG first").unwrap();
+        assert!(dir.0.join("screenshots").join(&room.id).join(&name).is_file());
+        assert_eq!(store.read_screenshot(&room.id, &name).unwrap(), b"\x89PNG first");
+        assert_ne!(store.save_screenshot(&room.id, b"\x89PNG second").unwrap(), name);
+        // The folder with pictures is not a room: the list stays whole and reports no damage.
+        let (rooms, issues) = store.list_available().unwrap();
+        assert_eq!((rooms.len(), issues.len()), (1, 0));
+        let (upper, jpeg) = (format!("{}.png", "A".repeat(32)), format!("{}.jpg", "a".repeat(32)));
+        for name in ["../settings.json", "..\\x.png", "x.png", "", upper.as_str(), jpeg.as_str()] {
+            assert!(store.read_screenshot(&room.id, name).is_err(), "{name}");
+        }
+        assert!(store.read_screenshot(&room.id, &format!("{}.png", "b".repeat(32))).is_err());
+        assert!(store.save_screenshot("../escape", b"x").is_err());
+        assert!(store.read_screenshot("../escape", &name).is_err());
+    }
+    #[test]
+    fn screenshots_in_the_history_are_checked_like_other_entries() {
+        let dir = TestDirectory::new(); let store = RoomStore::open(dir.0.clone()).unwrap(); let mut room = store.create().unwrap();
+        room.entries = vec![said(1, "user", "2026-12-05T10:00:00Z", "Что на экране?"), shot(2, "2026-12-05T10:00:05Z")];
+        room.screenshots_through = 1;
+        store.save(&room).unwrap();
+        let saved = store.load(&room.id).unwrap();
+        assert_eq!((saved.entries[1].image.clone(), saved.screenshots_through), (room.entries[1].image.clone(), 1));
+        // A screenshot needs its picture, a picture belongs only to a screenshot,
+        // and the mark of what the model has seen stays inside the history.
+        let mut without = shot(2, "2026-12-05T10:00:05Z"); without.image = None;
+        let mut note = said(2, "user", "2026-12-05T10:00:05Z", "Заметка"); note.image = shot(2, "").image;
+        let mut escape = shot(2, "2026-12-05T10:00:05Z"); escape.image = Some("../../settings.json".into());
+        for entry in [without, note, escape] {
+            let mut broken = room.clone(); broken.entries[1] = entry;
+            assert!(store.save(&broken).is_err());
+        }
+        let mut broken = room.clone(); broken.screenshots_through = 3;
+        assert!(store.save(&broken).is_err());
+        // Rooms saved before screenshots existed open as rooms where the model has seen nothing.
+        let mut old = serde_json::to_value(&room).unwrap();
+        old.as_object_mut().unwrap().remove("screenshotsThrough");
+        assert_eq!(serde_json::from_value::<Room>(old).unwrap().screenshots_through, 0);
+    }
+    #[test]
+    fn the_export_marks_a_screenshot_without_the_picture() {
+        let dir = TestDirectory::new(); let store = RoomStore::open(dir.0.clone()).unwrap(); let mut room = store.create().unwrap();
+        room.entries = vec![
+            said(1, "user", "2026-12-04T13:16:04.000Z", "Посмотри на задачу."),
+            shot(2, "2026-12-04T13:16:20.000Z"), shot(3, "2026-12-04T13:16:30.000Z"),
+            said(4, "user", "2026-12-04T13:16:40.000Z", "Как её решить?"),
+        ];
+        assert_eq!(exported_history(&room, &omsk()), ["",
+            "### 4 декабря 2026 г.", "",
+            "#### Заметка · 19:16", "", "Посмотри на задачу.", "",
+            "#### Снимок экрана · 19:16", "",
+            "#### Снимок экрана · 19:16", "",
+            "#### Заметка · 19:16", "", "Как её решить?", ""].join("\n"));
+    }
+    #[test]
+    fn a_translation_is_copied_under_its_phrase() {
+        let dir = TestDirectory::new(); let store = RoomStore::open(dir.0.clone()).unwrap(); let mut room = store.create().unwrap();
+        let mut hello = said(1, "system", "2026-12-04T13:16:04.000Z", "Hello");
+        hello.translation = Some("Привет".into());
+        room.entries = vec![hello, said(2, "system", "2026-12-04T13:16:12.000Z", "Bye")];
+        assert_eq!(exported_history(&room, &omsk()), ["",
+            "### 4 декабря 2026 г.", "",
+            "#### Звук компьютера · 19:16", "", "Hello", "", "_Перевод:_ Привет", "", "Bye", ""].join("\n"));
+    }
+    #[test]
+    fn a_room_file_from_before_languages_opens_in_russian_without_translation() {
+        let old = r#"{"id":"0123456789abcdef0123456789abcdef","title":"Урок","titleManual":false,"pinned":false,
+            "createdAt":"2026-12-05T10:00:00Z","updatedAt":"2026-12-05T10:00:00Z",
+            "entries":[{"id":"1","source":"system","text":"Hello","at":"2026-12-05T10:00:00Z"}],
+            "answer":{"text":"","model":null,"streaming":false,"firstTokenMs":null,"totalMs":null},
+            "summary":"","summaryThrough":0,"memory":"","memoryThrough":0}"#;
+        let room: Room = serde_json::from_str(old).unwrap();
+        assert_eq!((room.language, room.translate), (SpeechLanguage::Ru, false));
+        assert_eq!((room.entries[0].language.clone(), room.entries[0].translation.clone(), room.entries[0].awaiting_translation), (None, None, false));
+        assert_eq!(room.prep, RoomPrep::default());
+    }
+    #[test]
+    fn new_rooms_start_in_russian_without_translation() {
+        let dir = TestDirectory::new(); let store = RoomStore::open(dir.0.clone()).unwrap();
+        let room = store.create().unwrap();
+        assert_eq!((room.language, room.translate), (SpeechLanguage::Ru, false));
+        let saved = store.load(&room.id).unwrap();
+        assert_eq!((saved.language, saved.translate), (SpeechLanguage::Ru, false));
+        assert_eq!(saved.prep, RoomPrep::default());
+    }
+    #[test]
+    fn a_room_made_with_a_preparation_keeps_it_and_the_language_in_its_file() {
+        let dir = TestDirectory::new();
+        let prep = RoomPrep { goal: "Собеседование".into(), context: "Резюме: пять лет на Rust".into(), answer_style: "Коротко".into() };
+        let id = {
+            let store = RoomStore::open(dir.0.clone()).unwrap();
+            let room = store.create_with(prep.clone(), SpeechLanguage::En).unwrap();
+            assert_eq!((room.prep.clone(), room.language, room.translate), (prep.clone(), SpeechLanguage::En, false));
+            assert!(room.entries.is_empty() && room.summary.is_empty() && room.memory.is_empty() && !room.pinned);
+            assert_eq!(room.title, "Новая комната");
+            room.id
+        };
+        let raw: serde_json::Value = serde_json::from_slice(&fs::read(dir.0.join(format!("{id}.json"))).unwrap()).unwrap();
+        assert_eq!(raw["prep"]["answerStyle"], "Коротко");
+        let reopened = RoomStore::open(dir.0.clone()).unwrap().load(&id).unwrap();
+        assert_eq!((reopened.prep, reopened.language), (prep, SpeechLanguage::En));
+    }
+    #[test]
+    fn entries_without_translation_keep_their_file_form() {
+        let value = serde_json::to_value(said(1, "system", "2026-12-05T10:00:00Z", "Hello")).unwrap();
+        for key in ["language", "translation", "awaitingTranslation"] {
+            assert!(!value.as_object().unwrap().contains_key(key), "{key}");
+        }
+        let mut waiting = said(2, "system", "2026-12-05T10:00:00Z", "Hello");
+        waiting.language = Some("en".into()); waiting.awaiting_translation = true;
+        let value = serde_json::to_value(&waiting).unwrap();
+        assert_eq!((value["language"].as_str(), value["awaitingTranslation"].as_bool()), (Some("en"), Some(true)));
+    }
+    /// The zone of the tests: six hours ahead of the times stored in a room.
+    fn omsk() -> chrono::FixedOffset { chrono::FixedOffset::east_opt(6 * 3600).unwrap() }
+    fn exported_history(room: &Room, zone: &impl chrono::TimeZone) -> String {
+        room.markdown_in(zone).split_once("## Полная история\n").expect("the history section").1.to_string()
+    }
+    #[test]
+    fn the_exported_history_reads_in_blocks_with_local_time_like_the_window() {
+        let dir = TestDirectory::new(); let store = RoomStore::open(dir.0.clone()).unwrap(); let mut room = store.create().unwrap();
+        room.entries = vec![
+            said(1, "system", "2026-12-04T13:16:04.000Z", "Первая фраза собеседника."),
+            said(2, "system", "2026-12-04T13:16:12.000Z", "Вторая фраза собеседника."),
+            said(3, "microphone", "2026-12-04T13:16:30.000Z", "Мой ответ."),
+            said(4, "microphone", "2026-12-04T13:19:00.000Z", "Моя фраза после долгой паузы."),
+            said(5, "assistant", "2026-12-04T13:19:30.000Z", "Ответ первый."),
+            said(6, "assistant", "2026-12-04T13:19:40.000Z", "Ответ второй."),
+            said(7, "user", "2026-12-04T13:19:50.000Z", "Спросить про сроки."),
+        ];
+        assert_eq!(exported_history(&room, &omsk()), ["",
+            "### 4 декабря 2026 г.", "",
+            "#### Звук компьютера · 19:16", "", "Первая фраза собеседника.", "", "Вторая фраза собеседника.", "",
+            "#### Микрофон · 19:16", "", "Мой ответ.", "",
+            "#### Микрофон · 19:19", "", "Моя фраза после долгой паузы.", "",
+            "#### Ответ модели · 19:19", "", "Ответ первый.", "",
+            "#### Ответ модели · 19:19", "", "Ответ второй.", "",
+            "#### Заметка · 19:19", "", "Спросить про сроки.", ""].join("\n"));
+    }
+    #[test]
+    fn a_day_in_the_export_changes_at_local_midnight() {
+        let dir = TestDirectory::new(); let store = RoomStore::open(dir.0.clone()).unwrap(); let mut room = store.create().unwrap();
+        room.entries = vec![
+            said(1, "system", "2026-12-04T17:59:30.000Z", "Перед полуночью."),
+            said(2, "system", "2026-12-04T18:00:10.000Z", "После полуночи."),
+        ];
+        assert_eq!(exported_history(&room, &omsk()), ["",
+            "### 4 декабря 2026 г.", "", "#### Звук компьютера · 23:59", "", "Перед полуночью.", "",
+            "### 5 декабря 2026 г.", "", "#### Звук компьютера · 00:00", "", "После полуночи.", ""].join("\n"));
+        // The same moments where the day has not changed yet: one date line.
+        assert_eq!(exported_history(&room, &chrono::Utc).matches("\n### ").count(), 1);
+    }
+    #[test]
+    fn the_first_phrase_after_a_date_line_always_says_who_speaks() {
+        let dir = TestDirectory::new(); let store = RoomStore::open(dir.0.clone()).unwrap(); let mut room = store.create().unwrap();
+        // Midnight of this zone falls inside a five-minute step, so nothing but the new day asks for a heading.
+        let zone = chrono::FixedOffset::east_opt(6 * 3600 + 150).unwrap();
+        room.entries = vec![
+            said(1, "system", "2026-12-04T17:57:00.000Z", "Перед полуночью."),
+            said(2, "system", "2026-12-04T17:57:50.000Z", "После полуночи."),
+        ];
+        assert_eq!(exported_history(&room, &zone), ["",
+            "### 4 декабря 2026 г.", "", "#### Звук компьютера · 23:59", "", "Перед полуночью.", "",
+            "### 5 декабря 2026 г.", "", "#### Звук компьютера · 00:00", "", "После полуночи.", ""].join("\n"));
+    }
+    #[test]
+    fn long_speech_in_the_export_repeats_its_time_every_five_minutes() {
+        let dir = TestDirectory::new(); let store = RoomStore::open(dir.0.clone()).unwrap(); let mut room = store.create().unwrap();
+        // One source, never silent for two minutes: on screen this is one block with the time in tooltips.
+        room.entries = ["13:16:00", "13:17:30", "13:19:20", "13:20:10", "13:21:50", "13:23:40", "13:25:05"].iter().enumerate()
+            .map(|(i, time)| said(i, "system", &format!("2026-12-04T{time}.000Z"), "Фраза.")).collect();
+        let history = exported_history(&room, &omsk());
+        let headings: Vec<&str> = history.lines().filter(|line| line.starts_with("#### ")).collect();
+        assert_eq!(headings, ["#### Звук компьютера · 19:16", "#### Звук компьютера · 19:20", "#### Звук компьютера · 19:25"]);
+    }
+    #[test]
+    fn phrases_with_unreadable_times_are_exported_under_their_own_headings() {
+        let dir = TestDirectory::new(); let store = RoomStore::open(dir.0.clone()).unwrap(); let mut room = store.create().unwrap();
+        room.entries = vec![
+            said(1, "microphone", "давно", "Первая."), said(2, "microphone", "давно", "Вторая."),
+            said(3, "microphone", "2026-12-04T13:16:04.000Z", "Третья."), said(4, "microphone", "давно", "Четвёртая."),
+        ];
+        assert_eq!(exported_history(&room, &omsk()), ["",
+            "#### Микрофон · давно", "", "Первая.", "",
+            "#### Микрофон · давно", "", "Вторая.", "",
+            "### 4 декабря 2026 г.", "", "#### Микрофон · 19:16", "", "Третья.", "",
+            "#### Микрофон · давно", "", "Четвёртая.", ""].join("\n"));
+    }
+    #[test]
+    fn the_export_says_in_local_time_when_the_room_was_created_and_updated() {
+        let dir = TestDirectory::new(); let store = RoomStore::open(dir.0.clone()).unwrap(); let mut room = store.create().unwrap();
+        room.created_at = "2026-12-04T13:16:04.000Z".into(); room.updated_at = "2026-12-31T19:05:00.000Z".into();
+        let markdown = room.markdown_in(&omsk());
+        assert!(markdown.contains("\n\nСоздана: 4 декабря 2026 г., 19:16  \nОбновлена: 1 января 2027 г., 01:05\n"), "{markdown}");
+        room.created_at = "давно".into();
+        assert!(room.markdown_in(&omsk()).contains("\n\nСоздана: давно  \n"));
     }
     #[test]
     fn ids_cannot_escape_the_store() {

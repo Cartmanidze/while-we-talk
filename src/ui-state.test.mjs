@@ -39,6 +39,77 @@ test('opening the app without a room cannot start capture or request a model', (
   assert.equal(ui.canStartListening(s), false);
   assert.equal(ui.canRequestAnswer(s), false);
 });
+test('on Windows listening can start while a device is away; elsewhere a device is required', () => {
+  const s = state();
+  s.platform = 'windows';
+  s.settings.micEnabled = false;
+  s.settings.systemEnabled = true;
+  s.settings.systemDeviceId = null;
+  s.devices.system = [];
+  assert.equal(ui.canStartListening(s), true);
+  // A chosen device that is not connected is waited for, so the start is allowed too.
+  s.settings.systemDeviceId = 'headphones-left-at-home';
+  assert.equal(ui.canStartListening(s), true);
+  s.settings.systemEnabled = false;
+  s.settings.micEnabled = true;
+  s.devices.microphones = [];
+  assert.equal(ui.canStartListening(s), true);
+  s.settings.micEnabled = false;
+  assert.equal(ui.canStartListening(s), false);
+  s.platform = 'linux';
+  s.settings.systemEnabled = true;
+  assert.equal(ui.canStartListening(s), false);
+  s.devices.system = [{ id: 'monitor' }];
+  assert.equal(ui.canStartListening(s), true);
+});
+function windows() {
+  const s = state();
+  s.platform = 'windows';
+  s.settings.micEnabled = true;
+  s.settings.systemEnabled = true;
+  s.settings.micDeviceId = null;
+  s.settings.systemDeviceId = null;
+  s.devices = { microphones: [{ id: 'laptop', name: 'Микрофон ноутбука' }, { id: 'headset', name: 'Гарнитура' }], system: [{ id: 'speakers', name: 'Динамики' }, { id: 'headphones', name: 'Наушники' }],
+    defaultMicrophoneId: 'laptop', defaultSystemId: 'headphones', skippedMicrophone: null };
+  return s;
+}
+test('the automatic choice names the device it uses right now', () => {
+  const s = windows();
+  assert.equal(ui.automaticLabel(s, 'system'), 'Автоматически · Наушники');
+  assert.equal(ui.automaticLabel(s, 'microphone'), 'Автоматически · Микрофон ноутбука');
+  s.devices.defaultSystemId = null;
+  assert.equal(ui.automaticLabel(s, 'system'), 'Автоматически');
+  s.platform = 'linux';
+  assert.equal(ui.automaticLabel(s, 'microphone'), 'Устройство по умолчанию');
+  s.devices.microphones = [];
+  assert.equal(ui.automaticLabel(s, 'microphone'), 'Нет доступных устройств');
+});
+test('while listening each source shows the device it listens to or waits for', () => {
+  const s = windows();
+  s.listening = true;
+  s.microphoneStatus = 'Микрофон ноутбука';
+  s.systemOutputStatus = 'Жду устройство «Наушники»';
+  assert.equal(ui.sourceNote(s, 'microphone'), 'Сейчас: Микрофон ноутбука');
+  assert.equal(ui.sourceNote(s, 'system'), 'Жду устройство «Наушники»');
+  s.settings.systemEnabled = false;
+  assert.equal(ui.sourceNote(s, 'system'), null);
+});
+test('before listening the note explains what the choice will do', () => {
+  const s = windows();
+  assert.match(ui.sourceNote(s, 'system'), /переключается вместе/);
+  assert.match(ui.sourceNote(s, 'microphone'), /переключается вместе/);
+  s.devices.skippedMicrophone = 'Гарнитура';
+  assert.match(ui.sourceNote(s, 'microphone'), /«Гарнитура».*выбери его в списке/);
+  // A chosen device that is not connected is named as the reason for the silence.
+  s.settings.systemDeviceId = 'headphones-left-at-home';
+  assert.match(ui.sourceNote(s, 'system'), /не подключено/);
+  s.settings.systemDeviceId = 'speakers';
+  assert.equal(ui.sourceNote(s, 'system'), null);
+  s.platform = 'linux';
+  s.settings.micDeviceId = null;
+  s.devices.skippedMicrophone = null;
+  assert.equal(ui.sourceNote(s, 'microphone'), null);
+});
 test('room changes are blocked during capture or either kind of generation', () => {
   const s = state();
   assert.equal(ui.canManageRooms(s), true);

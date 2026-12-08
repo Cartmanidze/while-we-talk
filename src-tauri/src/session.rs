@@ -1,10 +1,17 @@
-use crate::{core::{AnswerState, Conversation}, rooms::{Room, RoomRecoveryResult, RoomStore}};
-use std::{sync::Arc, time::Instant};
+use crate::{core::{AnswerState, Conversation, RoomPrep, SpeechLanguage}, rooms::{Room, RoomRecoveryResult, RoomStore}};
+use crate::{providers::ProviderId, translation::{Batch, Outcome, TranslationView, Translator}};
+use std::{sync::Arc, time::{Duration, Instant}};
+
+/// A room command arrived for a room that is no longer open.
+const ROOM_CHANGED: &str = "Комната уже сменилась. Повтори действие в открытой комнате.";
 
 pub struct RoomSession {
     pub store: Arc<RoomStore>,
     pub room: Option<Room>,
     pub conversation: Conversation,
+    /// The phrases of the open room waiting for a translation. It lives next to the history,
+    /// under the same lock, so a result never lands in another room.
+    pub translator: Translator,
 }
 
 impl RoomSession {
@@ -16,17 +23,19 @@ impl RoomSession {
         if let Some(snapshot)=&snapshot { self.store.save(snapshot)?; }
         self.store.trash_room(id)?;
         if self.room.as_ref().is_some_and(|room|room.id==id) {
-            self.room=None;self.conversation=Conversation::default();
+            self.room=None;self.conversation=Conversation::default();self.translator.reset();
         } else { self.room=snapshot; }
         Ok(())
     }
     pub fn restore(&mut self,id:&str)->Result<(),String> { self.store.restore_room(id) }
     pub fn new(store: RoomStore) -> Self {
-        Self { store: Arc::new(store), room: None, conversation: Conversation::default() }
+        Self { store: Arc::new(store), room: None, conversation: Conversation::default(), translator: Translator::default() }
     }
     fn activate(&mut self, room: Room) {
         self.conversation = Conversation::from_entries(room.entries.clone());
         self.room = Some(room);
+        // Phrases that waited in the room before are missed: only «Перевести» sends them.
+        self.translator.reset();
     }
     pub fn create(&mut self) -> Result<(), String> {
         self.save()?;
@@ -37,6 +46,15 @@ impl RoomSession {
     pub fn open(&mut self, id: &str) -> Result<(), String> {
         self.save()?;
         let room = self.store.load(id)?;
+        self.activate(room);
+        Ok(())
+    }
+    /// A new room with the preparation and speech language of the open room `room_id`, and nothing else from it.
+    pub fn create_like(&mut self, room_id: &str) -> Result<(), String> {
+        let room = self.open_room(room_id)?;
+        let (prep, language) = (room.prep.clone(), room.language);
+        self.save()?;
+        let room = self.store.create_with(prep, language)?;
         self.activate(room);
         Ok(())
     }
@@ -73,6 +91,82 @@ impl RoomSession {
         if added { self.save()?; }
         Ok(added)
     }
+    /// A phrase of speech decoded in `language`. In a room that translates it waits for a translation.
+    /// Returns whether the phrase was saved: an echo of the other source is not.
+    pub fn add_speech(&mut self, source: &str, text: &str, language: &str, when: Instant) -> Result<bool, String> {
+        let translate = self.room.as_ref().ok_or("Сначала создай или открой комнату")?.translate;
+        let Some(id) = self.conversation.add_speech(source, text, language, translate, when) else { return Ok(false); };
+        self.save()?;
+        if self.conversation.awaits_translation(&id) { self.translator.phrase_added(&id); }
+        Ok(true)
+    }
+    /// The speech language of the open room `room_id`. Phrases decoded after this use it.
+    pub fn set_language(&mut self, room_id: &str, language: SpeechLanguage) -> Result<(), String> {
+        self.open_room(room_id)?.language = language;
+        self.save()
+    }
+    /// The preparation of the open room `room_id`. The next answer or summary reads it.
+    pub fn set_prep(&mut self, room_id: &str, prep: RoomPrep) -> Result<(), String> {
+        let room = self.open_room(room_id)?;
+        prep.validate()?;
+        room.prep = prep;
+        self.save()
+    }
+    /// Whether new phrases of speech in the open room `room_id` wait for a translation.
+    pub fn set_translate(&mut self, room_id: &str, translate: bool) -> Result<(), String> {
+        self.open_room(room_id)?.translate = translate;
+        // Turned off: the running request is cancelled, and its phrases and the queue become missed.
+        if !translate { self.translator.reset(); }
+        self.save()
+    }
+    /// The next translation request for `provider` in the open room, if one may start now.
+    pub fn next_translation(&mut self, provider: ProviderId) -> Option<Batch> {
+        let room = self.room.as_ref().filter(|room| room.translate)?;
+        let room_id = room.id.clone();
+        self.translator.next_batch(&room_id, provider, &self.conversation.entries())
+    }
+    /// Writes the translations of a finished batch into its room and saves it, if that room is still open.
+    /// Returns the pause before a retry after a network failure.
+    pub fn finish_translation(&mut self, batch: &Batch, outcome: Outcome) -> Result<Option<Duration>, String> {
+        let finished = self.translator.finish(batch, outcome);
+        if !self.room.as_ref().is_some_and(|room| room.id == batch.room_id) { return Ok(None); }
+        let mut changed = false;
+        for (id, text) in &finished.translated { changed |= self.conversation.set_translation(id, text); }
+        for id in &finished.given_up { changed |= self.conversation.stop_awaiting_translation(id); }
+        if changed { self.save()?; }
+        Ok(finished.retry_after)
+    }
+    pub fn translation_view(&self) -> TranslationView {
+        if self.room.is_none() { return TranslationView::default(); }
+        self.translator.view(&self.conversation.entries())
+    }
+    /// «Продолжить» in the open room `room_id`: new phrases are translated again.
+    pub fn resume_translation(&mut self, room_id: &str) -> Result<(), String> {
+        self.open_room(room_id)?;
+        self.translator.resume();
+        Ok(())
+    }
+    /// «Перевести» in the open room `room_id`: the missed phrases go, after the live ones.
+    pub fn translate_missed(&mut self, room_id: &str) -> Result<(), String> {
+        if !self.open_room(room_id)?.translate { return Err("Включи перевод в шапке комнаты".into()); }
+        self.translator.request_missed();
+        Ok(())
+    }
+    fn open_room(&mut self, room_id: &str) -> Result<&mut Room, String> {
+        self.room.as_mut().filter(|room| room.id == room_id).ok_or_else(|| ROOM_CHANGED.to_string())
+    }
+    /// Saves the picture next to the room and adds the screenshot to its history.
+    pub fn add_screenshot(&mut self, png: &[u8]) -> Result<(), String> {
+        let id = self.room.as_ref().ok_or("Сначала создай или открой комнату")?.id.clone();
+        let name = self.store.save_screenshot(&id, png)?;
+        self.conversation.add_screenshot(&name);
+        self.save()
+    }
+    /// A model has seen the screenshots among the first `through` entries. The next save keeps this.
+    pub fn screenshots_shown(&mut self, through: usize) {
+        let length = self.conversation.entries().len();
+        if let Some(room) = self.room.as_mut() { room.screenshots_through = room.screenshots_through.max(through.min(length)); }
+    }
     pub fn add_answer(&mut self, answer: AnswerState) -> Result<(), String> {
         let room = self.room.as_mut().ok_or("Комната не открыта")?;
         self.conversation.add_answer(&answer.text);
@@ -101,12 +195,196 @@ mod tests {
     fn cleanup(path: std::path::PathBuf) {
         for entry in std::fs::read_dir(&path).unwrap() {
             let entry=entry.unwrap();
-            if entry.file_name()=="trash"&&entry.file_type().unwrap().is_dir() {
-                for file in std::fs::read_dir(entry.path()).unwrap() { std::fs::remove_file(file.unwrap().path()).unwrap(); }
-                std::fs::remove_dir(entry.path()).unwrap();
-            } else { std::fs::remove_file(entry.path()).unwrap(); }
+            // The trash and the screenshots are folders; everything else is a file.
+            if entry.file_type().unwrap().is_dir() { std::fs::remove_dir_all(entry.path()).unwrap(); }
+            else { std::fs::remove_file(entry.path()).unwrap(); }
         }
         std::fs::remove_dir(path).unwrap();
+    }
+    fn unseen(session: &RoomSession) -> Vec<Vec<u8>> {
+        let room = session.room.as_ref().unwrap();
+        room.unseen_screenshots().into_iter().map(|(_, name)| session.store.read_screenshot(&room.id, name).unwrap()).collect()
+    }
+    #[test]
+    fn speech_waits_for_translation_only_while_the_room_translates() {
+        let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
+        let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());
+        assert!(session.add_speech("system","Hello","en",Instant::now()).is_err());
+        session.create().unwrap();let id=session.room.as_ref().unwrap().id.clone();
+        assert!(session.add_speech("system","Hello","en",Instant::now()).unwrap());
+        session.set_translate(&id,true).unwrap();
+        assert!(session.add_speech("system","How are you?","en",Instant::now()).unwrap());
+        session.add_utterance("user","Заметка",Instant::now()).unwrap();
+        session.set_translate(&id,false).unwrap();
+        assert!(session.add_speech("system","Bye","en",Instant::now()).unwrap());
+        let waiting:Vec<bool>=session.conversation.entries().iter().map(|entry|entry.awaiting_translation).collect();
+        assert_eq!(waiting,[false,true,false,false]);
+        // The mark is in the file, not only in memory.
+        let saved=session.store.load(&id).unwrap();
+        assert_eq!(saved.entries.iter().map(|entry|entry.awaiting_translation).collect::<Vec<_>>(),waiting);
+        drop(session);cleanup(path);
+    }
+    fn translating_room(path:&std::path::Path)->(RoomSession,String) {
+        let mut session=RoomSession::new(RoomStore::open(path.to_path_buf()).unwrap());session.create().unwrap();
+        let id=session.room.as_ref().unwrap().id.clone();
+        session.set_translate(&id,true).unwrap();
+        (session,id)
+    }
+    fn reply(pairs:&[(&str,&str)])->Outcome {
+        Outcome::Reply(serde_json::Value::Object(pairs.iter().map(|(id,text)|(id.to_string(),(*text).into())).collect()).to_string())
+    }
+    #[test]
+    fn a_translation_is_saved_with_its_phrase_and_survives_a_restart() {
+        let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
+        let (mut session,id)=translating_room(&path);
+        assert!(session.add_speech("system","Hello","en",Instant::now()).unwrap());
+        let batch=session.next_translation(ProviderId::Claude).unwrap();
+        assert_eq!((batch.room_id.as_str(),batch.ids.len()),(id.as_str(),1));
+        assert!(session.translation_view().working);
+        let phrase=batch.ids[0].clone();
+        assert_eq!(session.finish_translation(&batch,reply(&[(&phrase,"Привет")])).unwrap(),None);
+        assert_eq!(session.translation_view(),TranslationView::default());
+        drop(session);
+        let room=RoomStore::open(path.clone()).unwrap().load(&id).unwrap();
+        assert_eq!((room.entries[0].translation.as_deref(),room.entries[0].awaiting_translation),(Some("Привет"),false));
+        cleanup(path);
+    }
+    #[test]
+    fn reopening_a_room_leaves_missed_phrases_for_the_button() {
+        let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
+        let (mut session,id)=translating_room(&path);
+        session.add_speech("system","Hello","en",Instant::now()).unwrap();
+        session.add_speech("system","Bye","en",Instant::now()).unwrap();
+        session.create().unwrap();
+        session.open(&id).unwrap();
+        assert!(session.next_translation(ProviderId::Claude).is_none());
+        assert_eq!(session.translation_view().missed,2);
+        assert!(session.translate_missed("0123456789abcdef0123456789abcdef").unwrap_err().contains("Комната уже сменилась"));
+        session.translate_missed(&id).unwrap();
+        assert!(session.translation_view().missed_running);
+        assert_eq!(session.next_translation(ProviderId::Claude).unwrap().ids.len(),2);
+        drop(session);cleanup(path);
+    }
+    #[test]
+    fn a_translation_for_a_room_that_was_closed_is_not_saved_anywhere() {
+        let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
+        let (mut session,first)=translating_room(&path);
+        session.add_speech("system","Hello","en",Instant::now()).unwrap();
+        let batch=session.next_translation(ProviderId::Claude).unwrap();
+        // The next room numbers its phrases from the start too: the same id must not take the old translation.
+        session.create().unwrap();let second=session.room.as_ref().unwrap().id.clone();
+        session.set_translate(&second,true).unwrap();
+        session.add_speech("system","Hello","en",Instant::now()).unwrap();
+        assert!(batch.cancel.load(std::sync::atomic::Ordering::Acquire));
+        let phrase=batch.ids[0].clone();
+        assert_eq!(session.finish_translation(&batch,reply(&[(&phrase,"Привет")])).unwrap(),None);
+        assert_eq!(session.conversation.entries()[0].translation,None);
+        for id in [&first,&second] {
+            let room=session.store.load(id).unwrap();
+            assert_eq!((room.entries[0].translation.clone(),room.entries[0].awaiting_translation),(None,true));
+        }
+        drop(session);cleanup(path);
+    }
+    #[test]
+    fn turning_translation_off_keeps_waiting_phrases_as_missed() {
+        let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
+        let (mut session,id)=translating_room(&path);
+        session.add_speech("system","Hello","en",Instant::now()).unwrap();
+        session.add_speech("system","Bye","en",Instant::now()).unwrap();
+        let batch=session.next_translation(ProviderId::Claude).unwrap();
+        session.set_translate(&id,false).unwrap();
+        assert!(batch.cancel.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(session.finish_translation(&batch,Outcome::Failed("Запрос отменён".into())).unwrap(),None);
+        assert_eq!(session.translation_view(),TranslationView { missed: 2, ..Default::default() });
+        assert_eq!(session.translate_missed(&id).unwrap_err(),"Включи перевод в шапке комнаты");
+        assert!(session.next_translation(ProviderId::Claude).is_none());
+        // New phrases no longer wait for a translation.
+        session.add_speech("system","More","en",Instant::now()).unwrap();
+        assert!(!session.conversation.entries()[2].awaiting_translation);
+        drop(session);cleanup(path);
+    }
+    #[test]
+    fn a_phrase_given_up_by_the_model_stops_waiting_in_the_file() {
+        let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
+        let (mut session,id)=translating_room(&path);
+        session.add_speech("system","Hm","en",Instant::now()).unwrap();
+        session.add_speech("system","World","en",Instant::now()).unwrap();
+        let world=session.conversation.entries()[1].id.clone();
+        // The model translates the other phrase and leaves this one out, then leaves it out again.
+        let batch=session.next_translation(ProviderId::Claude).unwrap();
+        session.finish_translation(&batch,reply(&[(&world,"Мир")])).unwrap();
+        let batch=session.next_translation(ProviderId::Claude).unwrap();
+        session.finish_translation(&batch,reply(&[])).unwrap();
+        assert!(session.next_translation(ProviderId::Claude).is_none());
+        assert_eq!(session.translation_view().missed,0);
+        let room=session.store.load(&id).unwrap();
+        assert_eq!((room.entries[0].translation.clone(),room.entries[0].awaiting_translation),(None,false));
+        drop(session);cleanup(path);
+    }
+    #[test]
+    fn language_and_translation_belong_to_the_open_room_and_survive_a_restart() {
+        let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
+        let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());session.create().unwrap();
+        let id=session.room.as_ref().unwrap().id.clone();
+        session.set_language(&id,SpeechLanguage::En).unwrap();
+        session.set_translate(&id,true).unwrap();
+        let other="0123456789abcdef0123456789abcdef";
+        assert!(session.set_language(other,SpeechLanguage::Ru).unwrap_err().contains("Комната уже сменилась"));
+        assert!(session.set_translate(other,false).unwrap_err().contains("Комната уже сменилась"));
+        drop(session);
+        let room=RoomStore::open(path.clone()).unwrap().load(&id).unwrap();
+        assert_eq!((room.language,room.translate),(SpeechLanguage::En,true));
+        cleanup(path);
+    }
+    #[test]
+    fn a_screenshot_is_saved_with_its_room_and_survives_a_restart() {
+        let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
+        let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());
+        assert!(session.add_screenshot(b"\x89PNG without a room").is_err());
+        session.create().unwrap();let id=session.room.as_ref().unwrap().id.clone();
+        session.add_utterance("user","Что на экране?",Instant::now()).unwrap();
+        session.add_screenshot(b"\x89PNG first").unwrap();
+        let shot=session.conversation.entries()[1].clone();
+        assert_eq!(shot.source,"screenshot");
+        assert_eq!(session.store.read_screenshot(&id,shot.image.as_deref().unwrap()).unwrap(),b"\x89PNG first");
+        drop(session);
+        let room=RoomStore::open(path.clone()).unwrap().load(&id).unwrap();
+        assert_eq!(room.entries.len(),2);assert_eq!(room.entries[1].image,shot.image);
+        cleanup(path);
+    }
+    #[test]
+    fn the_model_is_shown_each_screenshot_once() {
+        let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
+        let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());session.create().unwrap();
+        let id=session.room.as_ref().unwrap().id.clone();
+        session.add_screenshot(b"first").unwrap();
+        assert_eq!(unseen(&session),[b"first".to_vec()]);
+        // The answer is asked with what the room holds at that moment.
+        // A screenshot taken while the answer is written waits for the next request.
+        let asked=session.conversation.entries().len();
+        session.add_screenshot(b"second").unwrap();
+        session.screenshots_shown(asked);
+        session.add_answer(AnswerState { text: "Ответ".into(), ..Default::default() }).unwrap();
+        assert_eq!(unseen(&session),[b"second".to_vec()]);
+        drop(session);
+        let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());session.open(&id).unwrap();
+        assert_eq!(unseen(&session),[b"second".to_vec()]);
+        drop(session);cleanup(path);
+    }
+    #[test]
+    fn the_mark_of_shown_screenshots_moves_only_forward_and_stays_in_the_history() {
+        let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
+        let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());session.create().unwrap();
+        session.add_screenshot(b"first").unwrap();
+        session.screenshots_shown(1);
+        // A request that saw less does not bring a picture back.
+        session.screenshots_shown(0);
+        assert!(unseen(&session).is_empty());
+        // A mark past the history would keep the room from saving.
+        session.screenshots_shown(5);
+        assert_eq!(session.room.as_ref().unwrap().screenshots_through,1);
+        session.add_answer(AnswerState { text: "Ответ".into(), ..Default::default() }).unwrap();
+        drop(session);cleanup(path);
     }
     #[test]
     fn trash_clears_active_room_and_restore_does_not_open_it() {
@@ -231,6 +509,40 @@ mod tests {
         session.room.as_mut().unwrap().summary_through=100;
         assert!(session.recover(&id).unwrap_err().contains("Итоги или память"));assert_eq!(session.conversation.entries().len(),1);
         assert_eq!(std::fs::read(primary).unwrap(),b"broken primary");
+        drop(session);cleanup(path);
+    }
+    #[test]
+    fn preparation_belongs_to_the_open_room_and_survives_a_restart() {
+        let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
+        let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());session.create().unwrap();
+        let id=session.room.as_ref().unwrap().id.clone();
+        let prep=RoomPrep{goal:"Собеседование".into(),context:"Резюме".into(),answer_style:"Коротко".into()};
+        session.set_prep(&id,prep.clone()).unwrap();
+        assert!(session.set_prep("0123456789abcdef0123456789abcdef",RoomPrep::default()).unwrap_err().contains("Комната уже сменилась"));
+        assert!(session.set_prep(&id,RoomPrep{goal:"я".repeat(501),..prep.clone()}).is_err());
+        assert_eq!(session.room.as_ref().unwrap().prep,prep);
+        drop(session);
+        assert_eq!(RoomStore::open(path.clone()).unwrap().load(&id).unwrap().prep,prep);
+        cleanup(path);
+    }
+    #[test]
+    fn a_room_like_the_open_one_takes_its_preparation_and_language_only() {
+        let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
+        let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());session.create().unwrap();
+        let id=session.room.as_ref().unwrap().id.clone();
+        let prep=RoomPrep{goal:"Собеседование".into(),context:"Резюме".into(),answer_style:"По-английски".into()};
+        session.add_utterance("user","Первый вопрос",Instant::now()).unwrap();
+        session.set_language(&id,SpeechLanguage::En).unwrap();session.set_translate(&id,true).unwrap();
+        session.set_prep(&id,prep.clone()).unwrap();session.set_summary("Итог".into(),1).unwrap();
+        assert!(session.create_like("0123456789abcdef0123456789abcdef").unwrap_err().contains("Комната уже сменилась"));
+        session.create_like(&id).unwrap();
+        let copy=session.room.clone().unwrap();
+        assert_ne!(copy.id,id);
+        assert_eq!((copy.prep.clone(),copy.language,copy.translate),(prep.clone(),SpeechLanguage::En,false));
+        assert!(copy.entries.is_empty()&&copy.summary.is_empty()&&copy.memory.is_empty()&&!copy.pinned);
+        assert!(session.conversation.entries().is_empty());
+        let original=session.store.load(&id).unwrap();
+        assert_eq!((original.entries.len(),original.translate,original.prep),(1,true,prep));
         drop(session);cleanup(path);
     }
 }

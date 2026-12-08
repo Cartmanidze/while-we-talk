@@ -23,8 +23,23 @@ pub enum AudioSource { Microphone, System }
 #[serde(rename_all = "camelCase")]
 pub struct AudioDevice { pub id: String, pub name: String, pub is_default: bool }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct DeviceCatalog { pub microphones: Vec<AudioDevice>, pub loopbacks: Vec<AudioDevice> }
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct DeviceCatalog {
+    pub microphones: Vec<AudioDevice>,
+    pub loopbacks: Vec<AudioDevice>,
+    /// The microphone the automatic choice uses. None: the system default.
+    pub preferred_microphone: Option<String>,
+    /// Name of the Bluetooth headset microphone that the automatic choice passed over.
+    pub skipped_microphone: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// Whatever the operating system uses right now. The capture follows later changes.
+    Auto,
+    /// One device chosen by the user. The capture waits for it while it is away.
+    Fixed(String),
+}
 
 #[derive(Debug)]
 pub struct AudioSegment {
@@ -37,17 +52,28 @@ pub struct AudioSegment {
     pub unreliable: bool,
 }
 
-const MAX_FRAMES: usize = SAMPLE_RATE as usize * 15;
+/// Longest phrase handed to the recogniser. Whisper reads up to 30 s at once.
+pub const MAX_FRAMES: usize = SAMPLE_RATE as usize * 20;
 const PRE_FRAMES: usize = SAMPLE_RATE as usize / 5;
-const SILENCE: Duration = Duration::from_millis(650);
 const VOICE_THRESHOLD: f32 = 0.003;
 const QUIET_BOUNDARY_THRESHOLD: f32 = 0.0001; // -80 dBFS, well below the speech gate.
+/// A phrase that reached MAX_FRAMES is split inside this tail, at its quietest moment.
+const SPLIT_SEARCH_FRAMES: usize = SAMPLE_RATE as usize * 6;
+const SPLIT_WINDOW_FRAMES: usize = SAMPLE_RATE as usize / 5;
+
+/// Silence that ends a phrase. The longer the phrase, the shorter the pause it accepts, so
+/// uninterrupted speech is cut where the speaker breathes instead of in the middle of a word.
+fn closing_pause(frames: usize) -> Duration {
+    Duration::from_millis(match frames / SAMPLE_RATE as usize { 0..=4 => 650, 5..=9 => 400, 10..=14 => 250, _ => 180 })
+}
 
 struct Segmenter {
     source: AudioSource,
     pre: VecDeque<f32>,
     pre_end: Option<Instant>,
     samples: Vec<f32>,
+    /// Length and loudness of every block in `samples`, in order.
+    blocks: Vec<(usize, f32)>,
     started: Option<Instant>,
     last_voice: Option<Instant>,
     voiced_frames: usize,
@@ -55,8 +81,8 @@ struct Segmenter {
 }
 impl Segmenter {
     fn new(source: AudioSource) -> Self {
-        Self { source, pre: VecDeque::with_capacity(PRE_FRAMES), pre_end: None,
-               samples: Vec::new(), started: None, last_voice: None, voiced_frames: 0, unreliable: false }
+        Self { source, pre: VecDeque::with_capacity(PRE_FRAMES), pre_end: None, samples: Vec::new(), blocks: Vec::new(),
+               started: None, last_voice: None, voiced_frames: 0, unreliable: false }
     }
     fn push(&mut self, samples: &[f32], started: Instant) -> Result<Vec<AudioSegment>, String> {
         if samples.iter().any(|sample| !sample.is_finite()) { return Err("Аудиоустройство вернуло повреждённый звук".into()); }
@@ -68,7 +94,8 @@ impl Segmenter {
             let block = &samples[offset..end];
             let block_end = now + frames_duration(block.len());
             // shortcut: energy defines phrase boundaries; use a streaming speech VAD for noisy rooms.
-            let voiced = rms(block) >= VOICE_THRESHOLD;
+            let level = rms(block);
+            let voiced = level >= VOICE_THRESHOLD;
             if self.samples.is_empty() && self.pre_end.is_some_and(|end| now.saturating_duration_since(end) > Duration::from_millis(100)) {
                 self.pre.clear();
             }
@@ -82,21 +109,69 @@ impl Segmenter {
             if self.samples.is_empty() {
                 self.started = Some(now - frames_duration(self.pre.len()));
                 self.samples.extend(self.pre.drain(..));
+                if !self.samples.is_empty() { self.blocks.push((self.samples.len(), rms(&self.samples))); }
                 self.pre_end = None;
             }
             let take = block.len().min(MAX_FRAMES - self.samples.len());
             self.samples.extend_from_slice(&block[..take]);
+            self.blocks.push((take, level));
             let ended = now + frames_duration(take);
             if voiced { self.voiced_frames += take; self.last_voice = Some(ended); }
             offset += take;
-            if self.samples.len() == MAX_FRAMES || self.last_voice.is_some_and(|last| ended.saturating_duration_since(last) >= SILENCE) {
+            if self.samples.len() == MAX_FRAMES {
+                output.push(self.split_at_quietest(ended));
+            } else if self.last_voice.is_some_and(|last| ended.saturating_duration_since(last) >= closing_pause(self.samples.len())) {
                 if let Some(segment) = self.flush(ended) { output.push(segment); }
             }
         }
         Ok(output)
     }
     fn expire(&mut self, now: Instant) -> Option<AudioSegment> {
-        if self.last_voice.is_some_and(|last| now.saturating_duration_since(last) >= SILENCE) { self.flush(now) } else { None }
+        let pause = closing_pause(self.samples.len());
+        if self.last_voice.is_some_and(|last| now.saturating_duration_since(last) >= pause) { self.flush(now) } else { None }
+    }
+    /// The speaker has not paused for MAX_FRAMES. Emit everything up to the quietest moment of
+    /// the tail and keep the rest as the start of the next phrase: no sample is dropped.
+    fn split_at_quietest(&mut self, ready_at: Instant) -> AudioSegment {
+        let search_from = self.samples.len().saturating_sub(SPLIT_SEARCH_FRAMES);
+        let (mut cut_block, mut cut_frame, mut quietest) = (self.blocks.len(), self.samples.len(), f32::INFINITY);
+        let mut window_start = 0;
+        for first in 0..self.blocks.len() {
+            if window_start >= search_from {
+                let (mut frames, mut energy, mut middle) = (0, 0.0_f32, None);
+                for (index, (length, level)) in self.blocks.iter().enumerate().skip(first) {
+                    if middle.is_none() && frames >= SPLIT_WINDOW_FRAMES / 2 { middle = Some((index, window_start + frames)); }
+                    frames += length;
+                    energy += level * level * *length as f32;
+                    if frames >= SPLIT_WINDOW_FRAMES { break; }
+                }
+                // Later windows win ties, so featureless audio yields the longest phrase.
+                if let Some((block, frame)) = middle.filter(|_| frames >= SPLIT_WINDOW_FRAMES && energy / frames as f32 <= quietest) {
+                    (cut_block, cut_frame, quietest) = (block, frame, energy / frames as f32);
+                }
+            }
+            window_start += self.blocks[first].0;
+        }
+        let started = self.started.unwrap_or(ready_at);
+        let tail = self.samples.split_off(cut_frame);
+        let tail_blocks = self.blocks.split_off(cut_block);
+        // An idle loopback delivers no packets, so the sample count can run behind the clock.
+        // The remainder is timed back from the arrival of its last sample: counted from the
+        // phrase start it would look old and be closed before the speaker finishes the word.
+        let tail_started = ready_at - frames_duration(tail.len());
+        let head = AudioSegment { source: self.source, samples: std::mem::replace(&mut self.samples, tail), sample_rate: SAMPLE_RATE,
+            started_at: started, speech_end: tail_started, ready_at, unreliable: std::mem::take(&mut self.unreliable) };
+        self.blocks = tail_blocks;
+        self.started = Some(tail_started);
+        self.voiced_frames = 0;
+        // The closing pause of a silent remainder is counted from the split.
+        self.last_voice = Some(tail_started);
+        let mut frames = 0;
+        for (length, level) in &self.blocks {
+            frames += length;
+            if *level >= VOICE_THRESHOLD { self.voiced_frames += length; self.last_voice = Some(tail_started + frames_duration(frames)); }
+        }
+        head
     }
     fn discontinuity(&mut self, now: Instant) -> Option<AudioSegment> {
         self.unreliable = true;
@@ -108,6 +183,7 @@ impl Segmenter {
     }
     fn flush(&mut self, ready_at: Instant) -> Option<AudioSegment> {
         let samples = std::mem::take(&mut self.samples);
+        self.blocks.clear();
         let started = self.started.take();
         let speech_end = self.last_voice.take();
         let voiced = std::mem::take(&mut self.voiced_frames);
@@ -119,6 +195,19 @@ impl Segmenter {
     }
     #[cfg(test)]
     fn buffered_frames(&self) -> usize { self.pre.len() + self.samples.len() }
+}
+
+/// Splits a recording into phrases the way a live capture does, for tests of the whole pipeline.
+#[cfg(test)]
+pub fn split_phrases(samples: &[f32]) -> Vec<Vec<f32>> {
+    // WASAPI delivers 10 ms packets at this rate.
+    let packet = SAMPLE_RATE as usize / 100;
+    let (mut splitter, origin, mut phrases) = (Segmenter::new(AudioSource::System), Instant::now(), Vec::new());
+    for (index, block) in samples.chunks(packet).enumerate() {
+        phrases.extend(splitter.push(block, origin + frames_duration(index * packet)).unwrap().into_iter().map(|segment| segment.samples));
+    }
+    phrases.extend(splitter.flush(origin + frames_duration(samples.len())).map(|segment| segment.samples));
+    phrases
 }
 
 fn frames_duration(frames: usize) -> Duration { Duration::from_secs_f64(frames as f64 / SAMPLE_RATE as f64) }
@@ -147,6 +236,49 @@ fn audio_diagnostic(value: serde_json::Value) {
     }
 }
 
+/// Devices that play what the user hears: Windows' main output and, while a call is playing
+/// there, its separate device for calls. Bluetooth headsets expose the two as different outputs.
+#[cfg(windows)]
+fn plan_outputs(console: Option<String>, communications: Option<String>, communications_in_use: bool) -> Vec<String> {
+    let call = communications.filter(|id| communications_in_use && Some(id) != console.as_ref());
+    console.into_iter().chain(call).collect()
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Microphone {
+    id: String,
+    /// The microphone of a Bluetooth headset.
+    hands_free: bool,
+    /// A real microphone, as opposed to a virtual cable or a recording of the output.
+    physical: bool,
+}
+
+/// Opening the microphone of a Bluetooth headset switches the headset to its telephone mode
+/// and degrades everything the user hears. The automatic choice avoids that while another
+/// microphone exists; the headset can still be chosen by hand.
+#[cfg(windows)]
+fn choose_microphone(default: Option<&str>, microphones: &[Microphone]) -> Option<String> {
+    let default = default?;
+    let hands_free = microphones.iter().any(|microphone| microphone.id == default && microphone.hands_free);
+    // Only a real microphone may replace the headset: a virtual cable would record silence.
+    let other = microphones.iter().find(|microphone| microphone.physical && !microphone.hands_free).filter(|_| hands_free);
+    Some(other.map_or(default, |microphone| microphone.id.as_str()).to_owned())
+}
+
+/// Keeps a call device attached for a few seconds after its last sound, so a short gap in
+/// the call does not close and reopen the stream.
+#[cfg(windows)]
+#[derive(Default)]
+struct Linger { until: Option<Instant> }
+#[cfg(windows)]
+impl Linger {
+    fn update(&mut self, now: Instant, active: bool) -> bool {
+        if active { self.until = Some(now + Duration::from_secs(5)); }
+        self.until.is_some_and(|until| now < until)
+    }
+}
+
 #[cfg(windows)]
 struct ComApartment;
 #[cfg(windows)]
@@ -159,32 +291,129 @@ impl ComApartment {
 #[cfg(windows)]
 impl Drop for ComApartment { fn drop(&mut self) { wasapi::deinitialize(); } }
 
+/// Reads one property of an audio device as text.
+#[cfg(windows)]
+fn device_property(device: &wasapi::Device, format: u128, id: u32) -> Option<String> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::{CoTaskMemFree, STGM_READ, StructuredStorage::{PropVariantClear, PropVariantToStringAlloc}};
+    let key = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(format), pid: id };
+    // SAFETY: the device is used on the COM apartment that created it, and both the property
+    // value and the string allocated from it are released before returning.
+    unsafe {
+        let store = device.as_immdevice().OpenPropertyStore(STGM_READ).ok()?;
+        let mut value = store.GetValue(&key).ok()?;
+        let text = PropVariantToStringAlloc(&value).ok().map(|text| {
+            let copy = text.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(text.0.cast()));
+            copy
+        });
+        let _ = PropVariantClear(&mut value);
+        text
+    }
+}
+
+/// An audio device as Windows lists it, with what the automatic microphone choice needs to know.
+#[cfg(windows)]
+struct Listed { device: AudioDevice, hands_free: bool, physical: bool }
+
+#[cfg(windows)]
+fn list_devices(enumerator: &DeviceEnumerator, direction: Direction) -> Result<Vec<Listed>, String> {
+    let default = enumerator.get_default_device(direction).and_then(|d| d.get_id()).ok();
+    let collection = enumerator.get_device_collection(direction).map_err(|e| e.to_string())?;
+    let mut result = Vec::new();
+    for index in 0..collection.get_nbr_devices().map_err(|e| e.to_string())? {
+        // A device may vanish between the count and the read. Skip it and keep the rest.
+        let Ok(device) = collection.get_device_at_index(index) else { continue; };
+        let (Ok(id), Ok(name)) = (device.get_id(), device.get_friendlyname()) else { continue; };
+        // DEVPKEY_Device_EnumeratorName: the bus behind the device. A Bluetooth microphone works
+        // only through the hands-free profile ("BTHHFENUM"); software devices sit on "ROOT".
+        let bus = device_property(&device, 0xa45c254e_df1c_4efd_8020_67d146a850e0, 24).unwrap_or_default();
+        // PKEY_AudioEndpoint_FormFactor: 4 is a microphone, 5 a headset. A recording of the
+        // output ("Stereo Mix") reports neither.
+        let form = device_property(&device, 0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e, 0).unwrap_or_default();
+        result.push(Listed {
+            device: AudioDevice { is_default: default.as_ref() == Some(&id), id, name },
+            hands_free: bus.eq_ignore_ascii_case("BTHHFENUM"),
+            physical: !bus.is_empty() && !bus.eq_ignore_ascii_case("ROOT") && matches!(form.as_str(), "4" | "5"),
+        });
+    }
+    Ok(result)
+}
+
+/// The microphones of this computer and the one the automatic choice uses.
+#[cfg(windows)]
+struct Microphones { devices: Vec<AudioDevice>, preferred: Option<String>, skipped: Option<String> }
+
+#[cfg(windows)]
+fn microphones(enumerator: &DeviceEnumerator) -> Result<Microphones, String> {
+    let listed = list_devices(enumerator, Direction::Capture)?;
+    let default = listed.iter().find(|listed| listed.device.is_default).map(|listed| listed.device.clone());
+    let known: Vec<_> = listed.iter().map(|listed| Microphone { id: listed.device.id.clone(), hands_free: listed.hands_free, physical: listed.physical }).collect();
+    let preferred = choose_microphone(default.as_ref().map(|device| device.id.as_str()), &known);
+    let skipped = default.filter(|device| preferred.as_deref() != Some(device.id.as_str())).map(|device| device.name);
+    Ok(Microphones { devices: listed.into_iter().map(|listed| listed.device).collect(), preferred, skipped })
+}
+
+#[cfg(windows)]
+fn catalog(enumerator: &DeviceEnumerator) -> Result<DeviceCatalog, String> {
+    let microphones = microphones(enumerator)?;
+    let loopbacks = list_devices(enumerator, Direction::Render)?.into_iter().map(|listed| listed.device).collect();
+    Ok(DeviceCatalog { microphones: microphones.devices, loopbacks, preferred_microphone: microphones.preferred, skipped_microphone: microphones.skipped })
+}
+
 #[cfg(windows)]
 pub fn enumerate_devices() -> Result<DeviceCatalog, String> {
     // COM is initialized on a dedicated thread, independent of Tauri's UI apartment.
     thread::spawn(|| {
         let _com = ComApartment::new()?;
+        // Named, so that it is released before COM is closed for this thread.
         let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
-        let list = |direction| -> Result<Vec<AudioDevice>, String> {
-            let default = enumerator.get_default_device(direction).and_then(|d| d.get_id()).ok();
-            let collection = enumerator.get_device_collection(direction).map_err(|e| e.to_string())?;
-            let mut result = Vec::new();
-            for index in 0..collection.get_nbr_devices().map_err(|e| e.to_string())? {
-                let device = collection.get_device_at_index(index).map_err(|e| e.to_string())?;
-                let id = device.get_id().map_err(|e| e.to_string())?;
-                result.push(AudioDevice { is_default: default.as_ref() == Some(&id), id,
-                                          name: device.get_friendlyname().map_err(|e| e.to_string())? });
-            }
-            Ok(result)
-        };
-        Ok(DeviceCatalog { microphones: list(Direction::Capture)?, loopbacks: list(Direction::Render)? })
+        catalog(&enumerator)
     }).join().map_err(|_| "Поток перечисления аудиоустройств завершился с ошибкой".to_string())?
+}
+
+/// Raises `changed` whenever Windows adds, removes, enables or re-ranks an audio device.
+#[cfg(windows)]
+fn watch(enumerator: &DeviceEnumerator, changed: Arc<AtomicBool>) -> Result<wasapi::DeviceEventRegistration, String> {
+    // The callbacks run on a Windows thread and must not call back into the enumerator: they only raise a flag.
+    let mut events = wasapi::DeviceEventCallbacks::new();
+    let flag = changed.clone();
+    events.set_default_device_callback(move |_, _, _| flag.store(true, Ordering::Release));
+    let flag = changed.clone();
+    events.set_device_state_callback(move |_, _| flag.store(true, Ordering::Release));
+    let flag = changed.clone();
+    events.set_device_added_callback(move |_| flag.store(true, Ordering::Release));
+    events.set_device_removed_callback(move |_| changed.store(true, Ordering::Release));
+    enumerator.register_notification_callback(events).map_err(|e| format!("Не удалось отслеживать аудиоустройства Windows: {e}"))
+}
+
+/// Reports the device list again every time Windows changes it, until `stop` is raised.
+#[cfg(windows)]
+pub fn watch_devices(stop: Arc<AtomicBool>, on_change: impl Fn(DeviceCatalog) + Send + 'static) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let Ok(_com) = ComApartment::new() else { return; };
+        let Ok(enumerator) = DeviceEnumerator::new() else { return; };
+        let changed = Arc::new(AtomicBool::new(false));
+        let Ok(_registration) = watch(&enumerator, changed.clone()) else { return; };
+        while !stop.load(Ordering::Acquire) {
+            if changed.swap(false, Ordering::AcqRel) {
+                // Connecting a headset raises a burst of notifications. Let it settle first.
+                thread::sleep(Duration::from_millis(300));
+                changed.store(false, Ordering::Release);
+                if let Ok(devices) = catalog(&enumerator) { on_change(devices); }
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    })
 }
 
 #[derive(Debug)]
 pub enum AudioEvent {
     Segment(AudioSegment),
     Level { source: AudioSource, dbfs: f32 },
+    /// The devices a source listens to now. An empty list means it is waiting for one.
+    #[cfg(windows)]
+    Route { source: AudioSource, devices: Vec<AudioDevice>, status: String },
     Warning(String),
     Error(String),
     Stopped,
@@ -214,11 +443,11 @@ fn remember_error(errors: &Mutex<Option<String>>, stop: &AtomicBool, message: St
     stop.store(true, Ordering::Release);
 }
 
-pub fn start_capture(mic_id: Option<String>, loopback_id: Option<String>) -> Result<CaptureSession, String> {
-    let selected: Vec<_> = [(AudioSource::Microphone, mic_id), (AudioSource::System, loopback_id)]
-        .into_iter().filter_map(|(source, id)| id.map(|id| (source, id))).collect();
+pub fn start_capture(microphone: Option<Endpoint>, system: Option<Endpoint>) -> Result<CaptureSession, String> {
+    let selected: Vec<_> = [(AudioSource::Microphone, microphone), (AudioSource::System, system)]
+        .into_iter().filter_map(|(source, target)| target.map(|target| (source, target))).collect();
     if selected.is_empty() { return Err("Выбери микрофон или системный звук".into()); }
-    if selected.iter().any(|(_, id)| id.is_empty() || id.len() > 4096 || id.contains('\0')) {
+    if selected.iter().any(|(_, target)| matches!(target, Endpoint::Fixed(id) if id.is_empty() || id.len() > 4096 || id.contains('\0'))) {
         return Err("Некорректный идентификатор аудиоустройства".into());
     }
     let (tx, receiver) = mpsc::sync_channel(16);
@@ -226,10 +455,10 @@ pub fn start_capture(mic_id: Option<String>, loopback_id: Option<String>) -> Res
     let stop = Arc::new(AtomicBool::new(false));
     let errors = Arc::new(Mutex::new(None));
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
-    for (source, id) in selected {
+    for (source, target) in selected {
         let tx = tx.clone(); let ready = ready_tx.clone(); let stopping = stop.clone(); let errors = errors.clone();
         match thread::Builder::new().name(format!("capture-{source:?}")).spawn(move || {
-            let result = std::panic::catch_unwind(|| capture_device(source, &id, &tx, &ready, &stopping))
+            let result = std::panic::catch_unwind(|| capture_source(source, target, &tx, &ready, &stopping))
                 .unwrap_or_else(|_| Err("Поток аудиоустройства аварийно завершился".into()));
             if let Err(error) = result {
                 let _ = ready.send(Err(error.clone()));
@@ -266,6 +495,14 @@ pub fn start_capture(mic_id: Option<String>, loopback_id: Option<String>) -> Res
     Ok(CaptureSession { receiver, stop: CaptureStop(stop), coordinator: Some(coordinator) })
 }
 
+#[cfg(target_os = "linux")]
+fn capture_source(source: AudioSource, target: Endpoint, tx: &SyncSender<AudioEvent>, ready: &mpsc::Sender<Result<(), String>>, stop: &AtomicBool) -> Result<(), String> {
+    match target {
+        Endpoint::Fixed(id) => capture_device(source, &id, tx, ready, stop),
+        Endpoint::Auto => Err("Выбери устройство звука в настройках".into()),
+    }
+}
+
 fn emit_segment(tx: &SyncSender<AudioEvent>, mut segment: AudioSegment) -> Result<(), String> {
     segment.ready_at = Instant::now();
     tx.try_send(AudioEvent::Segment(segment)).map_err(|error| match error {
@@ -278,7 +515,7 @@ fn recover_discontinuity(tx: &SyncSender<AudioEvent>, splitter: &mut Segmenter, 
     last_warning: &mut Option<Instant>) -> Result<(), String> {
     let now = Instant::now();
     if last_warning.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1)) {
-        let label = match source { AudioSource::Microphone => "Микрофон", AudioSource::System => "Системный звук" };
+        let label = match source { AudioSource::Microphone => "Микрофон", AudioSource::System => "Звук компьютера" };
         tx.try_send(AudioEvent::Warning(format!("{label}: возможен пропуск речи на границе фраз. Распознавание продолжается.")))
             .map_err(|error| match error {
                 TrySendError::Full(_) => "Очередь звука заполнена. Захват остановлен.".to_string(),
@@ -291,96 +528,457 @@ fn recover_discontinuity(tx: &SyncSender<AudioEvent>, splitter: &mut Segmenter, 
 }
 
 #[cfg(windows)]
-fn capture_device(source: AudioSource, id: &str, tx: &SyncSender<AudioEvent>, ready: &mpsc::Sender<Result<(), String>>, stop: &AtomicBool) -> Result<(), String> {
-    let _com = ComApartment::new()?;
-    let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
-    let device = enumerator.get_device(id).map_err(|e| format!("Аудиоустройство недоступно: {e}"))?;
-    let direction = if source == AudioSource::Microphone { Direction::Capture } else { Direction::Render };
-    if device.get_direction() != direction { return Err("Источник звука не соответствует выбранному устройству".into()); }
-    let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
-    let format = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE as usize, 1, None);
-    client.initialize_client(&format, Direction::Capture, StreamMode::PollingShared { autoconvert: true, buffer_duration_hns: 2_000_000 }, None)
-        .map_err(|e| format!("Не удалось открыть {source:?}: {e}"))?;
-    let capture = client.get_audiocaptureclient().map_err(|e| e.to_string())?;
-    let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())? as usize;
-    if buffer_frames == 0 || buffer_frames > SAMPLE_RATE as usize * 2 { return Err("Некорректный размер буфера аудиоустройства".into()); }
-    let mut raw = vec![0u8; buffer_frames * 4];
-    let mut splitter = Segmenter::new(source);
-    client.start_stream().map_err(|e| e.to_string())?;
-    let result = (|| {
-        ready.send(Ok(())).map_err(|_| "Запуск звука отменён".to_string())?;
-        let mut received_any = false;
-        let mut level_time = Instant::now();
-        let mut last_packet = level_time;
-        let mut last_poll = level_time;
-        let mut empty_since: Option<Instant> = None;
-        let buffer_duration = frames_duration(buffer_frames);
-        let mut level = -120.0_f32;
-        let mut previous_packet_end: Option<u64> = None;
-        let mut previous_rms = 0.0;
-        let mut last_warning = None;
-        while !stop.load(Ordering::Acquire) {
-            let polled_at = Instant::now();
-            let poll_gap = polled_at.saturating_duration_since(last_poll);
-            last_poll = polled_at;
-            let mut read_packet = false;
-            while capture.get_next_packet_size().map_err(|e| format!("Аудиоустройство отключилось: {e}"))?.unwrap_or(0) > 0 {
-                let (frames, info) = capture.read_from_device(&mut raw).map_err(|e| format!("Ошибка получения звука: {e}"))?;
-                if frames as usize > buffer_frames { return Err("Аудиоустройство превысило размер буфера".into()); }
-                let samples: Vec<f32> = raw[..frames as usize * 4].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
-                let packet_rms = rms(&samples);
-                let idle_boundary = is_idle_loopback_resume(source,
-                    empty_since.map(|empty| polled_at.saturating_duration_since(empty)), poll_gap, buffer_duration);
-                let silent_boundary = is_quiet_stream_boundary(source, poll_gap, buffer_duration,
-                    !splitter.samples.is_empty(), previous_rms, packet_rms);
-                if !received_any || info.flags.data_discontinuity {
-                    audio_diagnostic(serde_json::json!({"pid":std::process::id(),"source":source,"received_any":received_any,
-                        "discontinuity":info.flags.data_discontinuity,"silent":info.flags.silent,"timestamp_error":info.flags.timestamp_error,
-                        "poll_gap_ms":poll_gap.as_secs_f64()*1000.0,"empty_duration_ms":empty_since.map(|empty|polled_at.saturating_duration_since(empty).as_secs_f64()*1000.0),
-                        "last_packet_gap_ms":last_packet.elapsed().as_secs_f64()*1000.0,"buffer_duration_ms":buffer_duration.as_secs_f64()*1000.0,
-                        "buffer_frames":buffer_frames,"packet_frames":frames,"packet_position":info.index,"previous_packet_end":previous_packet_end,
-                        "packet_timestamp":info.timestamp,"rms":packet_rms,"previous_rms":previous_rms,"active_phrase_frames":splitter.samples.len(),
-                        "accepted_idle_boundary":idle_boundary,"accepted_silent_boundary":silent_boundary,
-                        "last_voice_gap_ms":splitter.last_voice.map(|voice|Instant::now().saturating_duration_since(voice).as_secs_f64()*1000.0)}));
-                }
-                // WASAPI permits the first packet to be marked discontinuous at stream startup.
-                // Loopback resumes with a discontinuity after Windows stops producing idle packets.
-                // Quiet transitions are benign; other flags require a warning and marked phrase boundaries.
-                if info.flags.data_discontinuity && received_any && !idle_boundary && !silent_boundary {
-                    // A valid packet with a discontinuity flag is recoverable, unlike GetBuffer failure.
-                    recover_discontinuity(tx, &mut splitter, source, &mut last_warning)?;
-                }
-                read_packet = true;
-                empty_since = None;
-                received_any = true;
-                previous_packet_end = Some(info.index + frames as u64);
-                previous_rms = packet_rms;
-                last_packet = Instant::now();
-                level = (20.0 * packet_rms.max(0.000001).log10()).clamp(-120.0, 0.0);
-                for segment in splitter.push(&samples, last_packet - frames_duration(frames as usize))? { emit_segment(tx, segment)?; }
-                if stop.load(Ordering::Acquire) { break; }
+enum StreamError { Device(String), Capture(String) }
+#[cfg(windows)]
+impl From<String> for StreamError {
+    fn from(value: String) -> Self { Self::Capture(value) }
+}
+
+/// One open WASAPI stream. Each has its own phrase splitter: samples from different devices never mix.
+#[cfg(windows)]
+struct EndpointStream {
+    id: String,
+    name: String,
+    source: AudioSource,
+    client: wasapi::AudioClient,
+    capture: wasapi::AudioCaptureClient,
+    raw: Vec<u8>,
+    buffer_frames: usize,
+    buffer_duration: Duration,
+    splitter: Segmenter,
+    received_any: bool,
+    last_packet: Instant,
+    last_poll: Instant,
+    empty_since: Option<Instant>,
+    level: f32,
+    previous_packet_end: Option<u64>,
+    previous_rms: f32,
+    last_warning: Option<Instant>,
+}
+
+#[cfg(windows)]
+impl EndpointStream {
+    fn open(enumerator: &DeviceEnumerator, source: AudioSource, id: &str) -> Result<Self, String> {
+        let device = enumerator.get_device(id).map_err(|e| format!("Аудиоустройство недоступно: {e}"))?;
+        let direction = if source == AudioSource::Microphone { Direction::Capture } else { Direction::Render };
+        if device.get_direction() != direction { return Err("Источник звука не соответствует выбранному устройству".into()); }
+        let mut client = device.get_iaudioclient().map_err(|e| e.to_string())?;
+        let format = WaveFormat::new(32, 32, SampleType::Float, SAMPLE_RATE as usize, 1, None);
+        client.initialize_client(&format, Direction::Capture, StreamMode::PollingShared { autoconvert: true, buffer_duration_hns: 2_000_000 }, None)
+            .map_err(|e| format!("Не удалось открыть {source:?}: {e}"))?;
+        let capture = client.get_audiocaptureclient().map_err(|e| e.to_string())?;
+        let buffer_frames = client.get_buffer_size().map_err(|e| e.to_string())? as usize;
+        if buffer_frames == 0 || buffer_frames > SAMPLE_RATE as usize * 2 { return Err("Некорректный размер буфера аудиоустройства".into()); }
+        client.start_stream().map_err(|e| e.to_string())?;
+        let now = Instant::now();
+        Ok(Self { id: id.to_owned(), name: device.get_friendlyname().unwrap_or_else(|_| "Устройство Windows".into()), source,
+            client, capture, raw: vec![0u8; buffer_frames * 4], buffer_frames, buffer_duration: frames_duration(buffer_frames),
+            splitter: Segmenter::new(source), received_any: false, last_packet: now, last_poll: now, empty_since: None,
+            level: -120.0, previous_packet_end: None, previous_rms: 0.0, last_warning: None })
+    }
+
+    /// Reads every waiting packet. After a device error the collected speech stays in the
+    /// splitter until `close` hands it over.
+    fn poll(&mut self, tx: &SyncSender<AudioEvent>, stop: &AtomicBool) -> Result<(), StreamError> {
+        use StreamError::Device;
+        let polled_at = Instant::now();
+        let poll_gap = polled_at.saturating_duration_since(self.last_poll);
+        self.last_poll = polled_at;
+        let mut read_packet = false;
+        while self.capture.get_next_packet_size().map_err(|e| Device(format!("Аудиоустройство отключилось: {e}")))?.unwrap_or(0) > 0 {
+            let (frames, info) = self.capture.read_from_device(&mut self.raw).map_err(|e| Device(format!("Ошибка получения звука: {e}")))?;
+            if frames as usize > self.buffer_frames { return Err(Device("Аудиоустройство превысило размер буфера".into())); }
+            let samples: Vec<f32> = self.raw[..frames as usize * 4].chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+            let packet_rms = rms(&samples);
+            let idle_boundary = is_idle_loopback_resume(self.source,
+                self.empty_since.map(|empty| polled_at.saturating_duration_since(empty)), poll_gap, self.buffer_duration);
+            let silent_boundary = is_quiet_stream_boundary(self.source, poll_gap, self.buffer_duration,
+                !self.splitter.samples.is_empty(), self.previous_rms, packet_rms);
+            if !self.received_any || info.flags.data_discontinuity {
+                audio_diagnostic(serde_json::json!({"pid":std::process::id(),"source":self.source,"device":self.name,"received_any":self.received_any,
+                    "discontinuity":info.flags.data_discontinuity,"silent":info.flags.silent,"timestamp_error":info.flags.timestamp_error,
+                    "poll_gap_ms":poll_gap.as_secs_f64()*1000.0,"empty_duration_ms":self.empty_since.map(|empty|polled_at.saturating_duration_since(empty).as_secs_f64()*1000.0),
+                    "last_packet_gap_ms":self.last_packet.elapsed().as_secs_f64()*1000.0,"buffer_duration_ms":self.buffer_duration.as_secs_f64()*1000.0,
+                    "buffer_frames":self.buffer_frames,"packet_frames":frames,"packet_position":info.index,"previous_packet_end":self.previous_packet_end,
+                    "packet_timestamp":info.timestamp,"rms":packet_rms,"previous_rms":self.previous_rms,"active_phrase_frames":self.splitter.samples.len(),
+                    "accepted_idle_boundary":idle_boundary,"accepted_silent_boundary":silent_boundary,
+                    "last_voice_gap_ms":self.splitter.last_voice.map(|voice|Instant::now().saturating_duration_since(voice).as_secs_f64()*1000.0)}));
             }
-            if !read_packet && empty_since.is_none() { empty_since = Some(polled_at); }
+            // WASAPI permits the first packet to be marked discontinuous at stream startup.
+            // Loopback resumes with a discontinuity after Windows stops producing idle packets.
+            // Quiet transitions are benign; other flags require a warning and marked phrase boundaries.
+            if info.flags.data_discontinuity && self.received_any && !idle_boundary && !silent_boundary {
+                // A valid packet with a discontinuity flag is recoverable, unlike GetBuffer failure.
+                recover_discontinuity(tx, &mut self.splitter, self.source, &mut self.last_warning)?;
+            }
+            read_packet = true;
+            self.empty_since = None;
+            self.received_any = true;
+            self.previous_packet_end = Some(info.index + frames as u64);
+            self.previous_rms = packet_rms;
+            self.last_packet = Instant::now();
+            self.level = (20.0 * packet_rms.max(0.000001).log10()).clamp(-120.0, 0.0);
+            for segment in self.splitter.push(&samples, self.last_packet - frames_duration(frames as usize))? { emit_segment(tx, segment)?; }
+            if stop.load(Ordering::Acquire) { break; }
+        }
+        if !read_packet && self.empty_since.is_none() { self.empty_since = Some(polled_at); }
+        if let Some(segment) = self.splitter.expire(Instant::now()) { emit_segment(tx, segment)?; }
+        Ok(())
+    }
+
+    fn level(&self, now: Instant) -> f32 {
+        if now.saturating_duration_since(self.last_packet) > Duration::from_millis(150) { -120.0 } else { self.level }
+    }
+
+    /// Stops the stream and hands over the speech collected so far. `lost` marks a phrase
+    /// that the device cut short.
+    fn close(mut self, tx: &SyncSender<AudioEvent>, lost: bool) -> Result<(), String> {
+        let _ = self.client.stop_stream();
+        if lost { self.splitter.unreliable = true; }
+        self.splitter.flush(Instant::now()).map_or(Ok(()), |segment| emit_segment(tx, segment))
+    }
+}
+
+/// What a source should listen to right now, and what to tell the user while none of it is available.
+#[cfg(windows)]
+struct Plan { ids: Vec<String>, waiting: String }
+
+#[cfg(windows)]
+fn send_route(tx: &SyncSender<AudioEvent>, stop: &AtomicBool, mut event: AudioEvent) -> Result<(), String> {
+    // A route change is rare and must reach the user, but shutdown may not wait for a full queue.
+    while !stop.load(Ordering::Acquire) {
+        match tx.try_send(event) {
+            Ok(()) => break,
+            Err(TrySendError::Full(unsent)) => { event = unsent; thread::sleep(Duration::from_millis(10)); }
+            Err(TrySendError::Disconnected(_)) => return Err("Получатель звука закрыт".into()),
+        }
+    }
+    Ok(())
+}
+
+/// Keeps `source` attached to the devices that `plan` names, reopening them as they come and
+/// go. A missing or failing device never ends the capture: the source waits for it.
+#[cfg(windows)]
+fn follow(enumerator: &DeviceEnumerator, source: AudioSource, mut plan: impl FnMut(Instant, bool) -> Plan,
+    changed: &AtomicBool, tx: &SyncSender<AudioEvent>, stop: &AtomicBool) -> Result<(), String> {
+    const REPLAN: Duration = Duration::from_millis(300);
+    // Drivers may invalidate a stream before Windows announces its replacement.
+    const RETRY: Duration = Duration::from_millis(350);
+    let mut streams: Vec<EndpointStream> = Vec::new();
+    let mut failed: Vec<(String, Instant)> = Vec::new();
+    let mut reported: Option<(Vec<String>, String)> = None;
+    let (mut replan_at, mut level_at) = (Instant::now(), Instant::now());
+    let result = (|| -> Result<(), String> {
+        while !stop.load(Ordering::Acquire) {
             let now = Instant::now();
-            if let Some(segment) = splitter.expire(now) { emit_segment(tx, segment)?; }
-            if now.saturating_duration_since(level_time) >= Duration::from_millis(100) {
-                if now.saturating_duration_since(last_packet) > Duration::from_millis(150) { level = -120.0; }
+            let devices_changed = changed.swap(false, Ordering::AcqRel);
+            if devices_changed || now >= replan_at {
+                replan_at = now + REPLAN;
+                if devices_changed { failed.clear(); }
+                let wanted = plan(now, devices_changed);
+                let mut index = 0;
+                while index < streams.len() {
+                    if wanted.ids.contains(&streams[index].id) { index += 1; } else { streams.remove(index).close(tx, false)?; }
+                }
+                failed.retain(|(lost, until)| wanted.ids.contains(lost) && now < *until);
+                for id in &wanted.ids {
+                    if streams.iter().any(|stream| &stream.id == id) || failed.iter().any(|(lost, _)| lost == id) { continue; }
+                    match EndpointStream::open(enumerator, source, id) {
+                        Ok(stream) => streams.push(stream),
+                        Err(reason) => {
+                            audio_diagnostic(serde_json::json!({"pid":std::process::id(),"source":source,"device":id,"not_opened":reason}));
+                            failed.push((id.clone(), now + RETRY));
+                        }
+                    }
+                }
+                let ids: Vec<String> = streams.iter().map(|stream| stream.id.clone()).collect();
+                let status = if streams.is_empty() { wanted.waiting }
+                    else { streams.iter().map(|stream| stream.name.as_str()).collect::<Vec<_>>().join(" + ") };
+                if reported.as_ref().is_none_or(|(known, text)| *known != ids || *text != status) {
+                    let devices = streams.iter().map(|stream| AudioDevice { id: stream.id.clone(), name: stream.name.clone(), is_default: false }).collect();
+                    send_route(tx, stop, AudioEvent::Route { source, devices, status: status.clone() })?;
+                    reported = Some((ids, status));
+                }
+                // A device that failed is tried again as soon as its pause ends, not a whole round later.
+                if let Some(until) = failed.iter().map(|(_, until)| *until).min() { replan_at = replan_at.min(until); }
+            }
+            let mut index = 0;
+            while index < streams.len() {
+                match streams[index].poll(tx, stop) {
+                    Ok(()) => index += 1,
+                    Err(StreamError::Capture(error)) => return Err(error),
+                    Err(StreamError::Device(reason)) => {
+                        let lost = streams.remove(index);
+                        audio_diagnostic(serde_json::json!({"pid":std::process::id(),"source":source,"device":lost.name,"lost":reason}));
+                        failed.push((lost.id.clone(), Instant::now() + RETRY));
+                        lost.close(tx, true)?;
+                        replan_at = Instant::now();
+                    }
+                }
+            }
+            let now = Instant::now();
+            if now.saturating_duration_since(level_at) >= Duration::from_millis(100) {
+                let dbfs = streams.iter().map(|stream| stream.level(now)).fold(-120.0_f32, f32::max);
                 // Meter updates may be dropped; captured speech is never silently discarded.
-                let _ = tx.try_send(AudioEvent::Level { source, dbfs: level });
-                level_time = now;
+                let _ = tx.try_send(AudioEvent::Level { source, dbfs });
+                level_at = now;
             }
             thread::sleep(Duration::from_millis(10));
         }
-        if let Some(segment) = splitter.flush(Instant::now()) { emit_segment(tx, segment)?; }
         Ok(())
     })();
-    let stopped = client.stop_stream().map_err(|e| format!("Ошибка остановки аудиоустройства: {e}"));
-    result.and(stopped)
+    // A normal stop keeps the speech still in the buffers. After a pipeline failure nobody listens.
+    for stream in streams {
+        let closed = stream.close(tx, false);
+        if result.is_ok() { closed?; }
+    }
+    result
+}
+
+#[cfg(windows)]
+fn default_id(enumerator: &DeviceEnumerator, direction: Direction, role: wasapi::Role) -> Option<String> {
+    enumerator.get_default_device_for_role(direction, role).and_then(|device| device.get_id()).ok()
+}
+
+/// True while another program plays sound to this device. Reading the sessions opens no stream,
+/// so the check never wakes a Bluetooth headset.
+#[cfg(windows)]
+fn endpoint_in_use(enumerator: &DeviceEnumerator, id: &str) -> bool {
+    let own = std::process::id();
+    (|| -> Result<bool, wasapi::WasapiError> {
+        let sessions = enumerator.get_device(id)?.get_iaudiosessionmanager()?.get_audiosessionenumerator()?;
+        for index in 0..sessions.get_count()? {
+            let session = sessions.get_session(index)?;
+            if matches!(session.get_state(), Ok(wasapi::SessionState::Active)) && session.get_process_id().map_or(true, |pid| pid != own) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })().unwrap_or(false)
+}
+
+#[cfg(windows)]
+fn capture_source(source: AudioSource, target: Endpoint, tx: &SyncSender<AudioEvent>, ready: &mpsc::Sender<Result<(), String>>, stop: &AtomicBool) -> Result<(), String> {
+    let _com = ComApartment::new()?;
+    let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
+    // Starts raised, so the first plan reads the current devices.
+    let changed = Arc::new(AtomicBool::new(true));
+    let _registration = watch(&enumerator, changed.clone())?;
+    // Devices are resolved on this thread after the watcher is registered, never inside its callback.
+    ready.send(Ok(())).map_err(|_| "Запуск звука отменён".to_string())?;
+    match target {
+        Endpoint::Fixed(id) => {
+            let name = enumerator.get_device(&id).and_then(|device| device.get_friendlyname()).ok();
+            let waiting = name.map_or_else(|| "Жду выбранное устройство".to_string(), |name| format!("Жду устройство «{name}»"));
+            follow(&enumerator, source, |_, _| Plan { ids: vec![id.clone()], waiting: waiting.clone() }, &changed, tx, stop)
+        }
+        Endpoint::Auto if source == AudioSource::Microphone => {
+            let mut chosen = None;
+            follow(&enumerator, source, |_, devices_changed| {
+                // Asked again while nothing is chosen, and kept when a reading fails: one failed
+                // reading must neither leave the source waiting forever nor close a working stream.
+                if devices_changed || chosen.is_none() {
+                    if let Ok(found) = microphones(&enumerator) { chosen = found.preferred; }
+                }
+                Plan { ids: chosen.iter().cloned().collect(), waiting: "Жду микрофон".into() }
+            }, &changed, tx, stop)
+        }
+        Endpoint::Auto => {
+            let (mut console, mut communications, mut linger) = (None, None, Linger::default());
+            follow(&enumerator, source, |now, devices_changed| {
+                if devices_changed || console.is_none() || communications.is_none() {
+                    console = default_id(&enumerator, Direction::Render, wasapi::Role::Console);
+                    let call = default_id(&enumerator, Direction::Render, wasapi::Role::Communications);
+                    // Sound heard on the previous device for calls says nothing about a new one.
+                    if call != communications { linger = Linger::default(); }
+                    communications = call;
+                }
+                // Programs for calls play to Windows' device for calls. With a Bluetooth headset
+                // that is a second output, and its sound never reaches the main one.
+                let call = communications.as_ref().filter(|id| Some(*id) != console.as_ref());
+                let in_use = call.is_some_and(|id| linger.update(now, endpoint_in_use(&enumerator, id)));
+                Plan { ids: plan_outputs(console.clone(), communications.clone(), in_use), waiting: "Жду устройство вывода Windows".into() }
+            }, &changed, tx, stop)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Opens the real default output and microphone for a moment. Nothing is played, recorded or saved."]
+    fn automatic_sources_open_what_windows_uses_now() {
+        let devices = enumerate_devices().unwrap();
+        let output = devices.loopbacks.iter().find(|d| d.is_default).expect("requires an output device").id.clone();
+        let microphone = devices.preferred_microphone.expect("requires a microphone");
+        let mut session = start_capture(Some(Endpoint::Auto), Some(Endpoint::Auto)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let (mut heard_output, mut heard_microphone) = (false, false);
+        while !(heard_output && heard_microphone) && Instant::now() < deadline {
+            match session.receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(AudioEvent::Route { source: AudioSource::System, devices, .. }) => heard_output = devices.iter().any(|d| d.id == output),
+                Ok(AudioEvent::Route { source: AudioSource::Microphone, devices, .. }) => heard_microphone = devices.iter().any(|d| d.id == microphone),
+                Ok(AudioEvent::Stopped | AudioEvent::Error(_)) | Err(_) => break,
+                _ => {}
+            }
+        }
+        session.request_stop();
+        while !matches!(session.receiver.recv_timeout(Duration::from_secs(3)).unwrap(), AudioEvent::Stopped) {}
+        session.join().unwrap();
+        assert!(heard_output && heard_microphone, "output {heard_output}, microphone {heard_microphone}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Opens real loopback devices. No playback, microphone capture or system settings changes."]
+    fn a_source_rebinds_as_its_devices_come_and_go() {
+        let devices = enumerate_devices().unwrap().loopbacks;
+        let a = devices.iter().find(|d| d.is_default).expect("requires a default output").id.clone();
+        // With a single output the test still covers losing the device and getting it back.
+        let b = devices.iter().find(|d| d.id != a).map(|d| d.id.clone());
+        let route = Arc::new(Mutex::new(vec![a.clone()]));
+        let changed = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel(16);
+        let worker = {
+            let (route, changed, stop) = (route.clone(), changed.clone(), stop.clone());
+            thread::spawn(move || {
+                let _com = ComApartment::new()?;
+                let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
+                follow(&enumerator, AudioSource::System, |_, _| Plan { ids: route.lock().unwrap().clone(), waiting: "Жду".into() }, &changed, &tx, &stop)
+            })
+        };
+        let set = |ids: Vec<String>| { *route.lock().unwrap() = ids; changed.store(true, Ordering::Release); };
+        let expect_route = |ids: &[&str], status_fragment: &str| -> Result<(), String> {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())).map_err(|e| format!("{ids:?}: {e}"))? {
+                    AudioEvent::Route { devices, status, .. } if devices.iter().map(|d| d.id.as_str()).eq(ids.iter().copied()) && status.contains(status_fragment) => return Ok(()),
+                    AudioEvent::Error(e) => return Err(e),
+                    _ if Instant::now() >= deadline => return Err(format!("Timed out waiting for {ids:?}")),
+                    _ => {}
+                }
+            }
+        };
+        let checked = (|| {
+            expect_route(&[&a], "")?;
+            if let Some(b) = &b {
+                set(vec![b.clone()]); expect_route(&[b], "")?;
+                set(vec![a.clone(), b.clone()]); expect_route(&[b, &a], "")?;
+                set(vec![a.clone()]); expect_route(&[&a], "")?;
+            }
+            set(vec![]); expect_route(&[], "Жду")?;
+            // A device that cannot be opened keeps the source waiting; the working one still opens beside it.
+            set(vec!["unavailable-endpoint".into(), a.clone()]); expect_route(&[&a], "")?;
+            set(vec!["unavailable-endpoint".into()]); expect_route(&[], "Жду")
+        })();
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap().unwrap();
+        checked.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Opens the real default microphone for a moment. Nothing is played, recorded or saved."]
+    fn a_missing_pinned_output_waits_while_the_microphone_keeps_working() {
+        let mic = enumerate_devices().unwrap().microphones.into_iter().find(|d| d.is_default).expect("requires a microphone");
+        let mut session = start_capture(Some(Endpoint::Fixed(mic.id.clone())), Some(Endpoint::Fixed("unavailable-test-output".into())))
+            .expect("a pinned device that is not connected must not fail the start");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let (mut mic_level, mut output_waiting, mut stopped) = (false, false, false);
+        while !(mic_level && output_waiting) && Instant::now() < deadline {
+            match session.receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(AudioEvent::Level { source: AudioSource::Microphone, dbfs }) => mic_level |= dbfs > -120.0,
+                Ok(AudioEvent::Route { source: AudioSource::System, devices, status }) => output_waiting = devices.is_empty() && status.contains("Жду"),
+                Ok(AudioEvent::Stopped | AudioEvent::Error(_)) | Err(_) => { stopped = true; break; }
+                _ => {}
+            }
+        }
+        session.request_stop();
+        while !stopped && !matches!(session.receiver.recv_timeout(Duration::from_secs(3)).unwrap(), AudioEvent::Stopped) {}
+        session.join().unwrap();
+        assert!(mic_level && output_waiting && !stopped, "microphone {mic_level}, output waiting {output_waiting}, stopped {stopped}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Plays three seconds of digital silence from a helper process to the default output."]
+    fn another_program_playing_sound_marks_the_output_as_in_use() {
+        let _com = ComApartment::new().unwrap();
+        let enumerator = DeviceEnumerator::new().unwrap();
+        let output = default_id(&enumerator, Direction::Render, wasapi::Role::Console).expect("requires an output device");
+        if endpoint_in_use(&enumerator, &output) { eprintln!("Skipped: another program is already playing sound."); return; }
+        let wav = std::env::temp_dir().join(format!("wwt-silence-{}.wav", std::process::id()));
+        let frames = 3 * 8000_u32;
+        let mut bytes = Vec::from(*b"RIFF");
+        bytes.extend((36 + frames * 2).to_le_bytes());
+        bytes.extend(*b"WAVEfmt ");
+        bytes.extend([16, 0, 0, 0, 1, 0, 1, 0]);
+        bytes.extend(8000_u32.to_le_bytes());
+        bytes.extend(16000_u32.to_le_bytes());
+        bytes.extend([2, 0, 16, 0]);
+        bytes.extend(*b"data");
+        bytes.extend((frames * 2).to_le_bytes());
+        bytes.resize(bytes.len() + frames as usize * 2, 0);
+        std::fs::write(&wav, bytes).unwrap();
+        let mut player = std::process::Command::new("powershell").args(["-NoProfile", "-Command"])
+            .arg(format!("(New-Object System.Media.SoundPlayer '{}').PlaySync()", wav.display())).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut seen = false;
+        while !seen && Instant::now() < deadline { seen = endpoint_in_use(&enumerator, &output); thread::sleep(Duration::from_millis(50)); }
+        let _ = player.wait();
+        let _ = std::fs::remove_file(wav);
+        assert!(seen, "A sound played by another process must be visible as an active session");
+    }
+    #[cfg(windows)]
+    #[test]
+    fn automatic_output_adds_the_call_device_only_while_a_call_plays_there() {
+        let (music, call) = (Some("stereo".to_string()), Some("hands-free".to_string()));
+        assert_eq!(plan_outputs(music.clone(), call.clone(), false), ["stereo"]);
+        assert_eq!(plan_outputs(music.clone(), call.clone(), true), ["stereo", "hands-free"]);
+        // One device serves both roles: it is opened once.
+        assert_eq!(plan_outputs(music.clone(), music, true), ["stereo"]);
+        assert_eq!(plan_outputs(None, call.clone(), true), ["hands-free"]);
+        assert!(plan_outputs(None, call, false).is_empty());
+        assert!(plan_outputs(None, None, true).is_empty());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn automatic_microphone_avoids_a_bluetooth_headset_while_another_microphone_exists() {
+        let mic = |id: &str, hands_free| Microphone { id: id.into(), hands_free, physical: true };
+        let both = [mic("headset", true), mic("laptop", false)];
+        assert_eq!(choose_microphone(Some("headset"), &both), Some("laptop".into()));
+        assert_eq!(choose_microphone(Some("laptop"), &both), Some("laptop".into()));
+        // A headset is still better than no microphone at all.
+        assert_eq!(choose_microphone(Some("headset"), &[mic("headset", true)]), Some("headset".into()));
+        assert_eq!(choose_microphone(Some("usb"), &[mic("headset", true), mic("usb", false), mic("laptop", false)]), Some("usb".into()));
+        assert_eq!(choose_microphone(None, &both), None);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn automatic_microphone_never_swaps_a_headset_for_a_virtual_device() {
+        // A virtual cable or "Stereo Mix" records no voice: the headset stays the better choice.
+        let devices = [Microphone { id: "virtual-cable".into(), hands_free: false, physical: false },
+                       Microphone { id: "headset".into(), hands_free: true, physical: true }];
+        assert_eq!(choose_microphone(Some("headset"), &devices), Some("headset".into()));
+        let with_laptop = [devices[0].clone(), devices[1].clone(), Microphone { id: "laptop".into(), hands_free: false, physical: true }];
+        assert_eq!(choose_microphone(Some("headset"), &with_laptop), Some("laptop".into()));
+        // A virtual device the user made the default is still respected.
+        assert_eq!(choose_microphone(Some("virtual-cable"), &with_laptop), Some("virtual-cable".into()));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_call_device_stays_attached_for_a_moment_after_the_call_goes_quiet() {
+        let mut linger = Linger::default();
+        let t = Instant::now();
+        assert!(!linger.update(t, false));
+        assert!(linger.update(t, true));
+        assert!(linger.update(t + Duration::from_secs(4), false));
+        assert!(!linger.update(t + Duration::from_secs(6), false));
+    }
     fn feed(segmenter: &mut Segmenter, value: f32, seconds: f64, origin: Instant, output: &mut Vec<AudioSegment>) {
         for block in 0..(seconds * 50.0) as u32 {
             output.extend(segmenter.push(&vec![value; 320], origin + Duration::from_millis(block as u64 * 20)).unwrap());
@@ -422,10 +1020,79 @@ mod tests {
     fn long_speech_is_bounded_without_dropped_samples() {
         let mut s = Segmenter::new(AudioSource::System);
         let t = Instant::now(); let mut out = vec![];
-        feed(&mut s, 0.1, 31.0, t, &mut out);
-        if let Some(last) = s.expire(t + Duration::from_secs(32)) { out.push(last); }
-        assert_eq!(out.iter().map(|s| s.samples.len()).sum::<usize>(), 31 * SAMPLE_RATE as usize);
-        assert!(out.iter().all(|s| s.samples.len() <= 15 * SAMPLE_RATE as usize));
+        feed(&mut s, 0.1, 61.0, t, &mut out);
+        if let Some(last) = s.expire(t + Duration::from_secs(62)) { out.push(last); }
+        assert_eq!(out.iter().map(|s| s.samples.len()).sum::<usize>(), 61 * SAMPLE_RATE as usize);
+        assert!(out.iter().all(|s| s.samples.len() <= 20 * SAMPLE_RATE as usize));
+        // Whisper needs context: a forced split must not produce tiny fragments either.
+        assert!(out[..out.len() - 1].iter().all(|s| s.samples.len() >= 14 * SAMPLE_RATE as usize));
+    }
+    #[test]
+    fn long_phrase_ends_at_a_breath_pause_instead_of_a_timer() {
+        let mut s = Segmenter::new(AudioSource::System);
+        let t = Instant::now(); let mut out = vec![];
+        feed(&mut s, 0.1, 9.0, t, &mut out);
+        feed(&mut s, 0.0, 0.5, t + Duration::from_secs(9), &mut out);
+        feed(&mut s, 0.1, 3.0, t + Duration::from_millis(9500), &mut out);
+        feed(&mut s, 0.0, 0.8, t + Duration::from_millis(12500), &mut out);
+        assert_eq!(out.len(), 2);
+        // 9 s of speech plus the 400 ms of silence that closes a phrase of this length.
+        assert_eq!(out[0].samples.len(), 150_400);
+        assert_eq!(out[0].speech_end, t + Duration::from_secs(9));
+        // 100 ms of pre-roll, 3 s of speech and the pause that closes a short phrase:
+        // 650 ms, reached at the 660 ms boundary of these 20 ms test blocks.
+        assert_eq!(out[1].samples.len(), 60_160);
+    }
+    #[test]
+    fn the_pause_that_ends_a_phrase_shrinks_as_the_phrase_grows() {
+        // (seconds of speech, pause in ms, whether the pause must end the phrase)
+        let cases = [(3.0, 500, false), (3.0, 700, true), (7.0, 360, false), (7.0, 440, true),
+                     (12.0, 200, false), (12.0, 300, true), (16.0, 160, false), (16.0, 200, true)];
+        for (speech, pause_ms, splits) in cases {
+            let mut s = Segmenter::new(AudioSource::Microphone);
+            let t = Instant::now(); let mut out = vec![];
+            let pause_at = t + Duration::from_secs_f64(speech);
+            feed(&mut s, 0.1, speech, t, &mut out);
+            feed(&mut s, 0.0, pause_ms as f64 / 1000.0, pause_at, &mut out);
+            let resumed = pause_at + Duration::from_millis(pause_ms);
+            feed(&mut s, 0.1, 1.0, resumed, &mut out);
+            feed(&mut s, 0.0, 0.8, resumed + Duration::from_secs(1), &mut out);
+            assert_eq!(out.len(), if splits { 2 } else { 1 }, "{speech} s of speech, {pause_ms} ms pause");
+        }
+    }
+    #[test]
+    fn a_forced_split_keeps_its_remainder_when_the_stream_had_holes() {
+        let mut s = Segmenter::new(AudioSource::System);
+        let t = Instant::now(); let mut out = vec![];
+        // Loopback delivers nothing while the far side of a call stutters: three 300 ms holes.
+        feed(&mut s, 0.1, 1.0, t, &mut out);
+        feed(&mut s, 0.1, 1.0, t + Duration::from_millis(1300), &mut out);
+        feed(&mut s, 0.1, 1.0, t + Duration::from_millis(2600), &mut out);
+        feed(&mut s, 0.1, 17.0, t + Duration::from_millis(3900), &mut out);
+        assert_eq!(out.len(), 1, "20 s of samples force one split");
+        // The capture loop checks for a finished phrase right after every packet.
+        out.extend(s.expire(t + Duration::from_millis(20_910)));
+        feed(&mut s, 0.1, 2.0, t + Duration::from_millis(20_900), &mut out);
+        feed(&mut s, 0.0, 0.8, t + Duration::from_millis(22_900), &mut out);
+        assert_eq!(out.len(), 2, "the remainder continues as one phrase");
+        // 22 s of speech and the 660 ms of silence that closes the second phrase.
+        assert_eq!(out.iter().map(|s| s.samples.len()).sum::<usize>(), 22 * SAMPLE_RATE as usize + 10_560);
+    }
+    #[test]
+    fn speech_without_pauses_is_split_at_its_quietest_moment() {
+        let mut s = Segmenter::new(AudioSource::System);
+        let t = Instant::now(); let mut out = vec![];
+        feed(&mut s, 0.1, 17.0, t, &mut out);
+        // Softer than the surrounding speech, but still far above the voice gate: not a pause.
+        feed(&mut s, 0.01, 0.2, t + Duration::from_secs(17), &mut out);
+        feed(&mut s, 0.1, 7.8, t + Duration::from_millis(17200), &mut out);
+        if let Some(last) = s.expire(t + Duration::from_secs(27)) { out.push(last); }
+        assert_eq!(out.len(), 2);
+        let cut = out[0].samples.len();
+        assert!((272_000..=275_200).contains(&cut), "the split landed at sample {cut}");
+        assert_eq!(out.iter().map(|s| s.samples.len()).sum::<usize>(), 25 * SAMPLE_RATE as usize);
+        assert_eq!(out[1].started_at, out[0].started_at + frames_duration(cut));
+        assert!(!out[0].unreliable && !out[1].unreliable);
     }
     #[test]
     fn rejects_nonfinite_samples() {
@@ -490,7 +1157,8 @@ mod tests {
         let mut s = Segmenter::new(AudioSource::System);
         let mut last_warning = None;
         assert!(recover_discontinuity(&tx, &mut s, AudioSource::System, &mut last_warning).is_ok());
-        assert!(matches!(rx.try_recv(), Ok(AudioEvent::Warning(_))));
+        // The warning names the source the way the window does.
+        assert!(matches!(rx.try_recv(), Ok(AudioEvent::Warning(text)) if text.starts_with("Звук компьютера:")));
         let mut out = vec![]; let t = Instant::now();
         feed(&mut s, 0.2, 0.6, t, &mut out);
         feed(&mut s, 0.0, 0.8, t + Duration::from_millis(600), &mut out);

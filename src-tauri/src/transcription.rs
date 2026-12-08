@@ -5,14 +5,41 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use serde_json::{json, Value};
+use crate::core::SpeechLanguage;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct WarmupResult { pub load_seconds: f64, pub warmup_seconds: f64 }
+pub struct WarmupResult {
+    pub load_seconds: f64,
+    pub warmup_seconds: f64,
+    /// The model that was actually loaded: the automatic choice depends on what is downloaded.
+    #[serde(default)]
+    pub model: String,
+}
+
+fn transcribe_header(samples: usize, hint: &str, language: SpeechLanguage) -> Value {
+    let mut header = json!({"command":"transcribe","samples":samples,"language":language.code()});
+    let hint = hint.trim();
+    if !hint.is_empty() { header["hint"] = hint.into(); }
+    header
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct Transcription { pub text: String, pub seconds: f64 }
+pub struct Transcription {
+    pub text: String, pub seconds: f64,
+    /// The language the phrase was decoded in: "ru" or "en".
+    #[serde(default)]
+    pub language: String,
+}
+
+fn check_transcription(result: Transcription) -> Result<Transcription, String> {
+    if result.text.len() > 50000 || !result.seconds.is_finite() || result.seconds < 0.0 {
+        return Err("Whisper вернул некорректную расшифровку".into());
+    }
+    if !["ru", "en"].contains(&result.language.as_str()) { return Err("Whisper вернул неизвестный язык фразы".into()); }
+    Ok(result)
+}
 
 fn encode_audio(samples: &[f32]) -> Result<Vec<u8>, String> {
     if samples.len() > 320000 || samples.iter().any(|value| !value.is_finite()) {
@@ -23,27 +50,55 @@ fn encode_audio(samples: &[f32]) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// How the worker starts.
+#[derive(Debug, PartialEq)]
+struct Launch<'a> {
+    /// The folder with the NVIDIA libraries. Without it the worker runs on the processor.
+    cuda: Option<&'a Path>,
+    /// What the user should know about how recognition runs.
+    notice: Option<String>,
+}
+
+/// The start of the notice shown when recognition runs without the graphics card.
+pub const PROCESSOR_NOTICE: &str = "Распознавание идёт на процессоре, медленнее обычного.";
+
+fn launch_plan<'a>(python_path: &Path, worker_path: &Path, cuda_lib_dir: &'a Path) -> Result<Launch<'a>, String> {
+    #[cfg(target_os = "linux")]
+    if !python_path.is_file() || !worker_path.is_file() {
+        return Err("Для расшифровки установи Whisper командой while-we-talk-setup-whisper и перезапусти приложение.".into());
+    }
+    if !python_path.is_file() {
+        return Err(format!("Не найден Python для Whisper: {}. Укажи верный путь: «Настройки» → «Программы и распознавание» → «Распознавание речи» → «Python для Whisper».", python_path.display()));
+    }
+    if !worker_path.is_file() {
+        return Err(format!("Не найден модуль распознавания: {}. Переустанови While We Talk.", worker_path.display()));
+    }
+    // Linux runs Whisper on the processor.
+    if cfg!(target_os = "linux") { return Ok(Launch { cuda: None, notice: None }); }
+    // The worker loads exactly these folders. A moved or empty folder must not switch recognition off.
+    if ["cublas", "cudnn"].iter().all(|name| cuda_lib_dir.join("nvidia").join(name).join("bin").is_dir()) {
+        return Ok(Launch { cuda: Some(cuda_lib_dir), notice: None });
+    }
+    Ok(Launch { cuda: None, notice: Some(format!("{PROCESSOR_NOTICE} Библиотеки NVIDIA не найдены в папке {}. Укажи верную папку: «Настройки» → «Программы и распознавание» → «Распознавание речи» → «Папка с библиотеками NVIDIA».", cuda_lib_dir.display())) })
+}
+
 pub struct Transcriber {
     child: Child,
     input: BufWriter<ChildStdin>,
     output: Receiver<Result<Value, String>>,
     reader: Option<JoinHandle<()>>,
     healthy: bool,
+    notice: Option<String>,
 }
 
 impl Transcriber {
-    pub fn new(python_path: &Path, worker_path: &Path, cuda_lib_dir: &Path) -> Result<Self, String> {
-        #[cfg(target_os = "linux")]
-        if !python_path.is_file() || !worker_path.is_file() {
-            return Err("Для расшифровки установи Whisper командой while-we-talk-setup-whisper и перезапусти приложение.".into());
-        }
-        #[cfg(windows)]
-        if !python_path.is_file() || !worker_path.is_file() || !cuda_lib_dir.is_dir() {
-            return Err("Проверь пути к Python, локальному Whisper и библиотекам CUDA".into());
-        }
+    /// `model` is "auto", a Whisper model name or a folder with a converted model.
+    pub fn new(python_path: &Path, worker_path: &Path, cuda_lib_dir: &Path, model: &str) -> Result<Self, String> {
+        let launch = launch_plan(python_path, worker_path, cuda_lib_dir)?;
         let mut command = Command::new(python_path);
         command.args(["-X", "utf8", "-u"]).arg(worker_path);
-        if cfg!(windows) { command.arg("--cuda-lib-dir").arg(cuda_lib_dir); }
+        if let Some(folder) = launch.cuda { command.arg("--cuda-lib-dir").arg(folder); }
+        command.arg("--model").arg(model.trim());
         command.env("PYTHONUTF8", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         #[cfg(windows)]
         command.creation_flags(0x08000000);
@@ -67,10 +122,13 @@ impl Transcriber {
                 if tx.try_send(response).is_err() || failed { break; }
             }
         });
-        let mut worker = Self { child, input, output, reader: Some(reader), healthy: true };
+        let mut worker = Self { child, input, output, reader: Some(reader), healthy: true, notice: launch.notice };
         worker.receive("ready", Duration::from_secs(15))?;
         Ok(worker)
     }
+
+    /// What the user should know about how recognition runs, such as running without the graphics card.
+    pub fn notice(&self) -> Option<&str> { self.notice.as_deref() }
 
     fn receive(&mut self, expected: &str, timeout: Duration) -> Result<Value, String> {
         let value = self.output.recv_timeout(timeout).map_err(|_| "Истекло время ожидания локального Whisper".to_string())
@@ -111,14 +169,12 @@ impl Transcriber {
         Ok(result)
     }
 
-    pub fn transcribe(&mut self, samples: &[f32]) -> Result<Transcription, String> {
+    /// `hint` lists names and terms the speakers are likely to use. `language` is the room's speech language.
+    pub fn transcribe(&mut self, samples: &[f32], hint: &str, language: SpeechLanguage) -> Result<Transcription, String> {
         let bytes = encode_audio(samples)?;
-        let value = self.request(json!({"command":"transcribe","samples":samples.len()}), &bytes, "result", Duration::from_secs(60))?;
+        let value = self.request(transcribe_header(samples.len(), hint, language), &bytes, "result", Duration::from_secs(60))?;
         let result: Transcription = serde_json::from_value(value).map_err(|_| "Whisper вернул неверную расшифровку")?;
-        if result.text.len() > 50000 || !result.seconds.is_finite() || result.seconds < 0.0 {
-            return Err("Whisper вернул некорректную расшифровку".into());
-        }
-        Ok(result)
+        check_transcription(result)
     }
 }
 
@@ -144,8 +200,111 @@ mod tests {
         assert_eq!(encode_audio(&[0.25, -0.5]).unwrap(), [0.25_f32.to_le_bytes(), (-0.5_f32).to_le_bytes()].concat());
     }
     #[test]
+    #[ignore = "Runs the real Whisper worker. Needs WWT_TEST_PYTHON and WWT_TEST_SPEECH_F32 (16 kHz mono f32le). On Windows WWT_TEST_CUDA names the NVIDIA libraries; without them the worker runs on the processor. Optional: WWT_TEST_MODEL, WWT_TEST_HINT, WWT_TEST_LANGUAGE (ru, en or ru+en; ru by default)."]
+    fn a_recording_goes_through_phrase_splitting_and_whisper() {
+        let variable = |name: &str| std::env::var(name).unwrap_or_default();
+        let bytes = std::fs::read(variable("WWT_TEST_SPEECH_F32")).expect("WWT_TEST_SPEECH_F32 must name a recording");
+        let samples: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        let worker = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/whisper_worker.py");
+        let model = Some(variable("WWT_TEST_MODEL")).filter(|model| !model.is_empty()).unwrap_or_else(|| "auto".into());
+        let mut whisper = Transcriber::new(Path::new(&variable("WWT_TEST_PYTHON")), &worker, Path::new(&variable("WWT_TEST_CUDA")), &model).unwrap();
+        let loaded = whisper.warmup().unwrap();
+        println!("model: {} (loaded in {:.1} s), notice: {:?}", loaded.model, loaded.load_seconds + loaded.warmup_seconds, whisper.notice());
+        assert!(!loaded.model.is_empty(), "The worker must report the model it loaded");
+        let language = match variable("WWT_TEST_LANGUAGE").as_str() { "en" => SpeechLanguage::En, "ru+en" => SpeechLanguage::RuEn, _ => SpeechLanguage::Ru };
+        let mut heard = 0;
+        for phrase in crate::audio::split_phrases(&samples) {
+            let result = whisper.transcribe(&phrase, &variable("WWT_TEST_HINT"), language).unwrap();
+            println!("PHRASE {:.1} s in {:.2} s | {} | {}", phrase.len() as f64 / crate::audio::SAMPLE_RATE as f64, result.seconds, result.language, result.text);
+            heard += usize::from(!result.text.trim().is_empty());
+        }
+        assert!(heard > 0, "A recording with speech must produce text");
+    }
+    #[test]
+    fn the_longest_phrase_from_the_splitter_fits_one_request() {
+        assert!(encode_audio(&vec![0.1; crate::audio::MAX_FRAMES]).is_ok());
+    }
+    #[test]
+    fn terms_travel_with_the_request_only_when_present() {
+        assert_eq!(transcribe_header(16000, " \n", SpeechLanguage::Ru), json!({"command":"transcribe","samples":16000,"language":"ru"}));
+        assert_eq!(transcribe_header(16000, " SSR, метатеги \n", SpeechLanguage::Ru),
+            json!({"command":"transcribe","samples":16000,"hint":"SSR, метатеги","language":"ru"}));
+    }
+    #[test]
+    fn the_room_language_travels_with_every_phrase() {
+        assert_eq!(transcribe_header(16000, "", SpeechLanguage::En)["language"], "en");
+        assert_eq!(transcribe_header(16000, "", SpeechLanguage::RuEn)["language"], "ru+en");
+    }
+    #[test]
+    fn the_longest_allowed_hint_fits_the_worker_header_limit() {
+        // The worker refuses header lines above 4096 bytes. A control character is the costliest to escape.
+        let header = transcribe_header(320000, &"\u{1}".repeat(400), SpeechLanguage::RuEn).to_string();
+        assert!(header.len() < 4096, "{} bytes", header.len());
+    }
+    #[test]
+    fn a_result_without_a_known_language_is_refused() {
+        let result = |language: &str| Transcription { text: "Hello".into(), seconds: 0.5, language: language.into() };
+        for language in ["de", ""] {
+            assert_eq!(check_transcription(result(language)).unwrap_err(), "Whisper вернул неизвестный язык фразы", "{language}");
+        }
+        assert_eq!(check_transcription(result("en")).unwrap().language, "en");
+        // The earlier checks of a result stay.
+        assert!(check_transcription(Transcription { seconds: f64::NAN, ..result("ru") }).is_err());
+        assert!(check_transcription(Transcription { text: "а".repeat(50001), ..result("ru") }).is_err());
+    }
+    #[test]
     fn rejects_nonfinite_and_oversized_audio() {
         assert!(encode_audio(&[f32::INFINITY]).is_err());
         assert!(encode_audio(&vec![0.1; 320001]).is_err());
+    }
+    #[cfg(windows)]
+    fn scratch(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("wwt-launch-{name}-{:032x}", rand::random::<u128>()))
+    }
+    #[cfg(windows)]
+    fn bundled_worker() -> std::path::PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/whisper_worker.py") }
+    #[cfg(windows)]
+    #[test]
+    fn without_the_nvidia_libraries_recognition_starts_on_the_processor_and_names_the_folder_to_fix() {
+        // A reinstall that wipes the settings brings back a default folder that may not exist.
+        let python = std::env::current_exe().unwrap();
+        let missing = scratch("missing");
+        let empty = scratch("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        // Whisper needs both libraries on the graphics card.
+        let partial = scratch("partial");
+        std::fs::create_dir_all(partial.join("nvidia/cublas/bin")).unwrap();
+        let launches = [&missing, &empty, &partial].map(|folder| launch_plan(&python, &bundled_worker(), folder));
+        std::fs::remove_dir_all(&empty).unwrap();
+        std::fs::remove_dir_all(&partial).unwrap();
+        for (folder, launch) in [&missing, &empty, &partial].into_iter().zip(launches) {
+            let launch = launch.unwrap();
+            assert_eq!(launch.cuda, None);
+            let notice = launch.notice.expect("the user must learn why the graphics card is not used");
+            assert!(notice.contains(&folder.display().to_string()), "{notice}");
+            assert!(notice.contains("«Папка с библиотеками NVIDIA»"), "{notice}");
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_with_the_nvidia_libraries_starts_recognition_on_the_graphics_card() {
+        let python = std::env::current_exe().unwrap();
+        let cuda = scratch("cuda");
+        for name in ["cublas", "cudnn"] { std::fs::create_dir_all(cuda.join("nvidia").join(name).join("bin")).unwrap(); }
+        let launch = launch_plan(&python, &bundled_worker(), &cuda);
+        std::fs::remove_dir_all(&cuda).unwrap();
+        assert_eq!(launch, Ok(Launch { cuda: Some(cuda.as_path()), notice: None }));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_python_or_worker_is_named_in_the_message() {
+        let python = std::env::current_exe().unwrap();
+        let cuda = scratch("cuda");
+        let lost_python = scratch("python").join("python.exe");
+        let error = launch_plan(&lost_python, &bundled_worker(), &cuda).unwrap_err();
+        assert!(error.contains(&lost_python.display().to_string()) && error.contains("«Python для Whisper»"), "{error}");
+        let lost_worker = scratch("worker").join("whisper_worker.py");
+        let error = launch_plan(&python, &lost_worker, &cuda).unwrap_err();
+        assert!(error.contains(&lost_worker.display().to_string()), "{error}");
     }
 }

@@ -93,6 +93,61 @@ test('disabled audio sources have a visible explanation', async ({ page }) => {
   await expect(page.getByText('Выбери источник звука', { exact: true })).toBeVisible();
 });
 
+test('Windows can follow the default output after previously pinning a playback device', async ({ page }) => {
+  await createRoom(page);
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  const output = page.getByRole('combobox', { name: 'Устройство: звук компьютера', exact: true });
+  const before = (await inspected(page)).state.settings;
+  await output.selectOption('test-system');
+  await expect.poll(async () => (await inspected(page)).state.settings.systemDeviceId).toBe('test-system');
+  await output.selectOption({ label: 'Автоматически · Тестовый системный звук' });
+  await expect.poll(async () => (await inspected(page)).state.settings.systemDeviceId).toBe(null);
+  await expect(page.getByRole('status').filter({ hasText: 'Звук переключается вместе' })).toBeVisible();
+  expect((await inspected(page)).state.settings.micDeviceId).toBe(before.micDeviceId);
+});
+
+test('opening the settings reads the device list again without counting as a user action', async ({ page }) => {
+  await createRoom(page);
+  expect((await inspected(page)).deviceRefreshes).toBe(0);
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await expect.poll(async () => (await inspected(page)).deviceRefreshes).toBeGreaterThan(0);
+  expect((await inspected(page)).calls.map(c => c.command)).toEqual(['create_room']);
+});
+
+test('while listening each source shows its device or the device it waits for', async ({ page }) => {
+  await createRoom(page);
+  await page.getByRole('button', { name: 'Начать расшифровку', exact: true }).click();
+  await page.evaluate(() => window.__SOBESEDNIK_TEST__.audioRoutes('Тестовый микрофон', 'Жду устройство «Наушники»', 'Гарнитура'));
+  await page.evaluate(() => window.__SOBESEDNIK_TEST__.audioTick(0.2, null));
+  const live = page.locator('.live-source');
+  await expect(live.filter({ hasText: 'Звук компьютера' })).toContainText('Жду устройство');
+  await expect(live.filter({ hasText: 'Микрофон' }).getByRole('meter')).toBeVisible();
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Настройки', exact: true });
+  await expect(dialog.getByRole('status').filter({ hasText: 'Сейчас: Тестовый микрофон' })).toBeVisible();
+  await expect(dialog.getByRole('status').filter({ hasText: 'Жду устройство «Наушники»' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Остановить расшифровку', exact: true }).click();
+  await page.evaluate(() => window.__SOBESEDNIK_TEST__.audioRoutes(null, null, 'Гарнитура'));
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await expect(dialog.getByRole('status').filter({ hasText: 'Микрофон «Гарнитура» пропущен' })).toBeVisible();
+});
+
+test('recognition model and terms are saved from the recognition section', async ({ page }) => {
+  await createRoom(page);
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await page.getByRole('button', { name: 'Программы и распознавание', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Программы и распознавание', exact: true });
+  await dialog.getByText('Распознавание речи', { exact: true }).click();
+  await expect(dialog.getByRole('combobox', { name: 'Модель распознавания', exact: true })).toHaveValue('auto');
+  await dialog.getByRole('combobox', { name: 'Модель распознавания', exact: true }).fill('large-v3-turbo');
+  await dialog.getByRole('textbox', { name: 'Имена и термины', exact: true }).fill('SSR, метатеги, спринт');
+  await dialog.getByRole('button', { name: 'Сохранить', exact: true }).click();
+  await expect(dialog).toBeHidden();
+  const saved = (await inspected(page)).state.settings;
+  expect([saved.whisperModel, saved.whisperHint]).toEqual(['large-v3-turbo', 'SSR, метатеги, спринт']);
+});
+
 test('connection errors remain visible inside the open settings dialog', async ({ page }) => {
   await createRoom(page);
   await page.getByRole('button', { name: 'Настройки', exact: true }).click();
@@ -133,6 +188,14 @@ test('room tabs support keyboard navigation', async ({ page }) => {
   await page.keyboard.press('ArrowRight');
   await expect(page.getByRole('tab', { name: 'Итог', exact: true })).toBeFocused();
   await expect(page.getByRole('tab', { name: 'Итог', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByRole('tab', { name: 'Подготовка', exact: true })).toBeFocused();
+  await expect(page.getByRole('tab', { name: 'Подготовка', exact: true })).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('ArrowRight');
+  await expect(page.getByRole('tab', { name: /Разговор/ })).toBeFocused();
+  await expect(page.getByRole('tab', { name: /Разговор/ })).toHaveAttribute('aria-selected', 'true');
+  await page.keyboard.press('End');
+  await expect(page.getByRole('tab', { name: 'Подготовка', exact: true })).toBeFocused();
   await page.keyboard.press('Home');
   await expect(page.getByRole('tab', { name: /Разговор/ })).toBeFocused();
 });
@@ -216,6 +279,196 @@ test('live source meters and a draft work at 900px without committing the text',
   await expect(header.getByRole('meter')).toHaveCount(0);
   await page.getByRole('button', { name: 'Сохранить реплику', exact: true }).click();
   await expect(page.getByRole('log')).toContainText('Уточнить, кто проверит макет');
+});
+
+test('while listening an empty note is one line, and typing opens the full field with its reminder', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 650 });
+  await createRoom(page);
+  await page.getByRole('button', { name: 'Начать расшифровку' }).click();
+  await page.evaluate(() => window.__SOBESEDNIK_TEST__.audioTick(.3, .3));
+  const draft = page.getByRole('textbox', { name: 'Вопрос или заметка' });
+  // The line with the reminder and the save button.
+  const footer = page.locator('.composer-footer');
+  await expect(footer).toContainText('Останови расшифровку, чтобы сохранить реплику.');
+  await expect(draft).toHaveAttribute('placeholder', 'Заметка. Сохранить можно после остановки');
+  expect((await draft.boundingBox()).height).toBeLessThan(44);
+  // The reminder stays available to screen readers, but takes no room on the screen.
+  expect((await footer.boundingBox()).width).toBeLessThanOrEqual(1);
+  // The conversation gets the height: before this layout it had 175 px in a window of this size.
+  expect((await page.getByRole('log', { name: 'История комнаты' }).boundingBox()).height).toBeGreaterThan(280);
+  await draft.fill('Уточнить сроки');
+  expect((await draft.boundingBox()).height).toBeGreaterThan(50);
+  expect((await footer.boundingBox()).width).toBeGreaterThan(100);
+  await expect(page.getByRole('button', { name: 'Сохранить реплику', exact: true })).toBeDisabled();
+});
+
+test('typing a note while listening keeps the latest phrase in view', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 650 });
+  await createRoom(page);
+  await page.evaluate(async () => {
+    for (let number = 1; number <= 12; number++) await window.__SOBESEDNIK_TEST__.speech(number % 2 ? 'system' : 'microphone', `Фраза номер ${number} в разговоре.`);
+  });
+  await page.getByRole('button', { name: 'Начать расшифровку' }).click();
+  const last = page.getByRole('log', { name: 'История комнаты' }).getByText('Фраза номер 12 в разговоре.', { exact: true });
+  await expect(last).toBeInViewport({ ratio: 1 });
+  // The note field opens and takes height from the history; the newest phrase must not slide under it.
+  const draft = page.getByRole('textbox', { name: 'Вопрос или заметка' });
+  await draft.fill('Уточнить сроки');
+  await expect(last).toBeInViewport({ ratio: 1 });
+  await draft.fill('');
+  await expect(last).toBeInViewport({ ratio: 1 });
+});
+
+test('a reader who scrolled up stays in place when the note field opens', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 650 });
+  await createRoom(page);
+  await page.evaluate(async () => {
+    for (let number = 1; number <= 12; number++) await window.__SOBESEDNIK_TEST__.speech(number % 2 ? 'system' : 'microphone', `Фраза номер ${number} в разговоре.`);
+  });
+  await page.getByRole('button', { name: 'Начать расшифровку' }).click();
+  const log = page.getByRole('log', { name: 'История комнаты' });
+  await log.evaluate(element => { element.scrollTop = 0; element.dispatchEvent(new Event('scroll')); });
+  const draft = page.getByRole('textbox', { name: 'Вопрос или заметка' });
+  await draft.fill('Уточнить сроки');
+  expect((await draft.boundingBox()).height).toBeGreaterThan(50);
+  await expect(log.getByText('Фраза номер 1 в разговоре.', { exact: true })).toBeInViewport({ ratio: 1 });
+  expect(await log.evaluate(element => element.scrollTop)).toBe(0);
+});
+
+test('while listening the line under the note field shows only what the model is doing', async ({ page }) => {
+  await createRoom(page); await addMessage(page, 'Как разделить историю встреч?');
+  const stored = page.getByText('Реплики сохраняются на этом компьютере', { exact: true });
+  const line = page.locator('.context-footer');
+  await expect(stored).toBeVisible();
+  await page.getByRole('button', { name: 'Начать расшифровку' }).click();
+  await expect(page.getByRole('button', { name: 'Остановить расшифровку', exact: true })).toBeVisible();
+  await expect(line).toHaveCount(0);
+  await page.locator('body').press('Control+Enter');
+  await expect(line).toHaveText('Собираю реплики для ответа…');
+  await expect(page.getByRole('region', { name: 'Ответ', exact: true }).getByText(/Комнаты разделяют/)).toBeVisible();
+  await expect(line).toHaveCount(0);
+  await page.getByRole('button', { name: 'Остановить расшифровку', exact: true }).click();
+  await expect(stored).toBeVisible();
+});
+
+test('the room title stays whole while listening in a window of the default size', async ({ page }) => {
+  await createRoom(page);
+  await page.getByRole('button', { name: 'Переименовать комнату', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Название комнаты', exact: true }).fill('Планёрка по спринту и планы на декабрь');
+  await page.getByRole('button', { name: 'Сохранить название', exact: true }).click();
+  await page.getByRole('button', { name: 'Начать расшифровку' }).click();
+  await page.evaluate(() => window.__SOBESEDNIK_TEST__.audioTick(.3, .3));
+  const title = page.getByRole('heading', { name: 'Планёрка по спринту и планы на декабрь', exact: true });
+  await expect(page.locator('.session-header').getByRole('meter')).toHaveCount(2);
+  expect(await title.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  await expect(page.getByRole('button', { name: 'Остановить расшифровку', exact: true })).toBeInViewport({ ratio: 1 });
+});
+
+test('phrases that follow each other from one source read as a block with one heading', async ({ page }) => {
+  await createRoom(page);
+  await page.evaluate(async () => {
+    const T = window.__SOBESEDNIK_TEST__;
+    const at = (minute, second) => new Date(new Date().getFullYear(), 11, 4, 19, minute, second).toISOString();
+    await T.speech('system', 'Первая фраза собеседника.', at(16, 4));
+    await T.speech('system', 'Вторая фраза собеседника.', at(16, 12));
+    await T.speech('microphone', 'Мой ответ.', at(16, 30));
+    await T.speech('microphone', 'Моя фраза после долгой паузы.', at(19, 0));
+    await T.speech('system', 'Фраза на следующий день.', new Date(new Date().getFullYear(), 11, 5, 9, 0, 0).toISOString());
+  });
+  const log = page.getByRole('log', { name: 'История комнаты' });
+  await expect(log.locator('article')).toHaveCount(5);
+  await expect(log.locator('.entry-meta')).toHaveText([/Звук компьютера\s*19:16/, /Микрофон\s*19:16/, /Микрофон\s*19:19/, /Звук компьютера\s*09:00/]);
+  await expect(log.locator('.transcript-day')).toHaveText(['4 декабря', '5 декабря']);
+  // A phrase inside a block keeps its exact time in a tooltip.
+  await expect(log.getByText('Вторая фраза собеседника.', { exact: true })).toHaveAttribute('title', /19:16/);
+});
+
+test('long speech repeats its time every five minutes', async ({ page }) => {
+  await createRoom(page);
+  await page.evaluate(async () => {
+    const T = window.__SOBESEDNIK_TEST__;
+    // A phrase every minute: no pause is long enough for a heading of its own.
+    for (let minute = 3; minute <= 10; minute++) {
+      await T.speech('system', `Фраза в 19:${String(minute).padStart(2, '0')}.`, new Date(new Date().getFullYear(), 11, 4, 19, minute, 0).toISOString());
+    }
+  });
+  const log = page.getByRole('log', { name: 'История комнаты' });
+  await expect(log.locator('article')).toHaveCount(8);
+  await expect(log.locator('.entry-meta')).toHaveText([/Звук компьютера\s*19:03/, /Звук компьютера\s*19:05/, /Звук компьютера\s*19:10/]);
+});
+
+test('a screenshot from Ctrl+Alt+S shows in the history as a picture', async ({ page }) => {
+  await createRoom(page); await addMessage(page, 'Посмотри на задачу на экране.');
+  await page.evaluate(() => window.__SOBESEDNIK_TEST__.screenshot());
+  const log = page.getByRole('log', { name: 'История комнаты' });
+  const picture = log.getByRole('img', { name: 'Снимок экрана' });
+  await expect(picture).toBeVisible();
+  expect(await picture.evaluate(image => image.complete && image.naturalWidth > 0)).toBe(true);
+  await expect(log.locator('.entry-meta').last()).toHaveText(/Снимок экрана\s*\d\d:\d\d/);
+  // The picture fits the history: it is never wider than the column.
+  const [shown, column] = [await picture.boundingBox(), await log.boundingBox()];
+  expect(shown.width).toBeLessThanOrEqual(column.width);
+  // The history asks the app only for this picture of this room.
+  const data = await inspected(page);
+  const reads = data.calls.filter(call => call.command === 'read_screenshot');
+  expect(reads.length).toBeGreaterThan(0);
+  for (const call of reads) expect(call.args).toEqual({ roomId: data.state.activeRoomId, image: 'fixture-screenshot.png' });
+});
+
+test('a screenshot whose file is lost says so instead of showing a broken picture', async ({ page }) => {
+  await createRoom(page);
+  await page.evaluate(() => window.__SOBESEDNIK_TEST__.screenshot('missing.png'));
+  const log = page.getByRole('log', { name: 'История комнаты' });
+  await expect(log).toContainText('Не удалось показать снимок');
+  await expect(log.getByRole('img')).toHaveCount(0);
+});
+
+test('the answer panel folds away and the window remembers it', async ({ page }) => {
+  await createRoom(page); await addMessage(page, 'Как разделить историю встреч?');
+  const log = page.getByRole('log', { name: 'История комнаты' });
+  const narrow = (await log.boundingBox()).width;
+  await page.getByRole('button', { name: 'Свернуть ответ', exact: true }).click();
+  const show = page.getByRole('button', { name: 'Показать ответ', exact: true });
+  await expect(show).toHaveAttribute('aria-expanded', 'false');
+  expect((await log.boundingBox()).width).toBeGreaterThan(narrow * 1.4);
+  // The choice belongs to the window, so it survives a restart.
+  await page.reload();
+  await createRoom(page);
+  await show.click();
+  await expect(page.getByRole('button', { name: 'Свернуть ответ', exact: true })).toHaveAttribute('aria-expanded', 'true');
+  expect(Math.abs((await log.boundingBox()).width - narrow)).toBeLessThan(2);
+});
+
+test('asking for an answer opens the folded panel, from its button and from the keyboard', async ({ page }) => {
+  await createRoom(page); await addMessage(page, 'Как разделить историю встреч?');
+  const answer = page.getByRole('region', { name: 'Ответ', exact: true });
+  const fold = page.getByRole('button', { name: 'Свернуть ответ', exact: true });
+  const ask = page.getByRole('button', { name: 'Получить ответ', exact: true });
+  await fold.click();
+  await ask.click();
+  await expect(answer.getByText(/Комнаты разделяют/)).toBeVisible();
+  await expect(fold).toHaveAttribute('aria-expanded', 'true');
+  await fold.click();
+  await expect(answer.getByText(/Комнаты разделяют/)).toHaveCount(0);
+  await expect(ask).toBeEnabled();
+  await page.locator('body').press('Control+Enter');
+  await expect(answer.getByText(/Комнаты разделяют/)).toBeVisible();
+  expect((await inspected(page)).calls.filter(c => c.command === 'request_answer')).toHaveLength(2);
+  // The window opens the way it was left, whichever way the answer was asked for.
+  await page.reload();
+  await createRoom(page);
+  await expect(fold).toBeVisible();
+});
+
+test('folding the answer panel from the keyboard keeps the focus on its toggle', async ({ page }) => {
+  await createRoom(page);
+  const fold = page.getByRole('button', { name: 'Свернуть ответ', exact: true });
+  const show = page.getByRole('button', { name: 'Показать ответ', exact: true });
+  await fold.focus();
+  await page.keyboard.press('Enter');
+  await expect(show).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(fold).toBeFocused();
 });
 
 test('new speech keeps the reading position, ignores old pages and resumes following after a jump', async ({ page }) => {

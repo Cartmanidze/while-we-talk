@@ -159,21 +159,26 @@ impl Providers {
         }
     }
 
+    /// `images` are screenshots: PNG files in base64. Only services that `accepts_images` take them.
     pub async fn answer(
         &self,
         provider: ProviderId,
         prompt: &str,
+        images: &[String],
         on_delta: DeltaSink,
         cancel: Arc<AtomicBool>,
     ) -> Result<Answer, String> {
         self.ensure_open()?;
         check_cancel(&cancel, &self.closed)?;
+        if !images.is_empty() && !accepts_images(provider) {
+            return Err("Выбранный сервис не принимает изображения. Для снимков экрана выбери ChatGPT или Claude".into());
+        }
         match provider {
             ProviderId::Chatgpt => {
                 let mut client = self.chatgpt.try_lock().map_err(|_| busy())?;
                 validate_prompt(prompt, selected_window(&client.catalog))?;
                 client
-                    .answer(&self.http, prompt, on_delta, &cancel, &self.closed)
+                    .answer(&self.http, prompt, images, on_delta, &cancel, &self.closed)
                     .await
             }
             ProviderId::Antigravity => {
@@ -187,7 +192,41 @@ impl Providers {
                     return Err("Войди в Claude Code и подтверди отключение дополнительного использования".into());
                 }
                 validate_prompt(prompt, selected_window(&client.catalog))?;
-                client.answer(prompt, on_delta, &cancel, &self.closed).await
+                client.answer(prompt, images, on_delta, &cancel, &self.closed).await
+            }
+        }
+    }
+
+    /// A translation: the same checks and the same «one request to a service at a time» as an answer,
+    /// with its own `instructions` and `model` (None: the model for answers). Returns the model's text.
+    pub async fn translate(
+        &self,
+        provider: ProviderId,
+        model: Option<&str>,
+        instructions: &str,
+        prompt: &str,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<String, String> {
+        self.ensure_open()?;
+        check_cancel(&cancel, &self.closed)?;
+        match provider {
+            ProviderId::Chatgpt => {
+                let mut client = self.chatgpt.try_lock().map_err(|_| busy())?;
+                validate_prompt(prompt, selected_window(&client.catalog))?;
+                client.translate(&self.http, model, instructions, prompt, &cancel, &self.closed).await
+            }
+            ProviderId::Antigravity => {
+                let mut client = self.antigravity.try_lock().map_err(|_| busy())?;
+                validate_prompt(prompt, selected_window(&client.catalog))?;
+                client.translate(model, instructions, prompt, &cancel, &self.closed).await
+            }
+            ProviderId::Claude => {
+                let mut client = self.claude.try_lock().map_err(|_| busy())?;
+                if !client.catalog.connected || !client.catalog.budget_confirmed {
+                    return Err("Войди в Claude Code и подтверди отключение дополнительного использования".into());
+                }
+                validate_prompt(prompt, selected_window(&client.catalog))?;
+                client.translate(model, instructions, prompt, &cancel, &self.closed).await
             }
         }
     }
@@ -258,6 +297,21 @@ impl Providers {
 
 fn busy() -> String {
     "Дождись окончания запроса или отмени её".into()
+}
+
+/// The model chosen for translations is no longer in the service's catalog. Another one is never put in silently.
+fn missing_translation_model(service: &str) -> String {
+    format!("Модель для перевода отсутствует в каталоге {service}. Выбери другую в «Подключениях»")
+}
+
+/// A sink for a request whose text is only needed whole.
+fn no_delta() -> DeltaSink {
+    Arc::new(|_| {})
+}
+
+/// Whether a service shows screenshots to its model. The Antigravity CLI takes text only.
+pub fn accepts_images(provider: ProviderId) -> bool {
+    provider != ProviderId::Antigravity
 }
 
 // UTF-8 bytes conservatively bound tokens; leave room for provider instructions and output.
@@ -643,6 +697,18 @@ mod tests {
             .unwrap_err();
         assert!(error.contains("отменён"), "{error}");
         assert!(!emitted.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn antigravity_refuses_screenshots_before_starting() {
+        let providers = Providers::new(PathBuf::new(), PathBuf::from("missing-test-cli"), PathBuf::new(), PathBuf::new()).unwrap();
+        let error = providers
+            .answer(ProviderId::Antigravity, "Вопрос", &["AAAA".into()], Arc::new(|_| {}), Arc::new(AtomicBool::new(false)))
+            .await
+            .unwrap_err();
+        assert!(error.contains("изображения"), "{error}");
+        assert!(accepts_images(ProviderId::Chatgpt) && accepts_images(ProviderId::Claude));
+        assert!(!accepts_images(ProviderId::Antigravity));
     }
 
     #[tokio::test]

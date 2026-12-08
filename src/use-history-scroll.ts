@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { HistoryFocus } from './history-focus';
 import type { TranscriptEntry } from './types';
 
@@ -23,6 +23,18 @@ export function useHistoryScroll({ roomId, entries, total, visible, focusEntryId
     const element = scroll.current;
     if (element && visible && !focusPending && !reading) element.scrollTop = element.scrollHeight;
   }, [visible, focusPending, reading, tailId, focusRequestId]);
+
+  // The history changes height when the note field opens or the window is resized.
+  // While the reader follows the conversation, the newest phrase stays in view.
+  const following = useRef(false);
+  useLayoutEffect(() => { following.current = visible && !focusPending && !reading; });
+  useEffect(() => {
+    const element = scroll.current;
+    if (!element || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() => { if (following.current) element.scrollTop = element.scrollHeight; });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
 
   useLayoutEffect(() => {
     const element = scroll.current;

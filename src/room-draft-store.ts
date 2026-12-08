@@ -6,8 +6,11 @@ export class RoomDraftStore {
   private readonly memory = new Map<string, DraftSnapshot>();
   private readonly listeners = new Map<string, Set<() => void>>();
 
-  constructor(storage: () => DraftStorage | null) { this.storage = storage; }
-  private key(roomId: string) { return `sobesednik:draft:v1:${encodeURIComponent(roomId)}`; }
+  /** Each kind of draft keeps its own keys, so a note and a preparation of one room never meet. */
+  private readonly namespace: string;
+
+  constructor(storage: () => DraftStorage | null, namespace = 'draft') { this.storage = storage; this.namespace = namespace; }
+  private key(roomId: string) { return `sobesednik:${this.namespace}:v1:${encodeURIComponent(roomId)}`; }
 
   read(roomId: string): DraftSnapshot {
     const cached = this.memory.get(roomId);

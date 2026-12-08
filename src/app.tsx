@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { Icon } from './icons';
 import { useAppState } from './use-app-state';
-import { canManageRooms, canRequestAnswer, canStartListening, canSummarizeRoom, providerAvailable } from './ui-state';
+import { canManageRooms, canRequestAnswer, canStartListening, canSummarizeRoom, hasAudioSource, providerAvailable } from './ui-state';
 import { ConversationPanel } from './conversation-panel';
 import { LiveSources } from './source-panel';
 import { AnswerPanel } from './answer-panel';
@@ -10,7 +10,10 @@ import { ControlsDialog } from './controls-dialog';
 import { ConnectionsDialog } from './connections-dialog';
 import { RoomsPanel } from './rooms-panel';
 import { RoomHeader } from './room-header';
+import { RoomLanguageBar } from './room-language-bar';
 import { SummaryPanel } from './summary-panel';
+import { RoomPrepPanel } from './room-prep-panel';
+import { useRoomPrepUnsaved } from './use-room-prep-draft';
 import { RoomRecoveryPanel } from './room-recovery-panel';
 import { RoomDeleteConfirm } from './room-delete-confirm';
 import { RoomTrashDialog } from './room-trash-dialog';
@@ -20,16 +23,21 @@ import { nextRoomTab, type RoomTab } from './room-tabs';
 import { commandPending } from './command-pending';
 import { providerNames } from './provider-connection';
 
-const roomCommands = ['create_room', 'open_room', 'rename_room', 'pin_room', 'add_message', 'load_more_history', 'recover_room', 'trash_room', 'restore_room'];
+// Saving the preparation is not here: like the language of a room, it may happen during listening and answers.
+const roomCommands = ['create_room', 'create_room_like', 'open_room', 'rename_room', 'pin_room', 'add_message', 'load_more_history', 'recover_room', 'trash_room', 'restore_room'];
 
 export function App() {
   const { state, run, exportRoom, searchRooms, pending, connected, error, dismissError } = useAppState();
+  const prepUnsaved = useRoomPrepUnsaved(state.activeRoomId ?? '', state.roomPrep);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [connectionsOpen, setConnectionsOpen] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<Pick<RoomInfo, 'id' | 'title' | 'entryCount'> | null>(null);
   const [view, setView] = useState<RoomTab>('conversation');
+  // A choice about the window, not about a room: it is kept between launches.
+  const [answerFolded, setAnswerFolded] = useState(() => { try { return localStorage.getItem('wwt.answer-folded') === '1'; } catch { return false; } });
+  function foldAnswer(folded: boolean) { setAnswerFolded(folded); try { localStorage.setItem('wwt.answer-folded', folded ? '1' : '0'); } catch { /* the choice lasts until the window closes */ } }
   const menuRequest = useRef({ seen: 0, handledThrough: 0 });
   const focusSequence = useRef(0);
   const [focusRequest, setFocusRequest] = useState<{ token: number; roomId: string; entryId: string | null } | null>(null);
@@ -47,8 +55,7 @@ export function App() {
   const provider = state.providers[state.settings.provider];
   const selectedModel = provider.models.find(model => model.id === provider.selectedModel)?.name;
   const needsModelSetup = !providerAvailable(state);
-  const hasSource = (state.settings.micEnabled && state.devices.microphones.length > 0)
-    || (state.settings.systemEnabled && state.devices.system.length > 0);
+  const hasSource = hasAudioSource(state);
   const soundStatus = state.listening ? 'Слушаю' : !state.audioReady ? (state.audioStatus === 'Не удалось запустить распознавание' ? 'Не удалось включить распознавание' : 'Подготовка звука…') : !hasSource ? 'Выбери источник звука' : 'Можно начинать';
   const answerBlockedReason = summaryBusy ? 'Модель ещё подводит итог.' : state.busy || roomPending ? 'Дождись окончания текущего действия.' : 'Для ответа нужна хотя бы одна реплика. Включи расшифровку или добавь текст.';
   const trashRooms = state.trashRooms ?? [];
@@ -79,6 +86,9 @@ export function App() {
     const next = nextRoomTab(current, event.key);
     if (next) { event.preventDefault(); setView(next); document.getElementById(`tab-${next}`)?.focus(); }
   }
+  // An answer that starts while the panel is folded must be seen, however it was asked for.
+  // The window then stays the way it looks: open, also after a restart.
+  useEffect(() => { if (answerBusy && !summaryBusy) foldAnswer(false); }, [answerBusy, summaryBusy]);
   useLayoutEffect(() => {
     setView('conversation'); setControlsOpen(false); setSettingsOpen(false); setConnectionsOpen(false); setTrashOpen(false); setDeleteTarget(null); setFocusRequest(null);
   }, [state.activeRoomId]);
@@ -117,22 +127,29 @@ export function App() {
         </div>
           : <>
             <header className="session-header">
-              <RoomHeader key={state.activeRoomId} roomId={state.activeRoomId} title={state.roomTitle} locked={roomLocked} renaming={pending.has('rename_room')} exporting={!connected || pending.has('export_room')} onRename={title => run('rename_room', { title })} onExport={() => exportRoom(state.activeRoomId!)} onDelete={() => setDeleteTarget({ id: state.activeRoomId!, title: state.roomTitle, entryCount: state.historyTotal })} />
+              <div className="room-heading">
+                <RoomHeader key={state.activeRoomId} roomId={state.activeRoomId} title={state.roomTitle} locked={roomLocked} renaming={pending.has('rename_room')} exporting={!connected || pending.has('export_room')} onRename={title => run('rename_room', { title })} onExport={() => exportRoom(state.activeRoomId!)} onDelete={() => setDeleteTarget({ id: state.activeRoomId!, title: state.roomTitle, entryCount: state.historyTotal })} />
+                {/* Listening, an answer and a summary leave the language and translation of the room open. */}
+                <RoomLanguageBar roomId={state.activeRoomId} language={state.roomLanguage} translate={state.roomTranslate} translation={state.translation} locked={!connected || roomPending} pending={pending} run={run} />
+              </div>
               <div className="recording-controls">
                 <span className={`listening-status ${state.listening ? 'active' : ''}`} role="status" title={state.audioStatus}><span className={`status-dot ${state.listening ? 'online' : ''}`} />{soundStatus}</span>
-                {state.listening && <LiveSources settings={state.settings} levels={state.levels} />}
+                {state.listening && <LiveSources state={state} />}
                 <button className={`button listening-button ${state.listening ? 'button-stop' : 'button-primary'}`} type="button" title={!hasSource ? 'Выбери источник в настройках звука' : !state.audioReady ? state.audioStatus : undefined} disabled={!connected || listeningPending || (!state.listening && (!canStartListening(state) || changingSettings || roomPending || answerBusy || summaryBusy))} onClick={() => void run(state.listening ? 'stop_listening' : 'start_listening')}><Icon name={state.listening ? 'stop' : 'mic'} size={17} /><span>{listeningPending ? state.listening ? 'Останавливаю…' : 'Запускаю…' : state.listening ? 'Остановить расшифровку' : 'Начать расшифровку'}</span></button>
               </div>
             </header>
-            <div className="room-navigation"><div className="room-tabs" role="tablist" aria-label="Раздел комнаты"><button id="tab-conversation" role="tab" tabIndex={view === 'conversation' ? 0 : -1} aria-selected={view === 'conversation'} aria-controls="panel-conversation" onClick={() => setView('conversation')} onKeyDown={event => handleTabKey(event, 'conversation')} type="button">Разговор</button><button id="tab-summary" role="tab" tabIndex={view === 'summary' ? 0 : -1} aria-selected={view === 'summary'} aria-controls="panel-summary" onClick={() => setView('summary')} onKeyDown={event => handleTabKey(event, 'summary')} type="button">Итог{state.summaryStale && state.roomSummary && <i className="stale-dot" title="Есть новые записи" />}</button></div><button className="current-model text-button" type="button" onClick={() => setControlsOpen(true)} title={selectedModel ? `${providerNames[state.settings.provider]} · ${selectedModel}` : 'Выбрать сервис и модель'}>{selectedModel ? `${providerNames[state.settings.provider]} · ${selectedModel}` : 'Выбрать модель'}<Icon name="chevron" size={13} /></button></div>
-            <div className="content-grid room-content-grid">
+            <div className="room-navigation"><div className="room-tabs" role="tablist" aria-label="Раздел комнаты"><button id="tab-conversation" role="tab" tabIndex={view === 'conversation' ? 0 : -1} aria-selected={view === 'conversation'} aria-controls="panel-conversation" onClick={() => setView('conversation')} onKeyDown={event => handleTabKey(event, 'conversation')} type="button">Разговор</button><button id="tab-summary" role="tab" tabIndex={view === 'summary' ? 0 : -1} aria-selected={view === 'summary'} aria-controls="panel-summary" onClick={() => setView('summary')} onKeyDown={event => handleTabKey(event, 'summary')} type="button">Итог{state.summaryStale && state.roomSummary && <i className="stale-dot" title="Есть новые записи" />}</button><button id="tab-prep" role="tab" tabIndex={view === 'prep' ? 0 : -1} aria-selected={view === 'prep'} aria-controls="panel-prep" onClick={() => setView('prep')} onKeyDown={event => handleTabKey(event, 'prep')} type="button">Подготовка{prepUnsaved && <i className="stale-dot" title="Есть несохранённые изменения" />}</button></div><button className="current-model text-button" type="button" onClick={() => setControlsOpen(true)} title={selectedModel ? `${providerNames[state.settings.provider]} · ${selectedModel}` : 'Выбрать сервис и модель'}>{selectedModel ? `${providerNames[state.settings.provider]} · ${selectedModel}` : 'Выбрать модель'}<Icon name="chevron" size={13} /></button></div>
+            <div className={`content-grid room-content-grid${answerFolded ? ' answer-folded' : ''}`}>
               <div className="active-room-panel" id="panel-conversation" role="tabpanel" aria-labelledby="tab-conversation" tabIndex={0} hidden={view !== 'conversation'}>
                 <ConversationPanel key={state.activeRoomId} roomId={state.activeRoomId} visible={view === 'conversation'} focusEntryId={state.focusEntryId ?? null} focusRequestId={focusRequest?.token ?? 0} focusPending={focusPending} entries={state.transcript} listening={state.listening} total={state.historyTotal} loadingEarlier={pending.has('load_more_history')} adding={pending.has('add_message')} addEnabled={!roomLocked} blockedReason={roomBlockedReason} contextStatus={state.busy ? state.contextStatus : ''} onLoadMore={before => run('load_more_history', { before })} onAddMessage={text => run('add_message', { text })} />
               </div>
               <div className="active-room-panel" id="panel-summary" role="tabpanel" aria-labelledby="tab-summary" tabIndex={0} hidden={view !== 'summary'}>
                 <SummaryPanel text={state.roomSummary} stale={state.summaryStale} busy={summaryBusy} enabled={canSummarize} blockedReason={summaryBlockedReason} contextStatus={state.contextStatus} onSummarize={() => void run('summarize_room')} onCancel={() => void run('cancel_answer')} />
               </div>
-              <AnswerPanel answer={state.answer} busy={answerBusy && !summaryBusy} enabled={canAnswer} setupRequired={needsModelSetup} setupBusy={provider.loading || state.busy || changingSettings} blockedReason={answerBlockedReason} contextStatus={state.contextStatus} onSetup={openConnections} onAnswer={requestAnswer} onCancel={() => void run('cancel_answer')} />
+              <div className="active-room-panel" id="panel-prep" role="tabpanel" aria-labelledby="tab-prep" tabIndex={0} hidden={view !== 'prep'}>
+                <RoomPrepPanel key={state.activeRoomId} roomId={state.activeRoomId} saved={state.roomPrep} locked={!connected || roomPending} saving={pending.has('set_room_prep')} creating={pending.has('create_room_like')} createLocked={roomLocked} createBlockedReason={roomBlockedReason} onSave={prep => run('set_room_prep', { roomId: state.activeRoomId, prep })} onCreateLike={() => run('create_room_like', { roomId: state.activeRoomId })} />
+              </div>
+              <AnswerPanel answer={state.answer} folded={answerFolded} onFold={foldAnswer} busy={answerBusy && !summaryBusy} enabled={canAnswer} setupRequired={needsModelSetup} setupBusy={provider.loading || state.busy || changingSettings} blockedReason={answerBlockedReason} contextStatus={state.contextStatus} onSetup={openConnections} onAnswer={requestAnswer} onCancel={() => void run('cancel_answer')} />
             </div>
           </>}
       </main>
@@ -140,6 +157,6 @@ export function App() {
     <ControlsDialog open={controlsOpen} state={state} connected={connected} pending={pending} run={run} changingSettings={changingSettings} error={error} onDismissError={dismissError} onChange={settings => void updateSettings(settings)} onClose={() => setControlsOpen(false)} onComponents={openComponents} onConnections={openConnections} />
     <ConnectionsDialog open={connectionsOpen} state={state} connected={connected} pending={pending} run={run} error={error} onDismissError={dismissError} onChange={settings => void updateSettings(settings)} onClose={() => setConnectionsOpen(false)} onComponents={openComponents} />
     <RoomTrashDialog open={trashOpen} rooms={trashRooms} locked={roomLocked} lockedReason={roomBlockedReason} restoring={pending.has('restore_room')} error={error} onDismissError={dismissError} onRestore={restoreRoom} onClose={() => setTrashOpen(false)} />
-    <SettingsDialog linux={state.platform === 'linux'} open={settingsOpen} settings={state.settings} locked={!connected || state.listening || state.busy || state.summaryBusy || changingSettings} lockedReason={!connected ? 'Подожди, пока приложение откроется.' : 'Останови расшифровку и дождись окончания запроса.'} saving={pending.has('update_settings')} error={error} onDismissError={dismissError} onClose={() => setSettingsOpen(false)} onSave={updateSettings} />
+    <SettingsDialog linux={state.platform === 'linux'} open={settingsOpen} settings={state.settings} audioStatus={state.audioStatus} locked={!connected || state.listening || state.busy || state.summaryBusy || changingSettings} lockedReason={!connected ? 'Подожди, пока приложение откроется.' : 'Останови расшифровку и дождись окончания запроса.'} saving={pending.has('update_settings')} error={error} onDismissError={dismissError} onClose={() => setSettingsOpen(false)} onSave={updateSettings} />
   </div>;
 }

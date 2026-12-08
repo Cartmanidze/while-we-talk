@@ -47,3 +47,12 @@ test('draft subscriptions notify only their own room', () => {
   store.clear('a');
   assert.equal(calls, 1);
 });
+test('drafts of different kinds share storage without meeting', () => {
+  const saved = storage(); const keys = [];
+  const shared = { ...saved, setItem: (key, value) => { keys.push(key); saved.setItem(key, value); } };
+  new RoomDraftStore(() => shared).write('room-a', 'Заметка');
+  new RoomDraftStore(() => shared, 'prep-draft').write('room-a', 'Подготовка');
+  assert.deepEqual(keys, ['sobesednik:draft:v1:room-a', 'sobesednik:prep-draft:v1:room-a']);
+  assert.equal(new RoomDraftStore(() => shared).read('room-a').text, 'Заметка');
+  assert.equal(new RoomDraftStore(() => shared, 'prep-draft').read('room-a').text, 'Подготовка');
+});

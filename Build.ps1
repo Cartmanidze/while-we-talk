@@ -79,7 +79,7 @@ try {
     }
 
     Write-Host "Build ready: $(Join-Path $outputRoot 'WhileWeTalk.exe')"
-    Write-Host 'This folder still requires the configured local Python, Whisper model and CUDA libraries.'
+    Write-Host 'This folder still requires the configured local Python and Whisper model. Without the CUDA libraries Whisper runs on the processor.'
 } finally {
     $env:PATH = $originalPath
     $env:CARGO_TARGET_DIR = $originalCargoTarget

@@ -1,6 +1,19 @@
 export type ProviderId = 'chatgpt' | 'antigravity' | 'claude';
 export type AudioSource = 'microphone' | 'system';
-export type HistorySource = AudioSource | 'assistant' | 'user';
+export type HistorySource = AudioSource | 'assistant' | 'user' | 'screenshot';
+/** The language a room is spoken in: Whisper decodes its speech in it. */
+export type SpeechLanguage = 'ru' | 'en' | 'ru+en';
+/** How translation goes in the open room. */
+export interface TranslationState {
+  /** A request is on its way. */
+  working: boolean;
+  /** Why live translation stopped, until «Продолжить» or «Перевести». */
+  stopped: string | null;
+  /** Phrases that only «Перевести» will translate. */
+  missed: number;
+  /** «Перевести» is working through them. */
+  missedRunning: boolean;
+}
 
 export interface ModelOption { id: string; name: string; contextWindow?: number | null }
 export interface AudioDevice { id: string; name: string }
@@ -23,10 +36,18 @@ export interface Settings {
   chatgptModel?: string | null;
   antigravityModel?: string | null;
   claudeModel?: string | null;
+  /** The model that translates in each service; empty means its model for answers. */
+  chatgptTranslationModel?: string | null;
+  antigravityTranslationModel?: string | null;
+  claudeTranslationModel?: string | null;
   antigravityPath: string;
   claudePath?: string;
   pythonPath?: string;
   cudaLibPath?: string;
+  /** "auto", a Whisper model name or a folder with a model. */
+  whisperModel?: string;
+  /** Names and terms the recogniser should expect. */
+  whisperHint?: string;
   hideFromCapture: boolean;
   windowOpacity: number;
 }
@@ -35,6 +56,14 @@ export interface TranscriptEntry {
   source: HistorySource;
   text: string;
   at: string;
+  /** The picture of a screenshot, by its name in the room. */
+  image?: string;
+  /** The language a phrase of speech was decoded in. */
+  language?: 'ru' | 'en';
+  /** The phrase in the other language. */
+  translation?: string;
+  /** The phrase waits for a translation. */
+  awaitingTranslation?: boolean;
 }
 export interface RoomInfo {
   id: string;
@@ -55,11 +84,16 @@ export interface RoomRecoveryInfo {
   backupError: string | null;
   available: boolean;
 }
+/** What the user tells the model about a room: its goal, what to know and how to answer. */
+export interface RoomPrep { goal: string; context: string; answerStyle: string }
 export interface AppState {
   menuRequestId: number;
   hotkeyError: string | null;
   windowAppearanceApplied: boolean;
   platform?: string;
+  /** While listening: the device each source listens to, or what it is waiting for. */
+  microphoneStatus?: string | null;
+  systemOutputStatus?: string | null;
   rooms: RoomInfo[];
   trashRooms: RoomTrashInfo[];
   deletionNotice: string | null;
@@ -71,6 +105,11 @@ export interface AppState {
   roomSummary: string;
   summaryStale: boolean;
   summaryBusy: boolean;
+  roomLanguage: SpeechLanguage;
+  roomTranslate: boolean;
+  translation: TranslationState;
+  /** The saved preparation of the open room; empty without a room. */
+  roomPrep: RoomPrep;
   historyTotal: number;
   historyLimit: number;
   contextStatus: string;
@@ -83,8 +122,11 @@ export interface AppState {
   devices: {
     microphones: AudioDevice[];
     system: AudioDevice[];
+    /** The devices the automatic choice uses right now. */
     defaultMicrophoneId: string | null;
     defaultSystemId: string | null;
+    /** Name of the Bluetooth headset microphone that the automatic choice passes over. */
+    skippedMicrophone?: string | null;
   };
   levels: { microphone: number | null; system: number | null };
   transcript: TranscriptEntry[];
@@ -106,6 +148,8 @@ export const emptyState: AppState = {
   windowAppearanceApplied: false,
   rooms: [], trashRooms: [], deletionNotice: null, activeRoomId: null, focusEntryId: null, roomRecoveries: [], recoveryNotice: null,
   roomTitle: '', roomSummary: '', summaryStale: false,
+  roomLanguage: 'ru', roomTranslate: false, translation: { working: false, stopped: null, missed: 0, missedRunning: false },
+  roomPrep: { goal: '', context: '', answerStyle: '' },
   summaryBusy: false, historyTotal: 0, historyLimit: 200, contextStatus: '',
   listening: false, audioReady: false, audioStatus: 'Готовлю распознавание речи…', busy: false,
   providers: { chatgpt: emptyProvider(), antigravity: emptyProvider(), claude: emptyProvider() },

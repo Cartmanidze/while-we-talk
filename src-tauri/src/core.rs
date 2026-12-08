@@ -20,14 +20,35 @@ pub struct Settings {
     pub antigravity_model: Option<String>,
     #[serde(default)]
     pub claude_model: Option<String>,
+    /// The model that translates speech in each service. None: the model for answers.
+    #[serde(default)]
+    pub chatgpt_translation_model: Option<String>,
+    #[serde(default)]
+    pub antigravity_translation_model: Option<String>,
+    #[serde(default)]
+    pub claude_translation_model: Option<String>,
     #[serde(default = "default_hide_from_capture")]
     pub hide_from_capture: bool,
     #[serde(default = "default_window_opacity")]
     pub window_opacity: u8,
+    /// Which Whisper model to load: "auto" for the best one already downloaded, a model
+    /// name, or a folder with a converted model.
+    #[serde(default = "default_whisper_model")]
+    pub whisper_model: String,
+    /// Names and terms the recogniser should expect, as the user would write them.
+    #[serde(default)]
+    pub whisper_hint: String,
+    /// 0 in files written before devices followed the system on their own.
+    #[serde(default)]
+    pub device_choice_version: u8,
 }
+
+const DEVICE_CHOICE_VERSION: u8 = 1;
+const MAX_HINT_CHARS: usize = 400;
 
 fn default_hide_from_capture() -> bool { cfg!(windows) }
 fn default_window_opacity() -> u8 { 100 }
+fn default_whisper_model() -> String { "auto".into() }
 fn default_claude_path() -> String {
     #[cfg(target_os = "linux")]
     return linux_cli("claude");
@@ -62,8 +83,23 @@ impl Settings {
             #[cfg(target_os = "linux")]
             cuda_lib_path: String::new(),
             chatgpt_model: None, antigravity_model: None, claude_model: None,
+            chatgpt_translation_model: None, antigravity_translation_model: None, claude_translation_model: None,
             hide_from_capture: default_hide_from_capture(), window_opacity: 100,
+            whisper_model: default_whisper_model(), whisper_hint: String::new(),
+            device_choice_version: DEVICE_CHOICE_VERSION,
         }
+    }
+    /// Reads a settings file. Invalid content yields None, so the caller starts from defaults.
+    pub fn load(bytes: &[u8]) -> Option<Self> {
+        let mut settings = serde_json::from_slice::<Self>(bytes).ok().filter(|settings| settings.validate().is_ok())?;
+        if settings.device_choice_version < DEVICE_CHOICE_VERSION {
+            // Older versions stored whichever device was the default on first launch, without
+            // the user choosing it. That frozen device is why sound stopped following headphones.
+            settings.mic_device_id = None;
+            settings.system_device_id = None;
+            settings.device_choice_version = DEVICE_CHOICE_VERSION;
+        }
+        Some(settings)
     }
     pub fn validate(&self) -> Result<(), String> {
         if !(30..=100).contains(&self.window_opacity) {
@@ -76,6 +112,12 @@ impl Settings {
             if path.is_empty() || path.len() > 4000 || path.contains('\0') {
                 return Err("Проверь пути к программам в настройках".into());
             }
+        }
+        if self.whisper_model.trim().is_empty() || self.whisper_model.len() > 4000 || self.whisper_model.chars().any(char::is_control) {
+            return Err("Укажи модель распознавания: «auto», название или папку с моделью".into());
+        }
+        if self.whisper_hint.chars().count() > MAX_HINT_CHARS || self.whisper_hint.contains('\0') {
+            return Err(format!("Подсказка для распознавания должна быть не длиннее {MAX_HINT_CHARS} символов"));
         }
         Ok(())
     }
@@ -99,7 +141,22 @@ pub struct UiDevice { pub id: String, pub name: String }
 #[serde(rename_all = "camelCase")]
 pub struct Devices {
     pub microphones: Vec<UiDevice>, pub system: Vec<UiDevice>,
+    /// What the automatic choice uses right now.
     pub default_microphone_id: Option<String>, pub default_system_id: Option<String>,
+    /// Name of the Bluetooth headset microphone that the automatic choice passes over.
+    pub skipped_microphone: Option<String>,
+}
+impl From<crate::audio::DeviceCatalog> for Devices {
+    fn from(catalog: crate::audio::DeviceCatalog) -> Self {
+        let default = |devices: &[crate::audio::AudioDevice]| devices.iter().find(|device| device.is_default).map(|device| device.id.clone());
+        let list = |devices: Vec<crate::audio::AudioDevice>| devices.into_iter().map(|device| UiDevice { id: device.id, name: device.name }).collect();
+        Self {
+            default_microphone_id: catalog.preferred_microphone.or_else(|| default(&catalog.microphones)),
+            default_system_id: default(&catalog.loopbacks),
+            skipped_microphone: catalog.skipped_microphone,
+            microphones: list(catalog.microphones), system: list(catalog.loopbacks),
+        }
+    }
 }
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct Levels { pub microphone: Option<f32>, pub system: Option<f32> }
@@ -109,8 +166,61 @@ pub struct AnswerState {
     pub text: String, pub model: Option<String>, pub streaming: bool,
     pub first_token_ms: Option<f64>, pub total_ms: Option<f64>,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct TranscriptEntry { pub id: String, pub source: String, pub text: String, pub at: String }
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TranscriptEntry {
+    pub id: String, pub source: String, pub text: String, pub at: String,
+    /// The picture of a screenshot: a file name in the room's screenshot folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// The language a phrase of speech was decoded in: "ru" or "en".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// The phrase of speech in the other language.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translation: Option<String>,
+    /// Recorded while the room translated, and not translated yet.
+    #[serde(rename = "awaitingTranslation", default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_translation: bool,
+}
+/// The language a room's speech is decoded in. In "ru+en" each phrase is decoded in the more likely of the two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpeechLanguage {
+    #[default]
+    #[serde(rename = "ru")] Ru,
+    #[serde(rename = "en")] En,
+    #[serde(rename = "ru+en")] RuEn,
+}
+impl SpeechLanguage {
+    pub fn code(self) -> &'static str { match self { Self::Ru => "ru", Self::En => "en", Self::RuEn => "ru+en" } }
+}
+/// What the user tells the model about a room: why it exists, what to know and how to answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RoomPrep { pub goal: String, pub context: String, pub answer_style: String }
+pub const MAX_PREP_GOAL_CHARS: usize = 500;
+pub const MAX_PREP_CONTEXT_CHARS: usize = 8000;
+pub const MAX_PREP_STYLE_CHARS: usize = 2000;
+impl RoomPrep {
+    /// All three fields hold nothing but spaces.
+    pub fn is_empty(&self) -> bool {
+        [&self.goal, &self.context, &self.answer_style].into_iter().all(|text| text.trim().is_empty())
+    }
+    /// Checked when the user saves the preparation, not when a room file is read.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.goal.chars().count() > MAX_PREP_GOAL_CHARS { return Err("Цель должна быть не длиннее 500 знаков".into()); }
+        if self.context.chars().count() > MAX_PREP_CONTEXT_CHARS { return Err("Контекст должен быть не длиннее 8 000 знаков".into()); }
+        if self.answer_style.chars().count() > MAX_PREP_STYLE_CHARS { return Err("Указания «Как отвечать» должны быть не длиннее 2 000 знаков".into()); }
+        let has_control = |text: &String| text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'));
+        if [&self.goal, &self.context, &self.answer_style].into_iter().any(has_control) {
+            return Err("Подготовка не должна содержать управляющие символы".into());
+        }
+        Ok(())
+    }
+}
+/// Starts a phrase whose sound may have lost words.
+pub const UNRELIABLE_MARK: &str = "[Возможен пропуск речи]";
+/// What a screenshot says in the history, in the copied text and in the request to a model.
+pub const SCREENSHOT_TEXT: &str = "Снимок экрана";
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppState {
@@ -124,8 +234,16 @@ pub struct AppState {
     pub focus_entry_id: Option<String>,
     pub window_appearance_applied: bool,
     pub platform: &'static str,
+    /// What each source listens to while a capture runs, or what it is waiting for.
+    pub microphone_status: Option<String>,
+    pub system_output_status: Option<String>,
     pub menu_request_id: u64, pub hotkey_error: Option<String>,
     pub trash_rooms: Vec<crate::rooms::RoomTrashInfo>, pub deletion_notice: Option<String>,
+    /// The header of the open room: its speech language, whether it translates, and how translation goes.
+    pub room_language: SpeechLanguage, pub room_translate: bool,
+    pub translation: crate::translation::TranslationView,
+    /// The saved preparation of the open room; empty without a room.
+    pub room_prep: RoomPrep,
 }
 impl AppState {
     pub fn new(settings: Settings) -> Self {
@@ -138,17 +256,37 @@ impl AppState {
             focus_entry_id: None,
             window_appearance_applied: false,
             platform: std::env::consts::OS,
+            microphone_status: None, system_output_status: None,
             menu_request_id: 0, hotkey_error: None,
             trash_rooms: vec![], deletion_notice: None,
+            room_language: SpeechLanguage::default(), room_translate: false,
+            translation: crate::translation::TranslationView::default(),
+            room_prep: RoomPrep::default(),
             context_status: "История сохраняется целиком на этом компьютере".into() }
     }
-    pub fn selected_devices(&self) -> Result<(Option<String>, Option<String>), String> {
-        let mic = if self.settings.mic_enabled {
-            self.settings.mic_device_id.clone().or_else(|| self.devices.default_microphone_id.clone())
-        } else { None };
-        let system = if self.settings.system_enabled {
-            self.settings.system_device_id.clone().or_else(|| self.devices.default_system_id.clone())
-        } else { None };
+    /// Recognition has started. `processor_notice` explains why it runs without the graphics card.
+    pub fn recognition_ready(&mut self, model: &str, processor_notice: Option<String>) {
+        self.audio_ready = true;
+        self.audio_status = if model.is_empty() { "Распознавание готово".into() } else { format!("Распознавание готово · модель {model}") };
+        // The notice from an earlier start must not outlive the fix.
+        if self.error.as_deref().is_some_and(|error| error.starts_with(crate::transcription::PROCESSOR_NOTICE)) { self.error = None; }
+        if let Some(notice) = processor_notice {
+            self.audio_status.push_str(" · на процессоре");
+            self.error = Some(notice);
+        }
+    }
+    pub fn selected_devices(&self) -> Result<(Option<crate::audio::Endpoint>, Option<crate::audio::Endpoint>), String> {
+        use crate::audio::Endpoint;
+        let choose = |enabled: bool, chosen: &Option<String>, default: &Option<String>| match chosen {
+            _ if !enabled => None,
+            Some(id) => Some(Endpoint::Fixed(id.clone())),
+            // Windows keeps following the system choice while listening.
+            None if cfg!(windows) => Some(Endpoint::Auto),
+            // Elsewhere the current default is read when listening starts.
+            None => default.clone().map(Endpoint::Fixed),
+        };
+        let mic = choose(self.settings.mic_enabled, &self.settings.mic_device_id, &self.devices.default_microphone_id);
+        let system = choose(self.settings.system_enabled, &self.settings.system_device_id, &self.devices.default_system_id);
         if mic.is_none() && system.is_none() { return Err("Выбери хотя бы один источник звука".into()); }
         Ok((mic, system))
     }
@@ -194,8 +332,43 @@ impl Conversation {
         self.push(source, text, if live {Some(when)} else {None});
         true
     }
+    /// A phrase of speech decoded in `language`. Returns the id of the new entry; None for an empty phrase,
+    /// a source that is not speech or an echo of the other live source. Only a phrase in Russian or English
+    /// can wait for a translation.
+    pub fn add_speech(&mut self, source: &str, text: &str, language: &str, awaiting_translation: bool, when: Instant) -> Option<String> {
+        if !["microphone", "system"].contains(&source) || !self.add_utterance(source, text, when) { return None; }
+        let known = ["ru", "en"].contains(&language);
+        let entry = &mut self.entries.back_mut()?.ui;
+        entry.language = known.then(|| language.to_owned());
+        entry.awaiting_translation = awaiting_translation && known;
+        Some(entry.id.clone())
+    }
+    /// Writes the translation of a phrase that waits for one. false when there is no such phrase.
+    pub fn set_translation(&mut self, id: &str, translation: &str) -> bool {
+        let Some(entry) = self.waiting(id) else { return false; };
+        entry.translation = Some(translation.to_owned());
+        entry.awaiting_translation = false;
+        true
+    }
+    /// The phrase stops waiting without a translation: the model skipped it twice.
+    pub fn stop_awaiting_translation(&mut self, id: &str) -> bool {
+        let Some(entry) = self.waiting(id) else { return false; };
+        entry.awaiting_translation = false;
+        true
+    }
+    pub fn awaits_translation(&self, id: &str) -> bool {
+        self.entries.iter().rev().any(|entry| entry.ui.id == id && entry.ui.awaiting_translation)
+    }
+    fn waiting(&mut self, id: &str) -> Option<&mut TranscriptEntry> {
+        self.entries.iter_mut().rev().map(|entry| &mut entry.ui).find(|entry| entry.id == id && entry.awaiting_translation)
+    }
     pub fn add_answer(&mut self, text: &str) {
         if !text.trim().is_empty() { self.push("assistant", text, None); }
+    }
+    /// A screenshot whose picture is already saved under `image`.
+    pub fn add_screenshot(&mut self, image: &str) {
+        self.push("screenshot", SCREENSHOT_TEXT, None);
+        if let Some(entry) = self.entries.back_mut() { entry.ui.image = Some(image.into()); }
     }
     fn fresh_id(&mut self)->String {
         loop {
@@ -208,12 +381,12 @@ impl Conversation {
         let id=self.fresh_id();
         self.entries.push_back(ContextEntry { ui: TranscriptEntry {
             id, source: source.into(), text:text.to_owned(),
-            at: chrono::Utc::now().to_rfc3339(),
+            at: chrono::Utc::now().to_rfc3339(), ..Default::default()
         }, when });
     }
     fn render(&self) -> String {
         self.entries.iter().map(|e| format!("{}: {}", match e.ui.source.as_str() {
-            "microphone" => "Микрофон", "system" => "Системный звук", "user" => "Пользователь", _ => "Предыдущий ответ",
+            "microphone" => "Микрофон", "system" => "Системный звук", "user" => "Пользователь", "screenshot" => "Снимок", _ => "Предыдущий ответ",
         }, e.ui.text)).collect::<Vec<_>>().join("\n")
     }
     pub fn transcript(&self) -> Vec<TranscriptEntry> {
@@ -271,10 +444,10 @@ mod tests {
     #[test]
     fn restored_ids_are_unique_and_do_not_create_live_echo() {
         let entries=vec![
-            TranscriptEntry{id:"1".into(),source:"system".into(),text:"Вопрос".into(),at:"old".into()},
-            TranscriptEntry{id:"1".into(),source:"user".into(),text:"Второй".into(),at:"old".into()},
-            TranscriptEntry{id:u64::MAX.to_string(),source:"assistant".into(),text:"Полный ответ".into(),at:"old".into()},
-            TranscriptEntry{id:String::new(),source:"user".into(),text:"Третий".into(),at:"old".into()},
+            TranscriptEntry{id:"1".into(),source:"system".into(),text:"Вопрос".into(),at:"old".into(),..Default::default()},
+            TranscriptEntry{id:"1".into(),source:"user".into(),text:"Второй".into(),at:"old".into(),..Default::default()},
+            TranscriptEntry{id:u64::MAX.to_string(),source:"assistant".into(),text:"Полный ответ".into(),at:"old".into(),..Default::default()},
+            TranscriptEntry{id:String::new(),source:"user".into(),text:"Третий".into(),at:"old".into(),..Default::default()},
         ];
         let mut c=Conversation::from_entries(entries);
         assert_eq!(c.entries().len(),4);
@@ -285,6 +458,59 @@ mod tests {
         assert_eq!(restored.iter().map(|e|e.id.as_str()).collect::<std::collections::HashSet<_>>().len(),6);
         assert_eq!(restored[2].text,"Полный ответ");
         assert_eq!(c.transcript().len(),4);
+    }
+    #[test]
+    fn a_screenshot_joins_the_history_with_its_picture() {
+        let mut c = Conversation::default();
+        c.add_utterance("user", "Что на экране?", Instant::now());
+        c.add_screenshot("0123456789abcdef0123456789abcdef.png");
+        let entries = c.entries();
+        assert_eq!((entries[1].source.as_str(), entries[1].text.as_str()), ("screenshot", "Снимок экрана"));
+        assert_eq!(entries[1].image.as_deref(), Some("0123456789abcdef0123456789abcdef.png"));
+        assert_eq!(entries[0].image, None);
+        assert_ne!(entries[0].id, entries[1].id);
+        // A phrase without a picture is written as before, so older versions still read the room.
+        assert!(!serde_json::to_string(&entries[0]).unwrap().contains("image"));
+        // A screenshot is not speech: it never hides a phrase as an echo.
+        assert!(c.add_utterance("system", "Снимок экрана", Instant::now()));
+    }
+    #[test]
+    fn speech_keeps_its_language_and_its_mark_for_translation() {
+        let mut c = Conversation::default(); let now = Instant::now();
+        let id = c.add_speech("system", "Hello", "en", true, now).unwrap();
+        let entry = c.entries()[0].clone();
+        assert_eq!((entry.id, entry.language.as_deref(), entry.awaiting_translation), (id, Some("en"), true));
+        // Only speech waits for a translation, and only in a language there is a translation for.
+        assert_eq!(c.add_speech("user", "Hello", "en", true, now), None);
+        let unknown = c.add_speech("microphone", "Bonjour", "fr", true, now).unwrap();
+        let entry = c.entries().into_iter().find(|entry| entry.id == unknown).unwrap();
+        assert_eq!((entry.language, entry.awaiting_translation), (None, false));
+        assert_eq!(c.entries().len(), 2);
+    }
+    #[test]
+    fn an_echo_is_not_saved_and_not_marked_twice() {
+        let mut c = Conversation::default(); let now = Instant::now();
+        assert!(c.add_speech("microphone", "Hello there", "en", true, now).is_some());
+        assert_eq!(c.add_speech("system", "Hello there", "en", true, now + Duration::from_secs(1)), None);
+        let entries = c.entries();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries.iter().filter(|entry| entry.awaiting_translation).count(), 1);
+    }
+    #[test]
+    fn a_translation_replaces_the_mark_only_on_a_waiting_phrase() {
+        let mut c = Conversation::default();
+        let id = c.add_speech("system", "Sister", "en", true, Instant::now()).unwrap();
+        assert!(c.set_translation(&id, "Сестра"));
+        let entry = c.entries()[0].clone();
+        assert_eq!((entry.translation.as_deref(), entry.awaiting_translation), (Some("Сестра"), false));
+        assert!(!c.set_translation(&id, "Другой перевод"));
+        assert_eq!(c.entries()[0].translation.as_deref(), Some("Сестра"));
+        assert!(!c.set_translation("404", "Нет"));
+        let skipped = c.add_speech("system", "Brother", "en", true, Instant::now()).unwrap();
+        assert!(c.stop_awaiting_translation(&skipped));
+        let entry = c.entries()[1].clone();
+        assert_eq!((entry.translation, entry.awaiting_translation), (None, false));
+        assert!(!c.stop_awaiting_translation(&skipped));
     }
     #[test]
     fn invalid_source_and_silence_do_not_create_context() {
@@ -315,20 +541,134 @@ mod tests {
         assert!(restored.validate().is_ok());
     }
     #[test]
+    fn settings_from_before_translation_open_and_translate_with_the_answer_models() {
+        let mut settings = Settings::defaults(Path::new("C:/test"));
+        settings.claude_model = Some("claude-answers".into());
+        let mut legacy = serde_json::to_value(&settings).unwrap();
+        for key in ["chatgptTranslationModel", "antigravityTranslationModel", "claudeTranslationModel"] {
+            assert!(legacy.as_object_mut().unwrap().remove(key).is_some(), "{key}");
+        }
+        let restored = Settings::load(&serde_json::to_vec(&legacy).unwrap()).expect("старый файл настроек читается");
+        assert_eq!(restored.claude_model.as_deref(), Some("claude-answers"));
+        assert_eq!((restored.chatgpt_translation_model, restored.antigravity_translation_model, restored.claude_translation_model), (None, None, None));
+    }
+    #[test]
     fn window_opacity_is_validated_without_silent_clamping() {
         let mut settings = Settings::defaults(Path::new("C:/test"));
         for value in [0, 29, 101, 255] { settings.window_opacity = value; assert!(settings.validate().is_err()); }
         for value in [30, 75, 100] { settings.window_opacity = value; assert!(settings.validate().is_ok()); }
     }
     #[test]
+    fn recognition_without_the_graphics_card_says_so_until_the_folder_is_fixed() {
+        let mut state = AppState::new(Settings::defaults(Path::new("C:/test")));
+        let notice = format!("{} Библиотеки NVIDIA не найдены в папке C:/test.", crate::transcription::PROCESSOR_NOTICE);
+        state.recognition_ready("small", Some(notice.clone()));
+        assert!(state.audio_ready);
+        assert_eq!(state.audio_status, "Распознавание готово · модель small · на процессоре");
+        assert_eq!(state.error.as_deref(), Some(notice.as_str()));
+        // The user points to the right folder, and the next start uses the graphics card.
+        state.recognition_ready("small", None);
+        assert_eq!(state.audio_status, "Распознавание готово · модель small");
+        assert_eq!(state.error, None);
+    }
+    #[test]
+    fn a_start_on_the_graphics_card_keeps_other_errors_on_screen() {
+        let mut state = AppState::new(Settings::defaults(Path::new("C:/test")));
+        state.error = Some("Не удалось войти в Claude".into());
+        state.recognition_ready("small", None);
+        assert_eq!(state.error.as_deref(), Some("Не удалось войти в Claude"));
+    }
+    #[test]
     fn automatic_device_selection_uses_defaults_and_disabled_sources_stay_off() {
         let mut state = AppState::new(Settings::defaults(Path::new("C:/test")));
+        use crate::audio::Endpoint;
         state.devices.default_microphone_id = Some("mic-default".into());
         state.devices.default_system_id = Some("system-default".into());
-        assert_eq!(state.selected_devices().ok(), Some((Some("mic-default".into()), Some("system-default".into()))));
+        // Windows follows the system choice while listening. Elsewhere the default is read at the start.
+        let automatic = |default: &str| if cfg!(windows) { Endpoint::Auto } else { Endpoint::Fixed(default.into()) };
+        assert_eq!(state.selected_devices().ok(), Some((Some(automatic("mic-default")), Some(automatic("system-default")))));
         state.settings.mic_enabled = false;
-        assert_eq!(state.selected_devices().ok(), Some((None, Some("system-default".into()))));
+        assert_eq!(state.selected_devices().ok(), Some((None, Some(automatic("system-default")))));
+        state.settings.system_device_id = Some("pinned".into());
+        assert_eq!(state.selected_devices().unwrap().1, Some(Endpoint::Fixed("pinned".into())));
+        state.settings.mic_enabled = true;
+        state.settings.mic_device_id = Some("my-microphone".into());
+        assert_eq!(state.selected_devices().unwrap().0, Some(Endpoint::Fixed("my-microphone".into())));
+        state.settings.mic_enabled = false;
         state.settings.system_enabled = false;
         assert!(state.selected_devices().is_err());
+    }
+    #[test]
+    fn devices_frozen_by_older_versions_return_to_automatic_once() {
+        let mut legacy = serde_json::to_value(Settings::defaults(Path::new("C:/test"))).unwrap();
+        let fields = legacy.as_object_mut().unwrap();
+        fields.remove("deviceChoiceVersion");
+        fields.insert("micDeviceId".into(), "old-microphone".into());
+        fields.insert("systemDeviceId".into(), "old-headphones".into());
+        let restored = Settings::load(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!((restored.mic_device_id, restored.system_device_id), (None, None));
+        // A device chosen in this version survives the next start.
+        let mut chosen = Settings::defaults(Path::new("C:/test"));
+        chosen.system_device_id = Some("my-speakers".into());
+        let reopened = Settings::load(&serde_json::to_vec(&chosen).unwrap()).unwrap();
+        assert_eq!(reopened.system_device_id.as_deref(), Some("my-speakers"));
+        assert!(Settings::load(b"not json").is_none());
+    }
+    #[test]
+    fn recognition_model_and_hint_are_validated() {
+        let mut settings = Settings::defaults(Path::new("C:/test"));
+        settings.whisper_hint = "SSR, метатеги, спринт".into();
+        settings.whisper_model = "large-v3-turbo".into();
+        assert!(settings.validate().is_ok());
+        settings.whisper_hint = "я".repeat(401);
+        assert!(settings.validate().is_err());
+        settings.whisper_hint.clear();
+        for model in ["", "  ", "small\nlarge"] { settings.whisper_model = model.into(); assert!(settings.validate().is_err(), "{model:?}"); }
+    }
+    #[test]
+    fn the_device_list_shows_what_the_automatic_choice_uses() {
+        use crate::audio::{AudioDevice, DeviceCatalog};
+        let device = |id: &str, is_default| AudioDevice { id: id.into(), name: id.to_uppercase(), is_default };
+        let devices = Devices::from(DeviceCatalog {
+            microphones: vec![device("headset", true), device("laptop", false)], loopbacks: vec![device("speakers", false), device("headphones", true)],
+            preferred_microphone: Some("laptop".into()), skipped_microphone: Some("HEADSET".into()) });
+        assert_eq!(devices.default_microphone_id.as_deref(), Some("laptop"));
+        assert_eq!(devices.default_system_id.as_deref(), Some("headphones"));
+        assert_eq!(devices.skipped_microphone.as_deref(), Some("HEADSET"));
+        assert_eq!(devices.system.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), ["SPEAKERS", "HEADPHONES"]);
+        // Without a preference (other systems) the automatic choice is the system default.
+        let plain = Devices::from(DeviceCatalog { microphones: vec![device("usb", false), device("laptop", true)], ..Default::default() });
+        assert_eq!(plain.default_microphone_id.as_deref(), Some("laptop"));
+    }
+    #[test]
+    fn the_window_state_starts_with_an_empty_preparation() {
+        let state = serde_json::to_value(AppState::new(Settings::defaults(Path::new("C:/test")))).unwrap();
+        assert_eq!(state["roomPrep"], serde_json::json!({"goal":"","context":"","answerStyle":""}));
+    }
+    #[test]
+    fn preparation_limits_count_letters_and_refuse_control_characters() {
+        let prep = |goal: &str, context: &str, style: &str| RoomPrep { goal: goal.into(), context: context.into(), answer_style: style.into() };
+        assert!(prep(&"🙂".repeat(500), &"я".repeat(8000), &"a".repeat(2000)).validate().is_ok());
+        assert!(prep("Цель\nвторая строка\tи табуляция\r\n", "", "").validate().is_ok());
+        assert_eq!(prep(&"я".repeat(501), "", "").validate().unwrap_err(), "Цель должна быть не длиннее 500 знаков");
+        assert_eq!(prep("", &"я".repeat(8001), "").validate().unwrap_err(), "Контекст должен быть не длиннее 8 000 знаков");
+        assert_eq!(prep("", "", &"я".repeat(2001)).validate().unwrap_err(), "Указания «Как отвечать» должны быть не длиннее 2 000 знаков");
+        for text in ["a\0b", "a\u{7}b", "a\u{1b}b", "a\u{c}b"] {
+            for bad in [prep(text, "", ""), prep("", text, ""), prep("", "", text)] {
+                assert_eq!(bad.validate().unwrap_err(), "Подготовка не должна содержать управляющие символы");
+            }
+        }
+    }
+    #[test]
+    fn a_preparation_of_spaces_is_empty() {
+        assert!(RoomPrep::default().is_empty());
+        assert!(RoomPrep { goal: "  ".into(), context: "\n\t".into(), answer_style: String::new() }.is_empty());
+        assert!(!RoomPrep { answer_style: "Коротко".into(), ..Default::default() }.is_empty());
+    }
+    #[test]
+    fn the_preparation_reads_and_writes_the_window_names() {
+        let prep: RoomPrep = serde_json::from_str(r#"{"goal":"Цель","answerStyle":"Коротко"}"#).unwrap();
+        assert_eq!(prep, RoomPrep { goal: "Цель".into(), context: String::new(), answer_style: "Коротко".into() });
+        assert_eq!(serde_json::to_value(&prep).unwrap(), serde_json::json!({"goal":"Цель","context":"","answerStyle":"Коротко"}));
     }
 }

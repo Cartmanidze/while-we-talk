@@ -1,6 +1,6 @@
 import type { ProviderId } from './types';
 
-const scoped = new Set(['refresh_models', 'select_model', 'connect_provider', 'cancel_provider_login']);
+const scoped = new Set(['refresh_models', 'select_model', 'select_translation_model', 'connect_provider', 'cancel_provider_login']);
 export function commandKey(command: string, args?: Record<string, unknown>): string {
   return scoped.has(command) && typeof args?.provider === 'string' ? `${command}:${args.provider}` : command;
 }

@@ -3,7 +3,9 @@ import ReactDOM from 'react-dom/client';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { App } from '../app';
-import { emptyState, type AppState, type ProviderId, type RoomInfo, type TranscriptEntry } from '../types';
+import { emptyState, type AppState, type ProviderId, type RoomInfo, type RoomPrep, type SpeechLanguage, type TranscriptEntry, type TranslationState } from '../types';
+import { translationModelKey } from '../room-helpers';
+import { fieldsOverLimit } from '../room-prep';
 import '../styles.css';
 
 if (!import.meta.env.DEV) throw new Error('The test harness is available only through the development server');
@@ -11,7 +13,10 @@ Object.defineProperty(window, 'isTauri', { value: true, configurable: true });
 const style = document.createElement('style');
 style.textContent = '.desktop-shell {height:calc(100dvh - 24px)}'; document.head.append(style);
 
-type FixtureRoom = { info: RoomInfo; entries: TranscriptEntry[]; answer: AppState['answer'] };
+type FixtureRoom = { info: RoomInfo; entries: TranscriptEntry[]; answer: AppState['answer']; language: SpeechLanguage; translate: boolean; prep: RoomPrep };
+/** A stand-in for a screenshot: a screen of 1920×1080 with a window and lines of text. */
+const lineWidths = [1100, 900, 1240, 640, 980, 1180, 720, 1040, 560];
+const FIXTURE_SCREENSHOT = `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080"><rect width="1920" height="1080" fill="#20242c"/><rect x="160" y="120" width="1600" height="840" rx="18" fill="#f5f6f8"/><rect x="160" y="120" width="1600" height="72" rx="18" fill="#dde1e8"/>${lineWidths.map((width, line) => `<rect x="240" y="${260 + line * 70}" width="${width}" height="26" rx="13" fill="#9aa3b2"/>`).join('')}</svg>`)}`;
 let state: AppState;
 let rooms: FixtureRoom[];
 let trashed: FixtureRoom[];
@@ -21,11 +26,12 @@ let serial = 0;
 let failCommand: string | null = null;
 let generation = 0;
 let menuRequestSequence = 0;
+let deviceRefreshes = 0;
 const searchDelays = new Map<string, number>();
 const commandDelays = new Map<string, number>();
 const authDelays = new Map<ProviderId, number>();
 function reset() {
-  state = structuredClone(emptyState); rooms = []; trashed = []; calls.length = 0; serial = 0; generation++;
+  state = structuredClone(emptyState); rooms = []; trashed = []; calls.length = 0; serial = 0; generation++; deviceRefreshes = 0;
   searchDelays.clear(); commandDelays.clear(); authDelays.clear(); failCommand = null;
   authGenerations.chatgpt++; authGenerations.antigravity++; authGenerations.claude++;
   state.audioReady = true; state.audioStatus = 'Тестовый звук · оборудование не используется';
@@ -33,7 +39,9 @@ function reset() {
   Object.assign(state, { menuRequestId: Number.isSafeInteger(initialMenuId) && initialMenuId >= 0 ? initialMenuId : 0, hotkeyError: new URLSearchParams(location.search).get('hotkeyError') });
   menuRequestSequence = initialMenuId || 0;
   state.windowAppearanceApplied = true;
+  state.platform = 'windows';
   state.settings.provider = 'antigravity';
+  Object.assign(state.settings, { whisperModel: 'auto', whisperHint: '' });
   state.devices = { microphones: [{ id: 'test-mic', name: 'Тестовый микрофон' }], system: [{ id: 'test-system', name: 'Тестовый системный звук' }], defaultMicrophoneId: 'test-mic', defaultSystemId: 'test-system' };
   state.providers.antigravity = { connected: true, loading: false, authPending: false, catalogSource: null, models: [{ id: 'fixture-model', name: 'Тестовая модель' }], selectedModel: 'fixture-model', status: 'Имитация · запросов в сеть нет', budgetConfirmed: false };
 }
@@ -45,17 +53,24 @@ function sync() {
     const room = current(); state.roomTitle = room.info.title; state.roomSummary = room.info.summary;
     state.summaryStale = room.info.summaryStale; state.historyTotal = room.entries.length;
     state.transcript = room.entries.slice(-state.historyLimit); state.answer = room.answer;
-  } else { state.transcript = []; state.historyTotal = 0; state.roomTitle = ''; state.roomSummary = ''; state.summaryStale = false; state.answer = structuredClone(emptyState.answer); state.focusEntryId = null; }
+    state.roomLanguage = room.language; state.roomTranslate = room.translate; state.roomPrep = structuredClone(room.prep);
+  } else {
+    state.transcript = []; state.historyTotal = 0; state.roomTitle = ''; state.roomSummary = ''; state.summaryStale = false; state.answer = structuredClone(emptyState.answer); state.focusEntryId = null;
+    state.roomLanguage = 'ru'; state.roomTranslate = false; state.translation = structuredClone(emptyState.translation);
+    state.roomPrep = structuredClone(emptyState.roomPrep);
+  }
 }
 async function publish() { sync(); await emit('app-state', structuredClone(state)); }
 function create() {
   const now = new Date().toISOString();
-  const room: FixtureRoom = { info: { id: `test-${++serial}`, title: 'Новая комната', pinned: false, createdAt: now, updatedAt: now, entryCount: 0, summary: '', summaryStale: false }, entries: [], answer: structuredClone(emptyState.answer) };
-  rooms.push(room); state.activeRoomId = room.info.id; state.historyLimit = 200; Object.assign(state, { menuRequestId: 0 }); return room;
+  const room: FixtureRoom = { info: { id: `test-${++serial}`, title: 'Новая комната', pinned: false, createdAt: now, updatedAt: now, entryCount: 0, summary: '', summaryStale: false }, entries: [], answer: structuredClone(emptyState.answer), language: 'ru', translate: false, prep: structuredClone(emptyState.roomPrep) };
+  rooms.push(room); state.activeRoomId = room.info.id; state.historyLimit = 200; state.translation = structuredClone(emptyState.translation); Object.assign(state, { menuRequestId: 0 }); return room;
 }
 mockIPC(async (command, payload) => {
   const args = (payload ?? {}) as Record<string, unknown>;
   if (command === 'get_state') { sync(); return structuredClone(state); }
+  // Like get_state, re-reading the device list is a background read and not an action of the user.
+  if (command === 'refresh_devices') { deviceRefreshes++; await publish(); return null; }
   calls.push({ command, args: structuredClone(args) });
   if (command === failCommand) { failCommand = null; throw new Error('Тест: операция не удалась. Данные сохранены.'); }
   const commandDelay = commandDelays.get(`${command}:${String(args.provider ?? '')}`) ?? 0;
@@ -105,8 +120,49 @@ mockIPC(async (command, payload) => {
     case 'start_listening': state.listening = true; break;
     case 'stop_listening': state.listening = false; break;
     case 'update_settings': {
+      // As update_settings in lib.rs: model choices and the window's look have commands of their own. A browser
+      // check of this proves nothing about the backend; the Rust test model_choices_never_come_from_the_settings_form does.
       const previous = state.settings;
-      state.settings = { ...(args.settings as AppState['settings']), chatgptModel: previous.chatgptModel, antigravityModel: previous.antigravityModel, claudeModel: previous.claudeModel, hideFromCapture: previous.hideFromCapture, windowOpacity: previous.windowOpacity };
+      state.settings = { ...(args.settings as AppState['settings']), chatgptModel: previous.chatgptModel, antigravityModel: previous.antigravityModel, claudeModel: previous.claudeModel,
+        chatgptTranslationModel: previous.chatgptTranslationModel, antigravityTranslationModel: previous.antigravityTranslationModel, claudeTranslationModel: previous.claudeTranslationModel,
+        hideFromCapture: previous.hideFromCapture, windowOpacity: previous.windowOpacity };
+      break;
+    }
+    case 'set_room_language':
+    case 'set_room_translation':
+    case 'continue_translation':
+    case 'translate_missed': {
+      if (args.roomId !== state.activeRoomId) throw new Error('Комната уже сменилась. Повтори действие в открытой комнате.');
+      const room = current();
+      if (command === 'set_room_language') room.language = args.language as SpeechLanguage;
+      else if (command === 'set_room_translation') {
+        room.translate = Boolean(args.translate);
+        if (!room.translate) Object.assign(state.translation, { working: false, stopped: null, missedRunning: false });
+      } else if (command === 'continue_translation') state.translation.stopped = null;
+      else if (!room.translate) throw new Error('Включи перевод в шапке комнаты');
+      else Object.assign(state.translation, { stopped: null, missedRunning: true });
+      break;
+    }
+    // As set_room_prep in lib.rs: it works during listening and answers, only in the open room.
+    case 'set_room_prep': {
+      if (args.roomId !== state.activeRoomId) throw new Error('Комната уже сменилась. Повтори действие в открытой комнате.');
+      const prep = args.prep as RoomPrep;
+      if (fieldsOverLimit(prep).length) throw new Error('Тест: подготовка длиннее предела');
+      current().prep = structuredClone(prep);
+      break;
+    }
+    // As create_room_like in lib.rs: the rules of a room change, then a room with the same preparation and language.
+    case 'create_room_like': {
+      if (state.listening || state.busy) throw new Error('Останови расшифровку и дождись окончания запроса');
+      if (args.roomId !== state.activeRoomId) throw new Error('Комната уже сменилась. Повтори действие в открытой комнате.');
+      const source = current(); const room = create();
+      room.prep = structuredClone(source.prep); room.language = source.language;
+      break;
+    }
+    case 'select_translation_model': {
+      const id = args.provider as ProviderId; const modelId = args.modelId === null ? null : String(args.modelId);
+      if (modelId !== null && !state.providers[id].models.some(model => model.id === modelId)) throw new Error('Модель отсутствует в каталоге. Обнови список моделей.');
+      state.settings[translationModelKey(id)] = modelId;
       break;
     }
     case 'update_window_appearance':
@@ -169,9 +225,13 @@ mockIPC(async (command, payload) => {
       break;
     }
     case 'export_room': return `# ${current().info.title}\n\n${current().info.summary}\n\n${current().entries.map(e => e.text).join('\n\n')}`;
+    case 'read_screenshot':
+      if (args.image === 'missing.png') throw new Error('Снимок экрана не найден: missing.png');
+      return FIXTURE_SCREENSHOT;
     case 'request_answer':
     case 'summarize_room': {
       state.busy = true; state.summaryBusy = command === 'summarize_room';
+      state.contextStatus = state.summaryBusy ? 'Подвожу итог комнаты…' : 'Собираю реплики для ответа…';
       const turn = ++generation; const room = current();
       const model = state.providers[state.settings.provider].selectedModel ?? 'fixture-model';
       if (!state.summaryBusy) room.answer = { ...structuredClone(emptyState.answer), streaming: true, model };
@@ -179,7 +239,7 @@ mockIPC(async (command, payload) => {
         if (turn !== generation) return;
         if (command === 'summarize_room') { room.info.summary = '## Итог\n\nРешили **сохранять историю**.\n\n- Проверить перезапуск\n- Открыть старую комнату\n\n```rust\nfn main() { println!("История сохранена"); }\n```\n\n| Проверка | Статус |\n| --- | --- |\n| Комнаты | Готово |'; room.info.summaryStale = false; }
         else { room.answer = { text: 'Комнаты разделяют **контекст разговоров**.\n\n```rust\nlet room = "example";\n```', model, streaming: false, firstTokenMs: 100, totalMs: 400 }; room.entries.push({ id: `${Date.now()}`, source: 'assistant', text: room.answer.text, at: new Date().toISOString() }); }
-        state.busy = false; state.summaryBusy = false; void publish();
+        state.busy = false; state.summaryBusy = false; state.contextStatus = ''; void publish();
       }, 450);
       break;
     }
@@ -189,7 +249,7 @@ mockIPC(async (command, payload) => {
   await publish(); return null;
 }, { shouldMockEvents: true });
 Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
-  inspect: () => structuredClone({ state, rooms, trashed, calls }),
+  inspect: () => structuredClone({ state, rooms, trashed, calls, deviceRefreshes }),
   reset: async () => { reset(); await publish(); },
   failNext: (command: string) => { failCommand = command; },
   hotkeyMenu: async () => { Object.assign(state, { menuRequestId: ++menuRequestSequence }); await publish(); },
@@ -204,6 +264,34 @@ Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
   },
   clearAudioSources: async () => {
     state.settings.micEnabled = false; state.settings.systemEnabled = false;
+    await publish();
+  },
+  // What Ctrl+Alt+S adds to the open room.
+  screenshot: async (image = 'fixture-screenshot.png') => {
+    current().entries.push({ id: `shot-${current().entries.length}`, source: 'screenshot', text: 'Снимок экрана', at: new Date().toISOString(), image });
+    await publish();
+  },
+  // A transcribed phrase from either source, optionally at a given time and in a given language.
+  // In a room that translates it waits for its translation.
+  speech: async (source: 'microphone' | 'system', text: string, at?: string, language?: 'ru' | 'en') => {
+    const room = current();
+    room.entries.push({ id: `speech-${room.entries.length}`, source, text, at: at ?? new Date().toISOString(),
+      ...(language ? { language } : {}), ...(language && room.translate ? { awaitingTranslation: true } : {}) });
+    await publish();
+  },
+  // How translation goes in the open room, as the app reports it.
+  translationState: async (partial: Partial<TranslationState>) => { Object.assign(state.translation, partial); await publish(); },
+  // The translation of a phrase arrives.
+  translateEntry: async (entryId: string, text: string) => {
+    const entry = current().entries.find(entry => entry.id === entryId);
+    if (!entry) throw new Error(`Фраза не найдена: ${entryId}`);
+    entry.translation = text; delete entry.awaitingTranslation;
+    await publish();
+  },
+  // What the app reports while listening: the device of each source, or what it waits for.
+  audioRoutes: async (microphone: string | null, system: string | null, skippedMicrophone: string | null = null) => {
+    Object.assign(state, { microphoneStatus: microphone, systemOutputStatus: system });
+    state.devices.skippedMicrophone = skippedMicrophone;
     await publish();
   },
   delaySearch: (query: string, milliseconds: number) => { searchDelays.set(query.toLocaleLowerCase('ru'), milliseconds); },
