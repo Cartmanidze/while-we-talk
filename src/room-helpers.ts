@@ -15,6 +15,13 @@ export function translationModelKey(provider: ProviderId): `${ProviderId}Transla
   return `${provider}TranslationModel`;
 }
 
+/** The lines under the conversation: how the answer goes, under it the background compression. With neither,
+ *  a note that the phrases stay on this computer; while listening the conversation needs the height, so nothing. */
+export function footerLines(contextStatus: string, compaction: string | null, listening: boolean): string[] {
+  const lines = [contextStatus, compaction ?? ''].filter(line => line);
+  return lines.length || listening ? lines : ['Реплики сохраняются на этом компьютере'];
+}
+
 export const MAX_MESSAGE_BYTES = 1_000_000;
 export function messageBytes(text: string): number { return new TextEncoder().encode(text).length; }
 

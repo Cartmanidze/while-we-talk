@@ -34,7 +34,7 @@ RUSTFLAGS="--remap-path-prefix=$HOME=~" npm run tauri -- build --bundles deb
 .\Build.ps1 -Installer
 ```
 
-Готовый файл — `installer-dist\WhileWeTalk-0.6.0-x64-setup.exe`. Для первой сборки нужны интернет для загрузки NSIS и подписанный Google клиент `vendor\agy.exe`. Установщик содержит приложение, модуль Whisper и `agy.exe`. При отсутствии WebView2 мастер установки скачивает его.
+Готовый файл — `installer-dist\WhileWeTalk-0.7.0-x64-setup.exe`. Для первой сборки нужны интернет для загрузки NSIS и подписанный Google клиент `vendor\agy.exe`. Установщик содержит приложение, модуль Whisper и `agy.exe`. При отсутствии WebView2 мастер установки скачивает его.
 
 Перед установкой закройте While We Talk или прежнюю версию под названием «Собеседник». После установки выберите While We Talk в меню «Пуск». Комнаты и настройки хранятся в прежней папке `%APPDATA%\local.sobesednik.desktop`. Если удаляете старую версию через настройки Windows, оставьте флажок удаления данных приложения снятым.
 

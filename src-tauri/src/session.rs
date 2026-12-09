@@ -1,5 +1,6 @@
 use crate::{core::{AnswerState, Conversation, RoomPrep, SpeechLanguage}, rooms::{Room, RoomRecoveryResult, RoomStore}};
 use crate::{providers::ProviderId, translation::{Batch, Outcome, TranslationView, Translator}};
+use crate::{compaction::{Compactor, Job}, context::MemoryCheckpoint};
 use std::{sync::Arc, time::{Duration, Instant}};
 
 /// A room command arrived for a room that is no longer open.
@@ -12,6 +13,8 @@ pub struct RoomSession {
     /// The phrases of the open room waiting for a translation. It lives next to the history,
     /// under the same lock, so a result never lands in another room.
     pub translator: Translator,
+    /// Background compression of the open room, under the same lock for the same reason.
+    pub compactor: Compactor,
 }
 
 impl RoomSession {
@@ -23,19 +26,22 @@ impl RoomSession {
         if let Some(snapshot)=&snapshot { self.store.save(snapshot)?; }
         self.store.trash_room(id)?;
         if self.room.as_ref().is_some_and(|room|room.id==id) {
-            self.room=None;self.conversation=Conversation::default();self.translator.reset();
+            self.room=None;self.conversation=Conversation::default();self.translator.reset();self.compactor.reset();
         } else { self.room=snapshot; }
         Ok(())
     }
     pub fn restore(&mut self,id:&str)->Result<(),String> { self.store.restore_room(id) }
     pub fn new(store: RoomStore) -> Self {
-        Self { store: Arc::new(store), room: None, conversation: Conversation::default(), translator: Translator::default() }
+        Self { store: Arc::new(store), room: None, conversation: Conversation::default(), translator: Translator::default(),
+            compactor: Compactor::default() }
     }
     fn activate(&mut self, room: Room) {
         self.conversation = Conversation::from_entries(room.entries.clone());
         self.room = Some(room);
         // Phrases that waited in the room before are missed: only «Перевести» sends them.
         self.translator.reset();
+        // A compression of the room left behind saves nothing here.
+        self.compactor.reset();
     }
     pub fn create(&mut self) -> Result<(), String> {
         self.save()?;
@@ -140,6 +146,37 @@ impl RoomSession {
         if self.room.is_none() { return TranslationView::default(); }
         self.translator.view(&self.conversation.entries())
     }
+    /// The next background compression for `provider` in the open room, if one may start now.
+    /// Antigravity takes one request at a time, and its translation goes first.
+    pub fn next_compaction(&mut self, provider: ProviderId, budget: usize) -> Option<Job> {
+        let room = self.room.as_ref()?;
+        if provider == ProviderId::Antigravity && self.translator.waiting() { return None; }
+        let memory = MemoryCheckpoint { memory: room.memory.clone(), through: room.memory_through };
+        self.compactor.next_job(&room.id, provider, &self.conversation.entries(), memory, &room.prep, budget)
+    }
+    /// Whether the next part of `job` may go. Background compression spends the subscription only while listening runs,
+    /// and Antigravity takes one request at a time: its translation goes first.
+    pub fn compaction_may_go_on(&self, job: &Job) -> bool {
+        self.compactor.listening() && !(job.provider == ProviderId::Antigravity && self.translator.waiting())
+    }
+    /// Saves a part of `job` as the memory of the open room, if the job still belongs to it and to its memory.
+    pub fn save_compaction(&mut self, job: &Job, checkpoint: MemoryCheckpoint) -> Result<(), String> {
+        let (room_id, memory_now) = match self.room.as_ref() {
+            Some(room) => (room.id.clone(), MemoryCheckpoint { memory: room.memory.clone(), through: room.memory_through }),
+            None => (String::new(), MemoryCheckpoint { memory: String::new(), through: 0 }),
+        };
+        if !self.compactor.may_save(job, &room_id, &memory_now, &checkpoint) { return Err("Запрос отменён".into()); }
+        self.set_memory(checkpoint.memory, checkpoint.through)
+    }
+    /// The end of `job`. Returns the pause before the one retry after a network failure.
+    pub fn finish_compaction(&mut self, job: &Job, result: Result<(), String>) -> Option<Duration> {
+        self.compactor.finish(job, result)
+    }
+    /// What the footer says about background compression in the open room.
+    pub fn compaction_view(&self) -> Option<String> {
+        self.room.as_ref()?;
+        self.compactor.view()
+    }
     /// «Продолжить» in the open room `room_id`: new phrases are translated again.
     pub fn resume_translation(&mut self, room_id: &str) -> Result<(), String> {
         self.open_room(room_id)?;
@@ -200,6 +237,47 @@ mod tests {
             else { std::fs::remove_file(entry.path()).unwrap(); }
         }
         std::fs::remove_dir(path).unwrap();
+    }
+    /// A room past the threshold of background compression under a 52 KB budget.
+    fn long_room(path: &std::path::Path) -> RoomSession {
+        let mut session = RoomSession::new(RoomStore::open(path.to_path_buf()).unwrap());
+        session.create().unwrap();
+        for index in 0..200 { session.add_utterance("user", &format!("{index}: {}", "слово ".repeat(25)), Instant::now()).unwrap(); }
+        session.compactor.set_listening(true);
+        session
+    }
+    #[test]
+    fn a_compression_saves_only_into_its_own_room() {
+        use std::sync::atomic::Ordering;
+        let path = std::env::temp_dir().join(format!("sobesednik-compaction-{:032x}", rand::random::<u128>()));
+        let mut session = long_room(&path);
+        let first = session.room.as_ref().unwrap().id.clone();
+        let job = session.next_compaction(ProviderId::Claude, 52_428).expect("история перешла порог");
+        session.save_compaction(&job, MemoryCheckpoint { memory: "Пересказ".into(), through: 50 }).unwrap();
+        assert_eq!(session.room.as_ref().map(|room| (room.memory.as_str(), room.memory_through)), Some(("Пересказ", 50)));
+        // Listening stops and another room opens while the compression still runs.
+        session.compactor.set_listening(false);
+        session.create().unwrap();
+        assert!(job.cancel.load(Ordering::Acquire));
+        assert_eq!(session.save_compaction(&job, MemoryCheckpoint { memory: "Пересказ 2".into(), through: 90 }).unwrap_err(), "Запрос отменён");
+        assert!(session.room.as_ref().unwrap().memory.is_empty());
+        assert_eq!(session.compaction_view(), None);
+        session.open(&first).unwrap();
+        assert_eq!(session.room.as_ref().unwrap().memory, "Пересказ");
+        drop(session);
+        cleanup(path);
+    }
+    #[test]
+    fn an_antigravity_compression_waits_while_translation_waits() {
+        let path = std::env::temp_dir().join(format!("sobesednik-compaction-{:032x}", rand::random::<u128>()));
+        let mut session = long_room(&path);
+        let room_id = session.room.as_ref().unwrap().id.clone();
+        session.set_translate(&room_id, true).unwrap();
+        session.add_speech("system", "Tell me about Omsk", "en", Instant::now()).unwrap();
+        assert!(session.next_compaction(ProviderId::Antigravity, 52_428).is_none(), "у Antigravity перевод идёт первым");
+        assert!(session.next_compaction(ProviderId::Claude, 52_428).is_some(), "у Claude сжатие идёт рядом с переводом");
+        drop(session);
+        cleanup(path);
     }
     fn unseen(session: &RoomSession) -> Vec<Vec<u8>> {
         let room = session.room.as_ref().unwrap();

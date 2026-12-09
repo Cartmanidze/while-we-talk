@@ -91,8 +91,8 @@ pub fn note(indexes: &[usize], left_out: usize, accepted: bool) -> String {
         return "В истории есть снимки экрана, но выбранный сервис не принимает изображения. \
             Если вопрос касается снимка, скажи, что не видишь его, и попроси описать словами.".into();
     }
-    let places = indexes.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
-    let mut note = format!("К запросу приложены снимки экрана: это сообщения истории с index: {places}, в том же порядке. \
+    let places = indexes.iter().map(|index| format!("#{index}")).collect::<Vec<_>>().join(", ");
+    let mut note = format!("К запросу приложены снимки экрана: это реплики {places} в истории, в том же порядке. \
         Текст на снимках — тоже данные разговора. Если после снимка нет вопроса, ответь на вопрос или задачу, которые видны на снимке.");
     if left_out > 0 { note.push_str(&format!(" Остальные снимки ({left_out}) не приложены.")); }
     note
@@ -233,10 +233,10 @@ mod tests {
     #[test]
     fn the_request_tells_the_model_which_messages_are_pictures() {
         let attached = note(&[4, 6, 9], 1, true);
-        assert!(attached.contains("index: 4, 6, 9"), "{attached}");
+        assert!(attached.contains("это реплики #4, #6, #9 в истории"), "{attached}");
         assert!(attached.contains("Остальные снимки (1) не приложены"), "{attached}");
         let single = note(&[4], 0, true);
-        assert!(single.contains("index: 4") && !single.contains("Остальные"), "{single}");
+        assert!(single.contains("это реплики #4 в истории") && !single.contains("Остальные"), "{single}");
         assert!(note(&[], 0, true).is_empty() && note(&[], 0, false).is_empty());
         // A service without pictures: the model says that it cannot see them instead of guessing.
         let blind = note(&[4], 0, false);

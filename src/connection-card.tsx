@@ -4,7 +4,7 @@ import { TranslationModelPicker } from './translation-model-picker';
 import { translationModelKey } from './room-helpers';
 import { connectionPhase, providerNames } from './provider-connection';
 import { providerReady } from './ui-state';
-import type { AppState, ProviderId, RunCommand, Settings } from './types';
+import type { AppState, ProviderId, ProviderState, RunCommand, Settings } from './types';
 import { commandPending } from './command-pending';
 
 const descriptions: Record<ProviderId, string> = {
@@ -12,6 +12,17 @@ const descriptions: Record<ProviderId, string> = {
   antigravity: 'Войди в Antigravity Desktop, вернись сюда и нажми «Проверить вход».',
   claude: 'Claude Code откроет страницу входа в браузере.',
 };
+
+/** Extra usage on the Claude card. Claude Code reports it at each check of the connection; the person ticks the box
+ * only when Claude Code gives no clear word, and cannot tick it while Claude Code says it is on. */
+function ClaudeExtraUsage({ provider, locked, run }: { provider: ProviderState; locked: boolean; run: RunCommand }) {
+  if (provider.extraUsage === 'on') return <p className="extra-usage-on">Claude Code сообщил, что Extra usage включено. Пока оно включено, приложение не отправляет запросы к Claude: ответ может стоить денег сверх подписки.</p>;
+  if (provider.budgetConfirmed) return <p className="confirmed-limit"><Icon name="shield" size={15} />
+    {provider.extraUsage === 'off' ? 'Claude Code проверил: Extra usage выключено.' : 'Ты подтвердил, что Extra usage выключено.'}</p>;
+  if (!provider.connected) return <p>После входа приложение само проверит, выключено ли Extra usage.</p>;
+  return <><p>Claude Code не сообщил, включено ли Extra usage. Открой настройки Claude и выключи его, чтобы не платить сверх подписки.</p>
+    <label className="budget-confirmation"><input type="checkbox" checked={false} disabled={locked || provider.loading || provider.authPending} onChange={event => { if (event.target.checked) void run('confirm_claude_subscription'); }} /><span>Extra usage выключено в моём аккаунте Claude</span></label></>;
+}
 
 export function ConnectionCard({ id, state, connected, pending, run, onChange }: {
   id: ProviderId; state: AppState; connected: boolean; pending: Set<string>; run: RunCommand; onChange: (settings: Settings) => void;
@@ -47,8 +58,7 @@ export function ConnectionCard({ id, state, connected, pending, run, onChange }:
       <p className="connection-small">В ChatGPT приложение называется Local Speech Subscription Check.</p>
     </div>}
     {id === 'claude' && <div className="connection-budget">
-      {provider.budgetConfirmed ? <p className="confirmed-limit"><Icon name="shield" size={15} />Ты подтвердил, что Extra usage выключено.</p>
-        : <><p>Открой настройки Claude и выключи Extra usage, чтобы не платить сверх подписки.</p><label className="budget-confirmation"><input type="checkbox" checked={false} disabled={locked || !provider.connected || provider.loading || provider.authPending || pending.has('confirm_claude_subscription')} onChange={event => { if (event.target.checked) void run('confirm_claude_subscription'); }} /><span>Extra usage выключено в моём аккаунте Claude</span></label></>}
+      <ClaudeExtraUsage provider={provider} locked={locked || pending.has('confirm_claude_subscription')} run={run} />
       <button className="text-button" type="button" onClick={() => void run('open_provider_usage', { provider: id })}>Открыть лимиты Claude ↗</button>
     </div>}
     {id === 'antigravity' && <p className="connection-budget-note">While We Talk запрашивает ответы без дополнительных кредитов Antigravity.</p>}

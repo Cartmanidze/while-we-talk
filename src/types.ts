@@ -17,6 +17,8 @@ export interface TranslationState {
 
 export interface ModelOption { id: string; name: string; contextWindow?: number | null }
 export interface AudioDevice { id: string; name: string }
+/** What Claude Code said about Extra usage, the paid use of Claude beyond the subscription. */
+export type ExtraUsage = 'unknown' | 'off' | 'on';
 export interface ProviderState {
   connected: boolean;
   loading: boolean;
@@ -26,6 +28,8 @@ export interface ProviderState {
   budgetConfirmed: boolean;
   authPending: boolean;
   catalogSource: string | null;
+  /** Only Claude Code reports it; missing means not known. */
+  extraUsage?: ExtraUsage;
 }
 export interface Settings {
   micEnabled: boolean;
@@ -113,6 +117,8 @@ export interface AppState {
   historyTotal: number;
   historyLimit: number;
   contextStatus: string;
+  /** What the footer says about background compression: it runs, or why it stopped. null: nothing to say. */
+  compaction: string | null;
   listening: boolean;
   audioReady: boolean;
   audioStatus: string;
@@ -150,7 +156,7 @@ export const emptyState: AppState = {
   roomTitle: '', roomSummary: '', summaryStale: false,
   roomLanguage: 'ru', roomTranslate: false, translation: { working: false, stopped: null, missed: 0, missedRunning: false },
   roomPrep: { goal: '', context: '', answerStyle: '' },
-  summaryBusy: false, historyTotal: 0, historyLimit: 200, contextStatus: '',
+  summaryBusy: false, historyTotal: 0, historyLimit: 200, contextStatus: '', compaction: null,
   listening: false, audioReady: false, audioStatus: 'Готовлю распознавание речи…', busy: false,
   providers: { chatgpt: emptyProvider(), antigravity: emptyProvider(), claude: emptyProvider() },
   settings: { micEnabled: true, systemEnabled: true, micDeviceId: null, systemDeviceId: null, provider: 'chatgpt', antigravityPath: '', hideFromCapture: true, windowOpacity: 100 },

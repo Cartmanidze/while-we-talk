@@ -60,3 +60,28 @@ test('another service pending request does not disable the ready Claude model pi
   assert.match(result.html, /<select id="connection-model-claude">/);
   assert.match(result.html, /aria-pressed="false">Выбрать для ответов/);
 });
+
+test('Claude Code reports Extra usage itself, and the checkbox stays only for an unclear answer', () => {
+  const value = state(); const claude = value.providers.claude;
+  // Off: confirmed by the check, nothing to tick.
+  Object.assign(claude, { budgetConfirmed: true, extraUsage: 'off' });
+  let html = card('claude', value).html;
+  assert.match(html, /Claude Code проверил: Extra usage выключено\./); assert.doesNotMatch(html, /type="checkbox"/);
+  // On: answers wait, and the checkbox cannot say otherwise.
+  Object.assign(claude, { budgetConfirmed: false, extraUsage: 'on' });
+  html = card('claude', value).html;
+  assert.match(html, /Claude Code сообщил, что Extra usage включено\./); assert.doesNotMatch(html, /type="checkbox"/);
+  assert.match(html, /aria-pressed="false" disabled=""/);
+  // Before the login there is nothing to tick: the check comes with the login.
+  Object.assign(claude, { connected: false, extraUsage: 'unknown' });
+  html = card('claude', value).html;
+  assert.match(html, /После входа приложение само проверит, выключено ли Extra usage\./); assert.doesNotMatch(html, /type="checkbox"/);
+  // Signed in without a clear answer: the person ticks the box, as before.
+  claude.connected = true;
+  html = card('claude', value).html;
+  assert.match(html, /Claude Code не сообщил, включено ли Extra usage\./);
+  assert.match(html, /type="checkbox"/); assert.match(html, /Extra usage выключено в моём аккаунте Claude/);
+  // A confirmation by hand keeps its own words.
+  claude.budgetConfirmed = true;
+  assert.match(card('claude', value).html, /Ты подтвердил, что Extra usage выключено\./);
+});

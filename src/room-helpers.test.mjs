@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { entryIntro, filterRooms, sourceLabel, historyWindow, messageBytes, MAX_MESSAGE_BYTES, speechLanguages, translationLabel, translationModelKey } from './room-helpers.ts';
+import { entryIntro, filterRooms, footerLines, sourceLabel, historyWindow, messageBytes, MAX_MESSAGE_BYTES, speechLanguages, translationLabel, translationModelKey } from './room-helpers.ts';
 
 function room(id, title, summary, pinned = false, updatedAt = '2026-11-16T10:00:00Z') {
   return { id, title, summary, pinned, updatedAt, createdAt: updatedAt, entryCount: 3, summaryStale: false };
@@ -80,4 +80,13 @@ test('manual message limit counts UTF-8 bytes and allows long context', () => {
   assert.equal(messageBytes('😀'), 4);
   assert.ok(messageBytes('a'.repeat(250001)) < MAX_MESSAGE_BYTES);
   assert.ok(messageBytes('я'.repeat(500001)) > MAX_MESSAGE_BYTES);
+});
+
+test('the footer shows the answer and the background compression one under the other', () => {
+  assert.deepEqual(footerLines('', null, false), ['Реплики сохраняются на этом компьютере']);
+  assert.deepEqual(footerLines('', null, true), []);
+  assert.deepEqual(footerLines('Собираю реплики для ответа…', 'Сжимаю начало разговора заранее…', true),
+    ['Собираю реплики для ответа…', 'Сжимаю начало разговора заранее…']);
+  assert.deepEqual(footerLines('', 'Сжатие заранее остановлено: достигнут лимит подписки', false),
+    ['Сжатие заранее остановлено: достигнут лимит подписки']);
 });

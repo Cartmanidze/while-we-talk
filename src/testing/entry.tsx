@@ -3,7 +3,7 @@ import ReactDOM from 'react-dom/client';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { App } from '../app';
-import { emptyState, type AppState, type ProviderId, type RoomInfo, type RoomPrep, type SpeechLanguage, type TranscriptEntry, type TranslationState } from '../types';
+import { emptyState, type AppState, type ExtraUsage, type ProviderId, type ProviderState, type RoomInfo, type RoomPrep, type SpeechLanguage, type TranscriptEntry, type TranslationState } from '../types';
 import { translationModelKey } from '../room-helpers';
 import { fieldsOverLimit } from '../room-prep';
 import '../styles.css';
@@ -24,6 +24,14 @@ const authGenerations = { chatgpt: 0, antigravity: 0, claude: 0 };
 const calls: { command: string; args: Record<string, unknown> }[] = [];
 let serial = 0;
 let failCommand: string | null = null;
+// What the stand-in Claude Code answers to `get_usage` at each check of the connection.
+let claudeExtraUsage: ExtraUsage = 'unknown';
+// The answer settles the confirmation as the Claude client does: without a clear word an earlier "off" stands
+// and an earlier "on" gives the checkbox back.
+function hearExtraUsage(provider: ProviderState) {
+  if (claudeExtraUsage !== 'unknown') { provider.extraUsage = claudeExtraUsage; provider.budgetConfirmed = claudeExtraUsage === 'off'; }
+  else if (provider.extraUsage === 'on') provider.extraUsage = 'unknown';
+}
 let generation = 0;
 let menuRequestSequence = 0;
 let deviceRefreshes = 0;
@@ -32,7 +40,7 @@ const commandDelays = new Map<string, number>();
 const authDelays = new Map<ProviderId, number>();
 function reset() {
   state = structuredClone(emptyState); rooms = []; trashed = []; calls.length = 0; serial = 0; generation++; deviceRefreshes = 0;
-  searchDelays.clear(); commandDelays.clear(); authDelays.clear(); failCommand = null;
+  searchDelays.clear(); commandDelays.clear(); authDelays.clear(); failCommand = null; claudeExtraUsage = 'unknown';
   authGenerations.chatgpt++; authGenerations.antigravity++; authGenerations.claude++;
   state.audioReady = true; state.audioStatus = 'Тестовый звук · оборудование не используется';
   const initialMenuId = Number(new URLSearchParams(location.search).get('menuRequestId') ?? 0);
@@ -187,6 +195,7 @@ mockIPC(async (command, payload) => {
       if (id !== 'antigravity') setTimeout(() => {
         if (authGenerations[id] !== epoch) return;
         Object.assign(provider, { connected: true, loading: false, authPending: false, budgetConfirmed: false, status: 'Вход выполнен · проверь подписку', models: [{ id: `${id}-test`, name: `${id === 'claude' ? 'Claude' : 'ChatGPT'} тест` }], selectedModel: `${id}-test` });
+        if (id === 'claude') { provider.extraUsage = 'unknown'; hearExtraUsage(provider); }
         void publish();
       }, authDelays.get(id) ?? 120);
       break;
@@ -198,7 +207,9 @@ mockIPC(async (command, payload) => {
       break;
     }
     case 'confirm_budget': state.providers.chatgpt.budgetConfirmed = true; break;
-    case 'confirm_claude_subscription': state.providers.claude.budgetConfirmed = true; break;
+    case 'confirm_claude_subscription':
+      if (state.providers.claude.extraUsage === 'on') throw new Error('В аккаунте Claude включено Extra usage. Выключи его и нажми «Проверить вход».');
+      state.providers.claude.budgetConfirmed = true; break;
     case 'open_provider_usage': break;
     case 'refresh_models': {
       const id = args.provider as 'chatgpt' | 'antigravity' | 'claude';
@@ -206,6 +217,7 @@ mockIPC(async (command, payload) => {
       provider.loading = true; provider.status = 'Проверяю подключение…'; await publish();
       if (commandDelay) await new Promise(resolve => setTimeout(resolve, commandDelay));
       if (waitingForDesktop) Object.assign(provider, { connected: true, authPending: false, models: [{ id: 'fixture-model', name: 'Тестовая модель' }], selectedModel: 'fixture-model' });
+      if (id === 'claude' && provider.connected) hearExtraUsage(provider);
       provider.loading = false; provider.status = provider.connected ? 'Подключено' : 'Подключение ещё не подтверждено';
       break;
     }
@@ -281,6 +293,8 @@ Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
   },
   // How translation goes in the open room, as the app reports it.
   translationState: async (partial: Partial<TranslationState>) => { Object.assign(state.translation, partial); await publish(); },
+  // What the app says about background compression: it runs, or why it stopped. null: nothing to say.
+  compactionState: async (text: string | null) => { state.compaction = text; await publish(); },
   // The translation of a phrase arrives.
   translateEntry: async (entryId: string, text: string) => {
     const entry = current().entries.find(entry => entry.id === entryId);
@@ -297,6 +311,7 @@ Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
   delaySearch: (query: string, milliseconds: number) => { searchDelays.set(query.toLocaleLowerCase('ru'), milliseconds); },
   delayCommand: (command: string, provider: ProviderId, milliseconds: number) => { commandDelays.set(`${command}:${provider}`, milliseconds); },
   delayAuth: (provider: ProviderId, milliseconds: number) => { authDelays.set(provider, milliseconds); },
+  reportClaudeExtraUsage: (value: ExtraUsage) => { claudeExtraUsage = value; },
   disconnectProviders: async () => { state.providers = structuredClone(emptyState.providers); await publish(); },
   addModel: async (provider: ProviderId, id: string, name: string) => { state.providers[provider].models.push({ id, name }); await publish(); },
   readyProviders: async () => {

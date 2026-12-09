@@ -1,4 +1,5 @@
-use crate::core::{AnswerState, RoomPrep, SpeechLanguage, TranscriptEntry, SCREENSHOT_TEXT, UNRELIABLE_MARK};
+use crate::blocks::{clock_label, day_label, local_time, source_label, Blocks};
+use crate::core::{AnswerState, RoomPrep, SpeechLanguage, TranscriptEntry, UNRELIABLE_MARK};
 use serde::{Deserialize, Serialize};
 use std::{fs::{self, File, OpenOptions}, io::{ErrorKind, Write}, path::{Path, PathBuf}, sync::Mutex};
 use rand::{rngs::OsRng, RngCore};
@@ -111,27 +112,13 @@ impl Room {
         // The history reads as it does on screen: a line for each day, and phrases that follow each other
         // from one source under one heading. A model answer and a screenshot always have a heading of their own.
         // The text has no room for the picture of a screenshot: its heading alone marks where it was taken.
-        let mut day = None;
-        let mut previous: Option<(&str, Option<i64>)> = None;
+        let mut blocks = Blocks::new(zone);
         for entry in &self.entries {
-            let screenshot = entry.source == "screenshot";
-            let label = match entry.source.as_str() { "microphone" => "Микрофон", "system" => "Звук компьютера", "assistant" => "Ответ модели", "screenshot" => SCREENSHOT_TEXT, _ => "Заметка" };
-            let time = local_time(&entry.at, zone);
-            let at = time.as_ref().map(chrono::DateTime::timestamp_millis);
-            let mut heading = entry.source == "assistant" || screenshot || match previous {
-                Some((source, Some(before))) => source != entry.source || at.is_none_or(|at| at - before >= BLOCK_PAUSE_MS || at.div_euclid(TIME_MARK_MS) != before.div_euclid(TIME_MARK_MS)),
-                _ => true,
-            };
-            if let Some(time) = &time {
-                if day != Some(time.date_naive()) {
-                    day = Some(time.date_naive()); heading = true;
-                    result.push_str(&format!("\n### {}\n", day_label(time)));
-                }
-            }
-            if heading { result.push_str(&format!("\n#### {label} · {}\n", time.as_ref().map_or_else(|| entry.at.clone(), clock_label))); }
-            if !screenshot { result.push_str(&format!("\n{}\n", entry.text)); }
+            let place = blocks.next(entry);
+            if let Some(day) = &place.day { result.push_str(&format!("\n### {day}\n")); }
+            if place.heading { result.push_str(&format!("\n#### {} · {}\n", source_label(&entry.source), place.clock)); }
+            if entry.source != "screenshot" { result.push_str(&format!("\n{}\n", entry.text)); }
             if let Some(translation) = &entry.translation { result.push_str(&format!("\n_Перевод:_ {translation}\n")); }
-            previous = Some((entry.source.as_str(), at));
         }
         if !self.answer.text.trim().is_empty() && !self.entries.iter().any(|entry|entry.source=="assistant" && entry.text==self.answer.text) {
             result.push_str(if self.answer.streaming { "\n## Незавершённый ответ\n\n" } else { "\n## Последний ответ\n\n" });
@@ -142,24 +129,6 @@ impl Room {
 }
 
 fn now() -> String { chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true) }
-
-/// A pause after which the same source starts a new block: the same as in the history on screen.
-const BLOCK_PAUSE_MS: i64 = 120_000;
-/// Long speech repeats its time on this grid of the clock. The window uses the same grid.
-const TIME_MARK_MS: i64 = 300_000;
-const MONTHS: [&str; 12] = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"];
-
-fn local_time<Tz: chrono::TimeZone>(at: &str, zone: &Tz) -> Option<chrono::DateTime<Tz>> {
-    chrono::DateTime::parse_from_rfc3339(at).ok().map(|time| time.with_timezone(zone))
-}
-fn day_label<Tz: chrono::TimeZone>(time: &chrono::DateTime<Tz>) -> String {
-    use chrono::Datelike;
-    format!("{} {} {} г.", time.day(), MONTHS[time.month0() as usize], time.year())
-}
-fn clock_label<Tz: chrono::TimeZone>(time: &chrono::DateTime<Tz>) -> String {
-    use chrono::Timelike;
-    format!("{:02}:{:02}", time.hour(), time.minute())
-}
 
 fn random_id() -> Result<String,String> {
     let mut bytes = [0u8;16];

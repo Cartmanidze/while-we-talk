@@ -1,0 +1,385 @@
+//! Background compression of a long conversation while listening runs. Only decisions live here:
+//! lib.rs sends the parts to a service, and the room session saves the memory into the room.
+
+use crate::context::{entry_cost, fixed_len, history_len, memory_budget, MemoryCheckpoint, KEEP_LAST};
+use crate::core::{RoomPrep, TranscriptEntry};
+use crate::providers::ProviderId;
+use crate::screenshot::{BUDGET_PER_PICTURE, MAX_PER_REQUEST};
+use crate::translation::{is_transient, RETRY_DELAY};
+use std::collections::HashMap;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+use std::time::Duration;
+
+/// With less free space than this no compression starts in the background: the button compresses.
+pub const MIN_FREE: usize = 4096;
+/// The room an answer keeps for its screenshots: three pictures and the note about them.
+pub const SCREENSHOT_RESERVE: usize = MAX_PER_REQUEST * BUDGET_PER_PICTURE + 1000;
+
+/// What `budget` leaves for the history once the task, the preparation, the largest memory and the screenshots have their room.
+pub fn free_space(prep: &RoomPrep, entries: usize, budget: usize) -> usize {
+    budget.saturating_sub(fixed_len(prep, entries) + memory_budget(budget) + SCREENSHOT_RESERVE)
+}
+
+/// How many first entries the memory should cover after a background compression, or None when none should start now.
+/// It starts once the history after the memory takes sixty percent of the free space, and keeps verbatim
+/// the last entries that fit in a quarter of it, and never fewer than the last `KEEP_LAST`.
+pub fn target(entries: &[TranscriptEntry], memory: &MemoryCheckpoint, prep: &RoomPrep, budget: usize) -> Option<usize> {
+    // A memory too big for this model is rebuilt from the start, as the button does.
+    let through = if memory.memory.len() > memory_budget(budget) { 0 } else { memory.through };
+    let free = free_space(prep, entries.len(), budget);
+    if free < MIN_FREE || history_len(entries, through) * 5 < free * 3 {
+        return None;
+    }
+    let (mut start, mut tail) = (entries.len(), 0);
+    while start > through {
+        let cost = entry_cost(entries, start - 1);
+        if tail + cost > free / 4 {
+            break;
+        }
+        tail += cost;
+        start -= 1;
+    }
+    let target = start.min(entries.len().saturating_sub(KEEP_LAST));
+    // A compression that would not bring the history below the threshold does not begin at all.
+    (target > through && history_len(entries, target) * 5 < free * 3).then_some(target)
+}
+
+/// One background compression of the open room.
+pub struct Job {
+    pub provider: ProviderId,
+    pub entries: Vec<TranscriptEntry>,
+    /// The memory of the room when the job began; `compress_with` sets an oversized one aside.
+    pub checkpoint: MemoryCheckpoint,
+    pub target: usize,
+    pub budget: usize,
+    /// Raised by a change of room or connection, by an answer on Antigravity and by a refused save.
+    pub cancel: Arc<AtomicBool>,
+    serial: u64,
+}
+
+struct Running {
+    serial: u64,
+    generation: u64,
+    provider: ProviderId,
+    cancel: Arc<AtomicBool>,
+    room_id: String,
+    /// The memory the room must have for the next part to be saved: the one the job began with or its own last part.
+    expected: MemoryCheckpoint,
+}
+
+/// Whether a background compression may start, and what its results may change. One job at a time.
+#[derive(Default)]
+pub struct Compactor {
+    /// Listening is on: only then does the subscription go to compressions nobody asked for.
+    listening: bool,
+    running: Option<Running>,
+    /// Why background compression stopped, until listening starts again.
+    stopped: Option<String>,
+    /// A network failure was already retried; a success allows the next one.
+    retried: bool,
+    /// The button compresses itself: no job begins meanwhile.
+    button: bool,
+    /// Changes of connection that hold each service.
+    paused: HashMap<ProviderId, usize>,
+    /// Changes with the room: a job of an older generation saves nothing.
+    generation: u64,
+    serial: u64,
+}
+
+impl Compactor {
+    /// Another room opened, or the open one was deleted: the running job is cancelled and saves nothing.
+    pub fn reset(&mut self) {
+        if let Some(running) = &self.running {
+            running.cancel.store(true, Ordering::Release);
+        }
+        self.generation += 1;
+        self.stopped = None;
+        self.retried = false;
+    }
+    /// Listening started or stopped. A start lifts a stop; a stop lets the running request finish and save,
+    /// and the job sends no more parts.
+    pub fn set_listening(&mut self, listening: bool) {
+        self.listening = listening;
+        if listening {
+            self.stopped = None;
+            self.retried = false;
+        }
+    }
+    /// Listening runs: background compression may spend the subscription.
+    pub fn listening(&self) -> bool {
+        self.listening
+    }
+    /// The button compresses itself: no job begins while it does.
+    pub fn set_button(&mut self, button: bool) {
+        self.button = button;
+    }
+    /// The next job for `provider` in the room `room_id`, if one may start now.
+    pub fn next_job(&mut self, room_id: &str, provider: ProviderId, entries: &[TranscriptEntry], memory: MemoryCheckpoint,
+        prep: &RoomPrep, budget: usize) -> Option<Job> {
+        if !self.listening || self.running.is_some() || self.stopped.is_some() || self.button || self.paused.contains_key(&provider) {
+            return None;
+        }
+        let target = target(entries, &memory, prep, budget)?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.serial += 1;
+        self.running = Some(Running { serial: self.serial, generation: self.generation, provider, cancel: cancel.clone(),
+            room_id: room_id.to_owned(), expected: memory.clone() });
+        Some(Job { provider, entries: entries.to_vec(), checkpoint: memory, target, budget, cancel, serial: self.serial })
+    }
+    /// Whether a part of `job` may become the memory of the room `room_id`, whose memory is now `memory_now`:
+    /// only over the memory the job began with or its own last part. No: the job is cancelled.
+    pub fn may_save(&mut self, job: &Job, room_id: &str, memory_now: &MemoryCheckpoint, checkpoint: &MemoryCheckpoint) -> bool {
+        let generation = self.generation;
+        let own = self.running.as_mut().filter(|running| running.serial == job.serial && running.generation == generation
+            && running.room_id == room_id && running.expected == *memory_now);
+        match own {
+            Some(running) => {
+                running.expected = checkpoint.clone();
+                true
+            }
+            None => {
+                job.cancel.store(true, Ordering::Release);
+                false
+            }
+        }
+    }
+    /// The end of `job`. Returns the pause before the one retry after a network failure.
+    pub fn finish(&mut self, job: &Job, result: Result<(), String>) -> Option<Duration> {
+        if self.running.as_ref().map(|running| running.serial) != Some(job.serial) {
+            return None;
+        }
+        // The job leaves even from an older generation: otherwise no new one would ever start.
+        let running = self.running.take()?;
+        if running.generation != self.generation {
+            return None;
+        }
+        match result {
+            Ok(()) => {
+                self.retried = false;
+                None
+            }
+            // Cancelled for a room, a connection or an answer: no refusal, it goes again later.
+            Err(_) if job.cancel.load(Ordering::Acquire) => None,
+            Err(error) if is_transient(&error) && !self.retried => {
+                self.retried = true;
+                Some(RETRY_DELAY)
+            }
+            Err(error) => {
+                self.stopped = Some(format!("Сжатие заранее остановлено: {error}"));
+                self.retried = false;
+                None
+            }
+        }
+    }
+    /// An answer takes `provider`: its running job is cancelled. So an answer on Antigravity takes the service.
+    pub fn cancel(&mut self, provider: ProviderId) {
+        if let Some(running) = self.running.as_ref().filter(|running| running.provider == provider) {
+            running.cancel.store(true, Ordering::Release);
+        }
+    }
+    /// A change of connection needs `provider`: its job is cancelled, and none begins for it until `unpause`.
+    pub fn pause(&mut self, provider: ProviderId) {
+        *self.paused.entry(provider).or_default() += 1;
+        self.cancel(provider);
+    }
+    pub fn unpause(&mut self, provider: ProviderId) {
+        if let Some(count) = self.paused.get_mut(&provider) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.paused.remove(&provider);
+            }
+        }
+    }
+    /// What the footer says: a job of the open room is running, or why background compression stopped.
+    pub fn view(&self) -> Option<String> {
+        if self.running.as_ref().is_some_and(|running| running.generation == self.generation) {
+            return Some("Сжимаю начало разговора заранее…".into());
+        }
+        self.stopped.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{answer_prompt, entry_cost, history_len, memory_budget, ready_prompt, KEEP_LAST};
+    const BUDGET: usize = 52_428;
+    /// `bytes` letters, ten seconds after the previous entry. The sources take turns, so each entry is a block.
+    fn said(index: usize, bytes: usize) -> TranscriptEntry {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-12-08T10:00:00Z").unwrap() + chrono::Duration::seconds(index as i64 * 10);
+        TranscriptEntry { id: index.to_string(), source: if index % 2 == 0 { "microphone" } else { "system" }.into(),
+            text: "a".repeat(bytes), at: at.to_rfc3339(), ..Default::default() }
+    }
+    fn none() -> MemoryCheckpoint { MemoryCheckpoint { memory: String::new(), through: 0 } }
+
+    #[test]
+    fn a_compression_starts_at_sixty_percent_and_keeps_a_quarter_verbatim() {
+        let prep = RoomPrep::default();
+        let mut entries = Vec::new();
+        let at = loop {
+            entries.push(said(entries.len(), 150));
+            let (free, unsent) = (free_space(&prep, entries.len(), BUDGET), history_len(&entries, 0));
+            match target(&entries, &none(), &prep, BUDGET) {
+                None => assert!(unsent * 5 < free * 3, "{unsent} из {free}"),
+                Some(at) => { assert!(unsent * 5 >= free * 3); break at; }
+            }
+        };
+        let free = free_space(&prep, entries.len(), BUDGET);
+        let tail: usize = (at..entries.len()).map(|index| entry_cost(&entries, index)).sum();
+        assert!(tail <= free / 4 && tail + entry_cost(&entries, at - 1) > free / 4, "{tail} из {free}");
+        assert!(at <= entries.len() - KEEP_LAST);
+        let compressed = MemoryCheckpoint { memory: "Память".into(), through: at };
+        assert_eq!(target(&entries, &compressed, &prep, BUDGET), None, "после сжатия новое не начинается");
+    }
+    #[test]
+    fn the_answer_still_fits_while_a_compression_runs() {
+        let prep = RoomPrep { context: "Резюме".repeat(200), ..Default::default() };
+        // Room for an answer with three screenshots.
+        let room = BUDGET - SCREENSHOT_RESERVE;
+        // The background compression begins at sixty percent: the answer fits as it is.
+        let mut entries = Vec::new();
+        while target(&entries, &none(), &prep, BUDGET).is_none() { entries.push(said(entries.len(), 150)); }
+        assert!(ready_prompt(&entries, &none(), room, false, &prep).is_some());
+        // Later in the call: the oldest entries are in the largest memory allowed, the rest fill all the free space.
+        let entries: Vec<_> = (0..400).map(|index| said(index, 150)).collect();
+        let free = free_space(&prep, entries.len(), BUDGET);
+        let through = (0..entries.len()).find(|&from| history_len(&entries, from) <= free).unwrap();
+        let memory = MemoryCheckpoint { memory: "п".repeat(memory_budget(BUDGET) / 2), through };
+        assert!(answer_prompt(&entries, "", 0, room, &prep).is_err(), "вся история уже не помещается");
+        assert!(ready_prompt(&entries, &memory, room, false, &prep).is_some(), "память не отброшена ради снимков");
+    }
+    #[test]
+    fn a_compression_that_cannot_get_below_the_threshold_never_starts() {
+        let prep = RoomPrep::default();
+        let free = free_space(&prep, 41, BUDGET);
+        // A pasted document among the last eight entries: compressing everything before them would not help.
+        let mut entries: Vec<_> = (0..40).map(|index| said(index, 150)).collect();
+        entries.push(said(40, free * 3 / 5));
+        assert!(history_len(&entries, 0) * 5 >= free * 3);
+        assert_eq!(target(&entries, &none(), &prep, BUDGET), None);
+        // Eight more entries: now the document goes into the memory, and the last eight stay as they are.
+        entries.extend((41..49).map(|index| said(index, 150)));
+        assert_eq!(target(&entries, &none(), &prep, BUDGET), Some(41));
+    }
+    #[test]
+    fn a_memory_too_big_for_a_smaller_model_is_rebuilt_from_the_start() {
+        let prep = RoomPrep::default();
+        let entries: Vec<_> = (0..200).map(|index| said(index, 150)).collect();
+        let big = MemoryCheckpoint { memory: "п".repeat(5_000), through: 190 }; // 10 000 байт
+        assert!(target(&entries, &big, &prep, 32_000).is_some());
+        assert_eq!(target(&entries, &big, &prep, 32_000), target(&entries, &none(), &prep, 32_000));
+        assert_eq!(target(&entries, &big, &prep, BUDGET), None, "под большой бюджет память помещается, а после неё лишь 10 реплик");
+    }
+    #[test]
+    fn no_compression_when_the_preparation_leaves_no_room() {
+        let prep = RoomPrep { context: "я".repeat(8000), ..Default::default() };
+        let entries: Vec<_> = (0..300).map(|index| said(index, 150)).collect();
+        assert!(free_space(&prep, entries.len(), 40_000) < MIN_FREE);
+        assert_eq!(target(&entries, &none(), &prep, 40_000), None);
+    }
+
+    const ROOM: &str = "0123456789abcdef0123456789abcdef";
+    const OTHER: &str = "fedcba9876543210fedcba9876543210";
+    fn listening() -> (Compactor, Vec<TranscriptEntry>) {
+        let mut compactor = Compactor::default();
+        compactor.set_listening(true);
+        (compactor, (0..200).map(|index| said(index, 150)).collect())
+    }
+    fn job(compactor: &mut Compactor, entries: &[TranscriptEntry], provider: ProviderId) -> Option<Job> {
+        compactor.next_job(ROOM, provider, entries, none(), &RoomPrep::default(), BUDGET)
+    }
+    fn memory(text: &str, through: usize) -> MemoryCheckpoint { MemoryCheckpoint { memory: text.into(), through } }
+
+    #[test]
+    fn a_compression_needs_listening_and_runs_one_at_a_time() {
+        let (mut compactor, entries) = listening();
+        assert!(job(&mut Compactor::default(), &entries, ProviderId::Claude).is_none(), "без расшифровки сжатие не начинается");
+        let first = job(&mut compactor, &entries, ProviderId::Claude).expect("история перешла порог");
+        assert_eq!(first.target, target(&entries, &none(), &RoomPrep::default(), BUDGET).unwrap());
+        assert_eq!(compactor.view().as_deref(), Some("Сжимаю начало разговора заранее…"));
+        assert!(job(&mut compactor, &entries, ProviderId::Claude).is_none(), "второе сжатие не начинается");
+        assert_eq!(compactor.finish(&first, Ok(())), None);
+        assert_eq!(compactor.view(), None);
+        compactor.set_button(true);
+        assert!(job(&mut compactor, &entries, ProviderId::Claude).is_none(), "кнопка сжимает сама");
+        compactor.set_button(false);
+        assert!(job(&mut compactor, &entries, ProviderId::Claude).is_some());
+    }
+    #[test]
+    fn a_refusal_stops_the_compression_until_listening_starts_again() {
+        let (mut compactor, entries) = listening();
+        let running = job(&mut compactor, &entries, ProviderId::Claude).unwrap();
+        assert_eq!(compactor.finish(&running, Err("Достигнут лимит подписки".into())), None);
+        let stopped = Some("Сжатие заранее остановлено: Достигнут лимит подписки".to_string());
+        assert_eq!(compactor.view(), stopped);
+        assert!(job(&mut compactor, &entries, ProviderId::Claude).is_none());
+        compactor.set_listening(false);
+        assert_eq!(compactor.view(), stopped, "надпись остаётся до нового включения расшифровки");
+        compactor.set_listening(true);
+        assert_eq!(compactor.view(), None);
+        assert!(job(&mut compactor, &entries, ProviderId::Claude).is_some());
+    }
+    #[test]
+    fn a_network_failure_is_retried_once() {
+        let (mut compactor, entries) = listening();
+        let running = job(&mut compactor, &entries, ProviderId::Chatgpt).unwrap();
+        assert_eq!(compactor.finish(&running, Err("Не удалось соединиться с ChatGPT".into())), Some(RETRY_DELAY));
+        let again = job(&mut compactor, &entries, ProviderId::Chatgpt).unwrap();
+        assert_eq!(compactor.finish(&again, Err("Не удалось соединиться с ChatGPT".into())), None);
+        assert!(compactor.view().unwrap().starts_with("Сжатие заранее остановлено"));
+    }
+    #[test]
+    fn a_cancelled_compression_is_no_refusal() {
+        let (mut compactor, entries) = listening();
+        let running = job(&mut compactor, &entries, ProviderId::Antigravity).unwrap();
+        compactor.cancel(ProviderId::Claude);
+        assert!(!running.cancel.load(Ordering::Acquire), "отмена у другого сервиса его не трогает");
+        compactor.cancel(ProviderId::Antigravity);
+        assert!(running.cancel.load(Ordering::Acquire));
+        assert_eq!(compactor.finish(&running, Err("Запрос отменён".into())), None);
+        assert_eq!(compactor.view(), None);
+        assert!(job(&mut compactor, &entries, ProviderId::Antigravity).is_some(), "сжатие продолжится позже");
+    }
+    #[test]
+    fn a_change_of_connection_holds_the_compression_until_it_ends() {
+        let (mut compactor, entries) = listening();
+        let running = job(&mut compactor, &entries, ProviderId::Claude).unwrap();
+        compactor.pause(ProviderId::Claude);
+        assert!(running.cancel.load(Ordering::Acquire));
+        assert_eq!(compactor.finish(&running, Err("Запрос отменён".into())), None);
+        assert!(job(&mut compactor, &entries, ProviderId::Claude).is_none(), "пока меняется подключение, сжатие не начинается");
+        compactor.unpause(ProviderId::Claude);
+        assert!(job(&mut compactor, &entries, ProviderId::Claude).is_some());
+    }
+    #[test]
+    fn a_summary_lands_only_over_the_memory_it_started_from() {
+        let (mut compactor, entries) = listening();
+        let running = job(&mut compactor, &entries, ProviderId::Claude).unwrap();
+        assert!(compactor.may_save(&running, ROOM, &none(), &memory("Память 1", 50)));
+        assert!(compactor.may_save(&running, ROOM, &memory("Память 1", 50), &memory("Память 2", 90)), "следующая часть ложится поверх своей");
+        assert!(!compactor.may_save(&running, ROOM, &memory("Память кнопки", 120), &memory("Память 3", 130)), "более новую память не затирает");
+        assert!(running.cancel.load(Ordering::Acquire), "отказ останавливает и запросы");
+        compactor.finish(&running, Err("Запрос отменён".into()));
+        let running = job(&mut compactor, &entries, ProviderId::Claude).unwrap();
+        assert!(!compactor.may_save(&running, OTHER, &none(), &memory("Память 1", 50)), "в другую комнату не попадает");
+    }
+    #[test]
+    fn a_room_change_drops_the_running_compression_and_a_stop_of_listening_does_not() {
+        let (mut compactor, entries) = listening();
+        let running = job(&mut compactor, &entries, ProviderId::Claude).unwrap();
+        compactor.set_listening(false);
+        assert!(!running.cancel.load(Ordering::Acquire), "идущий запрос дорабатывает");
+        assert!(compactor.may_save(&running, ROOM, &none(), &memory("Память 1", 50)));
+        assert_eq!(compactor.finish(&running, Ok(())), None);
+        assert!(job(&mut compactor, &entries, ProviderId::Claude).is_none(), "новые запросы не начинаются");
+        compactor.set_listening(true);
+        let running = job(&mut compactor, &entries, ProviderId::Claude).unwrap();
+        compactor.reset();
+        assert!(running.cancel.load(Ordering::Acquire));
+        assert!(!compactor.may_save(&running, ROOM, &none(), &memory("Память 1", 50)));
+        assert!(job(&mut compactor, &entries, ProviderId::Claude).is_none(), "старый запрос ещё идёт");
+        assert_eq!(compactor.finish(&running, Ok(())), None);
+        assert_eq!(compactor.view(), None);
+        assert!(job(&mut compactor, &entries, ProviderId::Claude).is_some(), "конец старого задания освобождает место новому");
+    }
+}

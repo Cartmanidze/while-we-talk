@@ -1,6 +1,6 @@
 [package]
 name = "while-we-talk"
-version = "0.6.0"
+version = "0.7.0"
 description = "Local speech transcription and subscription-based assistance"
 edition = "2021"
 

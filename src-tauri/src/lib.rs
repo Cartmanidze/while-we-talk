@@ -9,6 +9,8 @@ mod window_appearance;
 mod hotkeys;
 mod screenshot;
 mod translation;
+mod blocks;
+mod compaction;
 
 use crate::core::*;
 use providers::{Catalog, ProviderEvent, ProviderId, Providers};
@@ -76,6 +78,7 @@ impl Backend {
             view.translation = TranslationView::default();
             view.room_prep = RoomPrep::default();
         }
+        view.compaction = session.compaction_view();
     }
     fn sync_saved_room<T>(&self, session: &RoomSession, result: Result<T, String>) -> Result<T, String> {
         self.sync_room(session);
@@ -129,10 +132,17 @@ impl Backend {
     fn apply_catalog(&self, provider: ProviderId, catalog: Catalog) {
         show_catalog(Self::provider_ui(&mut self.view.lock().unwrap(), provider), provider, catalog);
     }
-    /// A translation request was refused: the card of its service shows what the refusal changed in the connection.
-    fn translation_refused(&self, provider: ProviderId) {
-        let Ok(catalog) = self.clients().catalog_snapshot(provider) else { return };
-        show_translation_refusal(Self::provider_ui(&mut self.view.lock().unwrap(), provider), provider, catalog);
+    /// A translation or a background compression was refused: the card of its service shows what the refusal changed
+    /// in the connection. The catalog waits for the client: an answer of Claude holds it for the whole request.
+    async fn background_refused(&self, provider: ProviderId) {
+        let Ok(catalog) = self.clients().settled_catalog(provider).await else { return };
+        show_background_refusal(Self::provider_ui(&mut self.view.lock().unwrap(), provider), provider, catalog);
+    }
+    /// The windows Claude Code reported go to the card of Claude. The caller shows the card with its own `emit`.
+    async fn learn_windows(&self, provider: ProviderId) {
+        if provider != ProviderId::Claude { return; }
+        let Ok(catalog) = self.clients().settled_catalog(provider).await else { return };
+        take_windows(Self::provider_ui(&mut self.view.lock().unwrap(), provider), &catalog);
     }
     fn provider_failed(&self, app: &tauri::AppHandle, provider: ProviderId, error: String) {
         if let Ok(catalog) = self.clients().catalog_snapshot(provider) { self.apply_catalog(provider, catalog); }
@@ -262,9 +272,11 @@ fn show_catalog(state: &mut ProviderState, provider: ProviderId, catalog: Catalo
     state.selected_model = catalog.selected;
     state.connected = catalog.connected;
     state.budget_confirmed = catalog.budget_confirmed;
+    state.extra_usage = catalog.extra_usage;
     state.catalog_source = catalog.catalog_source;
     state.loading = false; state.auth_pending = false;
     state.status = if !state.connected { "Нужно войти".into() }
+    else if state.extra_usage == providers::ExtraUsage::On { providers::EXTRA_USAGE_ON.into() }
     else if !state.budget_confirmed && provider != ProviderId::Antigravity { "Ты вошёл в аккаунт. Проверь лимиты подписки.".into() }
     else if !state.models.is_empty() {
         format!("Моделей: {} · {}", state.models.len(), if state.selected_model.is_some() { "готово" } else { "выбери модель" })
@@ -272,36 +284,82 @@ fn show_catalog(state: &mut ProviderState, provider: ProviderId, catalog: Catalo
     else { "Подключи сервис".into() };
 }
 
-/// A refused translation shows on the card as a refused answer does: an expired login asks to sign in again,
-/// paid usage asks to check the limits. A login or a check of the connection that owns the card now is left alone.
-fn show_translation_refusal(state: &mut ProviderState, provider: ProviderId, catalog: Catalog) {
+/// A refused translation or background compression shows on the card as a refused answer does: an expired login
+/// asks to sign in again, paid usage asks to check the limits. A login or a check of the connection that owns
+/// the card now is left alone.
+fn show_background_refusal(state: &mut ProviderState, provider: ProviderId, catalog: Catalog) {
     if !state.loading && !state.auth_pending { show_catalog(state, provider, catalog); }
+}
+
+/// The windows the service learned go to the models of the card with the same id. Nothing else on the card changes.
+fn take_windows(state: &mut ProviderState, catalog: &Catalog) {
+    for model in &mut state.models {
+        if let Some(learned) = catalog.models.iter().find(|learned| learned.id == model.id) {
+            model.context_window = learned.context_window;
+        }
+    }
 }
 
 fn provider_id(name: &str) -> Result<ProviderId, String> {
     match name { "chatgpt" => Ok(ProviderId::Chatgpt), "antigravity" => Ok(ProviderId::Antigravity), "claude" => Ok(ProviderId::Claude), _ => Err("Неизвестный сервис".into()) }
 }
 
-/// Whose turn it is to talk to a service. Translation waits for answers and for changes of a connection.
+/// Whose turn it is to talk to a service. The gate is who talks to it now: an answer, a change of connection
+/// or translation. The lane is the background compression of Claude or ChatGPT, one per service, which goes
+/// beside the gate. A gate is always taken before a lane, and only background compression takes a lane
+/// without a gate, so the waits never close in a circle.
 #[derive(Clone)]
 struct Turns {
     session: Arc<Mutex<RoomSession>>,
     gates: [Arc<tokio::sync::Mutex<()>>; 3],
-    wake: Arc<tokio::sync::Notify>,
+    lanes: [Arc<tokio::sync::Mutex<()>>; 3],
+    /// Wakes the loop of translation.
+    translate: Arc<tokio::sync::Notify>,
+    /// Wakes the loop of background compression.
+    compact: Arc<tokio::sync::Notify>,
+}
+
+fn service_slot(provider: ProviderId) -> usize {
+    match provider { ProviderId::Chatgpt => 0, ProviderId::Antigravity => 1, ProviderId::Claude => 2 }
 }
 
 impl Turns {
     fn new(session: Arc<Mutex<RoomSession>>) -> Self {
-        Self { session, gates: std::array::from_fn(|_| Arc::new(tokio::sync::Mutex::new(()))), wake: Arc::new(tokio::sync::Notify::new()) }
+        Self { session, gates: std::array::from_fn(|_| Arc::new(tokio::sync::Mutex::new(()))),
+            lanes: std::array::from_fn(|_| Arc::new(tokio::sync::Mutex::new(()))),
+            translate: Arc::new(tokio::sync::Notify::new()), compact: Arc::new(tokio::sync::Notify::new()) }
     }
-    fn gate(&self, provider: ProviderId) -> Arc<tokio::sync::Mutex<()>> {
-        self.gates[match provider { ProviderId::Chatgpt => 0, ProviderId::Antigravity => 1, ProviderId::Claude => 2 }].clone()
+    fn gate(&self, provider: ProviderId) -> Arc<tokio::sync::Mutex<()>> { self.gates[service_slot(provider)].clone() }
+    fn lane(&self, provider: ProviderId) -> Arc<tokio::sync::Mutex<()>> { self.lanes[service_slot(provider)].clone() }
+    /// Wakes both loops: translation and background compression.
+    fn wake(&self) {
+        self.translate.notify_one();
+        self.compact.notify_one();
     }
-    /// Pauses translation for `provider`, cancels its running request (it goes again later) and waits until the service is free.
+    /// A change of connection: pauses translation and background compression for `provider`, cancels their running
+    /// requests (they go again later) and waits until the service is free of both.
     async fn hold(&self, provider: ProviderId) -> Hold {
-        self.session.lock().unwrap().translator.pause(provider);
-        // Made before the wait: a wait that is dropped still lifts the pause.
-        let mut hold = Hold { turns: self.clone(), provider, gate: None };
+        {
+            let mut session = self.session.lock().unwrap();
+            session.translator.pause(provider);
+            // Without it the end of a compression would free the lane while this waits for the gate, and the loop would start another.
+            session.compactor.pause(provider);
+        }
+        // Made before the waits: a wait that is dropped still lifts the pauses.
+        let mut hold = Hold { turns: self.clone(), provider, compaction: true, gate: None, lane: None };
+        hold.gate = Some(self.gate(provider).lock_owned().await);
+        hold.lane = Some(self.lane(provider).lock_owned().await);
+        hold
+    }
+    /// An answer or a summary: pauses translation for `provider` and waits for the gate. A background compression
+    /// of Claude or ChatGPT goes on beside it; on Antigravity, which takes one request at a time, it is cancelled.
+    async fn hold_for_answer(&self, provider: ProviderId) -> Hold {
+        {
+            let mut session = self.session.lock().unwrap();
+            session.translator.pause(provider);
+            if provider == ProviderId::Antigravity { session.compactor.cancel(provider); }
+        }
+        let mut hold = Hold { turns: self.clone(), provider, compaction: false, gate: None, lane: None };
         hold.gate = Some(self.gate(provider).lock_owned().await);
         hold
     }
@@ -309,17 +367,101 @@ impl Turns {
     fn try_translation(&self, provider: ProviderId) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         self.gate(provider).try_lock_owned().ok()
     }
+    /// Translation of `provider` has nothing to send now and gives the service back. On Antigravity background
+    /// compression waits while translation has work, so it may go now. Without this wake it would wait for the next
+    /// phrase, which makes translation wait again, and in a translated room it would never go.
+    fn translation_idle(&self, provider: ProviderId, gate: tokio::sync::OwnedMutexGuard<()>) {
+        drop(gate);
+        if provider == ProviderId::Antigravity { self.compact.notify_one(); }
+    }
+    /// The service for a background compression: the free lane of Claude or ChatGPT, the free gate of Antigravity.
+    fn try_compaction(&self, provider: ProviderId) -> Option<Lane> {
+        let way = if provider == ProviderId::Antigravity { self.gate(provider) } else { self.lane(provider) };
+        Some(Lane { turns: self.clone(), guard: Some(way.try_lock_owned().ok()?), wake: true })
+    }
+    /// The next background compression of `provider` and the lane it goes on. None: the lane is taken or there is no job.
+    fn background_job(&self, provider: ProviderId, budget: usize) -> Option<(Lane, compaction::Job)> {
+        let lane = self.try_compaction(provider)?;
+        let job = self.session.lock().unwrap().next_compaction(provider, budget);
+        let Some(job) = job else {
+            lane.idle();
+            // On Antigravity the try held the service translation takes too: a phrase that came meanwhile found it
+            // taken, and its translation waits for a wake. Only a translation that can send now is woken: waking one
+            // that cannot would bring both loops back to each other without end.
+            let ready = provider == ProviderId::Antigravity && self.session.lock().unwrap().translator.ready(provider);
+            if ready { self.translate.notify_one(); }
+            return None;
+        };
+        Some((lane, job))
+    }
+    /// «Получить ответ» compresses the history itself: no background compression begins meanwhile, and on Claude
+    /// and ChatGPT it waits for the one on its way. On Antigravity nothing is waited for: the answer holds the gate,
+    /// and `hold_for_answer` cancelled the background compression. `stop` ends the wait: the answer was cancelled.
+    async fn await_compaction(&self, provider: ProviderId, stop: impl Fn() -> bool) -> Result<ButtonCompaction, String> {
+        self.session.lock().unwrap().compactor.set_button(true);
+        // Made before the wait: a wait that stops or is dropped still lifts the flag.
+        let mut button = ButtonCompaction { turns: self.clone(), lane: None };
+        if provider == ProviderId::Antigravity { return Ok(button); }
+        let stopped = async { while !stop() { tokio::time::sleep(std::time::Duration::from_millis(25)).await; } };
+        tokio::select! {
+            lane = self.lane(provider).lock_owned() => {
+                button.lane = Some(lane);
+                Ok(button)
+            }
+            _ = stopped => Err("Запрос отменён".into()),
+        }
+    }
 }
 
 /// An answer or a change of connection owns `provider` while this lives. It is made before any lock
-/// of the session, so it goes after it: going, it locks the session to lift the pause.
-struct Hold { turns: Turns, provider: ProviderId, gate: Option<tokio::sync::OwnedMutexGuard<()>> }
+/// of the session, so it goes after it: going, it locks the session to lift the pauses.
+struct Hold {
+    turns: Turns,
+    provider: ProviderId,
+    /// A change of connection: it also paused background compression and holds the lane.
+    compaction: bool,
+    gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+    lane: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
 
 impl Drop for Hold {
     fn drop(&mut self) {
+        self.lane.take();
         self.gate.take();
-        self.turns.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).translator.unpause(self.provider);
-        self.turns.wake.notify_one();
+        let mut session = self.turns.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        session.translator.unpause(self.provider);
+        if self.compaction { session.compactor.unpause(self.provider); }
+        drop(session);
+        self.turns.wake();
+    }
+}
+
+/// A background compression owns the lane of Claude or ChatGPT, or the gate of Antigravity, while this lives.
+/// Going, it wakes both loops; given back with `idle`, it wakes nobody.
+struct Lane { turns: Turns, guard: Option<tokio::sync::OwnedMutexGuard<()>>, wake: bool }
+
+impl Lane {
+    /// Gives the lane back when no job began. Nothing changed that the loops wait for, and a wake would bring
+    /// the compaction loop straight back to the same empty try, without end.
+    fn idle(mut self) { self.wake = false; }
+}
+
+impl Drop for Lane {
+    fn drop(&mut self) {
+        self.guard.take();
+        if self.wake { self.turns.wake(); }
+    }
+}
+
+/// «Получить ответ» compresses the history itself while this lives: it holds the lane, and no background
+/// compression begins. Going, it locks the session to lift the flag, so it never goes under that lock.
+struct ButtonCompaction { turns: Turns, lane: Option<tokio::sync::OwnedMutexGuard<()>> }
+
+impl Drop for ButtonCompaction {
+    fn drop(&mut self) {
+        self.lane.take();
+        self.turns.session.lock().unwrap_or_else(std::sync::PoisonError::into_inner).compactor.set_button(false);
+        self.turns.wake();
     }
 }
 
@@ -354,7 +496,7 @@ fn keep_model_choices(new: &mut Settings, current: &Settings) {
 fn spawn_translation(this: Arc<Backend>, app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
-            this.turns.wake.notified().await;
+            this.turns.translate.notified().await;
             while !this.closing.load(Ordering::Acquire) {
                 let (provider, model) = {
                     let view = this.view.lock().unwrap();
@@ -370,12 +512,13 @@ fn spawn_translation(this: Arc<Backend>, app: tauri::AppHandle) {
                     batch
                 };
                 this.emit(&app);
-                let Some(batch) = batch else { break };
+                let Some(batch) = batch else { this.turns.translation_idle(provider, gate); break };
                 let reply = this.clients().translate(batch.provider, model.as_deref(), translation::INSTRUCTIONS, &batch.prompt, batch.cancel.clone()).await;
+                if reply.is_ok() { this.learn_windows(batch.provider).await; }
                 drop(gate);
                 if this.closing.load(Ordering::Acquire) { return; }
                 // A request cancelled for an answer is no refusal: the card stays as it is.
-                if reply.is_err() && !batch.cancel.load(Ordering::Acquire) { this.translation_refused(batch.provider); }
+                if reply.is_err() && !batch.cancel.load(Ordering::Acquire) { this.background_refused(batch.provider).await; }
                 let outcome = match reply { Ok(reply) => Outcome::Reply(reply), Err(error) => Outcome::Failed(error) };
                 let finished = {
                     let mut session = this.session.lock().unwrap();
@@ -394,6 +537,105 @@ fn spawn_translation(this: Arc<Backend>, app: tauri::AppHandle) {
     });
 }
 
+/// The service for answers and the budget of its model, if a background compression may use it now. It asks of the
+/// service what «Получить ответ» asks; an answer on its way, the room and listening are not its business:
+/// the compression goes beside an answer, and `Compactor` knows about listening.
+fn compaction_service(view: &AppState) -> Option<(ProviderId, usize)> {
+    let provider = provider_id(&view.settings.provider).ok()?;
+    let card = match provider {
+        ProviderId::Chatgpt => &view.providers.chatgpt,
+        ProviderId::Antigravity => &view.providers.antigravity,
+        ProviderId::Claude => &view.providers.claude,
+    };
+    if card.loading || card.auth_pending { return None; }
+    let model = card.selected_model.as_ref()?;
+    if provider != ProviderId::Antigravity && (!card.connected || !card.budget_confirmed) { return None; }
+    Some((provider, providers::input_budget(card.models.iter().find(|m| &m.id == model).and_then(|m| m.context_window))))
+}
+
+/// Compresses the beginning of a long conversation in the background while listening runs, so «Получить ответ»
+/// finds a request that already fits: one job at a time, beside answers and translation on Claude and ChatGPT,
+/// only while the service is free on Antigravity.
+fn spawn_compaction(this: Arc<Backend>, app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            this.turns.compact.notified().await;
+            while !this.closing.load(Ordering::Acquire) {
+                let Some((provider, budget)) = compaction_service(&this.view.lock().unwrap()) else { break };
+                let Some((lane, job)) = this.turns.background_job(provider, budget) else { break };
+                // Only a job that began changes the footer.
+                this.sync_room(&this.session.lock().unwrap());
+                this.emit(&app);
+                let result = run_compaction(&this, &app, &job).await;
+                drop(lane);
+                if this.closing.load(Ordering::Acquire) { return; }
+                // A request cancelled for a room, a connection or an answer is no refusal: the card stays as it is.
+                if result.is_err() && !job.cancel.load(Ordering::Acquire) { this.background_refused(job.provider).await; }
+                let retry = {
+                    let mut session = this.session.lock().unwrap();
+                    let retry = session.finish_compaction(&job, result);
+                    this.sync_room(&session);
+                    retry
+                };
+                this.learn_windows(job.provider).await;
+                this.emit(&app);
+                if let Some(pause) = retry { tokio::time::sleep(pause).await; }
+            }
+        }
+    });
+}
+
+/// Compresses `job` with the service it was made for and shows each saved part in the window.
+async fn run_compaction(this: &Arc<Backend>, app: &tauri::AppHandle, job: &compaction::Job) -> Result<(), String> {
+    compress_job(&this.session, job,
+        |prompt, cancel| {
+            let this = this.clone();
+            async move { this.clients().compress(job.provider, &prompt, cancel).await }
+        },
+        |session, saved| this.sync_saved_room(session, saved),
+        || this.emit(app),
+        || this.closing.load(Ordering::Acquire),
+    ).await
+}
+
+/// Compresses the entries of `job` part by part, one request each; each part becomes the memory of its room at once.
+/// A part goes only while the job may go on (`RoomSession::compaction_may_go_on`). Otherwise the job ends cancelled
+/// between parts: the parts done stay saved, and it goes on later. A part on its way is never interrupted:
+/// an interrupted request spends the limit for nothing. `send` asks the service; `show` puts a saved part
+/// into the window under the lock of the session, and `emit` sends the window out after it.
+async fn compress_job<F: std::future::Future<Output = Result<String, String>>>(
+    session: &Mutex<RoomSession>,
+    job: &compaction::Job,
+    send: impl Fn(String, Arc<AtomicBool>) -> F,
+    show: impl Fn(&RoomSession, Result<(), String>) -> Result<(), String>,
+    emit: impl Fn(),
+    closing: impl Fn() -> bool,
+) -> Result<(), String> {
+    context::compress_with(job.entries.clone(), job.checkpoint.clone(), job.target, job.budget,
+        |chunk| {
+            let go_on = session.lock().unwrap().compaction_may_go_on(job);
+            if !go_on { job.cancel.store(true, Ordering::Release); }
+            let request = go_on.then(|| send(chunk.prompt, job.cancel.clone()));
+            async move {
+                match request {
+                    Some(request) => request.await,
+                    None => Err("Запрос отменён".to_string()),
+                }
+            }
+        },
+        |checkpoint| {
+            let saved = {
+                let mut session = session.lock().unwrap();
+                let saved = session.save_compaction(job, checkpoint);
+                show(&session, saved)
+            };
+            emit();
+            saved
+        },
+        || job.cancel.load(Ordering::Acquire) || closing(),
+    ).await.map(drop)
+}
+
 /// A change in the header of the open room. Refused while the window closes.
 fn change_room(app: &tauri::AppHandle, this: &Backend, change: impl FnOnce(&mut RoomSession) -> Result<(), String>) -> Result<(), String> {
     if this.close_requested.load(Ordering::Acquire) || this.closing.load(Ordering::Acquire) { return Err("Окно закрывается".into()); }
@@ -403,7 +645,7 @@ fn change_room(app: &tauri::AppHandle, this: &Backend, change: impl FnOnce(&mut 
         this.sync_saved_room(&session, changed)
     };
     this.emit(app);
-    this.turns.wake.notify_one();
+    this.turns.wake();
     result
 }
 
@@ -481,7 +723,14 @@ fn start_listening(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> R
         view.listening = true; view.audio_status = "Включаю выбранные источники звука…".into(); view.error = None;
         cancel
     };
+    {
+        // Background compression spends the subscription only while listening runs.
+        let mut session = this.session.lock().unwrap();
+        session.compactor.set_listening(true);
+        this.sync_room(&session);
+    }
     this.emit(&app);
+    this.turns.wake();
     std::thread::spawn(move || {
         let result = (|| -> Result<(), String> {
             // Systems without live device tracking read the current default as listening starts.
@@ -526,7 +775,7 @@ fn start_listening(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> R
                                 let mut view = decoder_this.view.lock().unwrap();
                                 view.audio_status = format!("Последняя фраза появилась через {:.2} с", segment.speech_end.elapsed().as_secs_f64());
                                 drop(view); decoder_this.emit(&decoder_app);
-                                decoder_this.turns.wake.notify_one();
+                                decoder_this.turns.wake();
                             }
                         }
                         Ok(_) => {}
@@ -582,6 +831,12 @@ fn start_listening(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> R
         })();
         *this.capture_stop.lock().unwrap() = None;
         *this.capture_cancel.lock().unwrap() = None;
+        {
+            // No new background compression; the one on its way finishes and saves.
+            let mut session = this.session.lock().unwrap();
+            session.compactor.set_listening(false);
+            this.sync_room(&session);
+        }
         let mut view = this.view.lock().unwrap();
         view.listening = false; view.levels = Levels::default(); view.microphone_status = None; view.system_output_status = None;
         view.audio_status = "Расшифровка остановлена. Разговор сохранён.".into();
@@ -622,6 +877,17 @@ fn summarize_room(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Re
     begin_generation(app, backend.inner().clone(), true)
 }
 
+/// Why the card of the chosen service cannot take an answer or a summary now, or None.
+fn not_ready(provider: ProviderId, card: &ProviderState) -> Option<&'static str> {
+    match provider {
+        ProviderId::Chatgpt if !card.connected || !card.budget_confirmed => Some("Подключи ChatGPT и подтверди лимит подписки"),
+        // There is no checkbox while Claude Code says Extra usage is on.
+        ProviderId::Claude if card.extra_usage == providers::ExtraUsage::On => Some(providers::EXTRA_USAGE_ON),
+        ProviderId::Claude if !card.connected || !card.budget_confirmed => Some("Подключи Claude Code и подтверди отключение дополнительного использования"),
+        _ => None,
+    }
+}
+
 fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool) -> Result<(), String> {
     let (provider, cancel, budget) = {
         let mut view = this.view.lock().unwrap();
@@ -632,8 +898,7 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool) ->
         let selected = Backend::provider_ui(&mut view, provider);
         if selected.loading || selected.auth_pending { return Err("Дождись входа в выбранный сервис или выбери другой".into()); }
         let model = selected.selected_model.clone().ok_or("Выбери доступную модель")?;
-        if provider == ProviderId::Chatgpt && (!selected.connected || !selected.budget_confirmed) { return Err("Подключи ChatGPT и подтверди лимит подписки".into()); }
-        if provider == ProviderId::Claude && (!selected.connected || !selected.budget_confirmed) { return Err("Подключи Claude Code и подтверди отключение дополнительного использования".into()); }
+        if let Some(refusal) = not_ready(provider, selected) { return Err(refusal.into()); }
         let budget = providers::input_budget(selected.models.iter().find(|m| m.id == model).and_then(|m| m.context_window));
         let cancel = Arc::new(AtomicBool::new(false));
         *this.answer_cancel.lock().unwrap() = cancel.clone();
@@ -645,7 +910,8 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool) ->
     this.emit(&app);
     tauri::async_runtime::spawn(async move {
         // The answer owns the service: a translation request on its way is cancelled and goes again after it.
-        let turn = this.turns.hold(provider).await;
+        // A background compression of Claude or ChatGPT goes on beside the answer.
+        let turn = this.turns.hold_for_answer(provider).await;
         let stream_app = app.clone(); let stream_this = this.clone(); let stream_cancel = cancel.clone();
         let started = Instant::now();
         let on_delta: providers::DeltaSink = Arc::new(move |text| {
@@ -683,7 +949,11 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool) ->
             saved
         }.await;
         if result.is_err() {
-            if let Ok(catalog) = this.clients().catalog_snapshot(provider) { this.apply_catalog(provider, catalog); }
+            // A background compression may hold the client for a moment: the catalog waits for it.
+            if let Ok(catalog) = this.clients().settled_catalog(provider).await { this.apply_catalog(provider, catalog); }
+        } else {
+            // The answer may have told the real window of the model: from now on the budget counts with it.
+            this.learn_windows(provider).await;
         }
         drop(turn);
         // The successful save is the commit point; a later click cannot turn it into a cancellation.
@@ -734,8 +1004,21 @@ async fn prepare_context(this: &Arc<Backend>, app: &tauri::AppHandle, provider: 
     cancel: &Arc<AtomicBool>, budget: usize, summary: bool, room: rooms::Room) -> Result<(String, usize), String> {
     let entry_count = room.entries.len();
     // `room` is the copy taken when the request began: an answer already on its way keeps the preparation it started with.
-    let prepared = context::prepare_with(room.entries,
-        context::MemoryCheckpoint { memory: room.memory, through: room.memory_through }, budget, summary, &room.prep,
+    let checkpoint = context::MemoryCheckpoint { memory: room.memory.clone(), through: room.memory_through };
+    // The usual way during a call: the background compression already keeps the request within the window.
+    if let Some(prompt) = context::ready_prompt(&room.entries, &checkpoint, budget, summary, &room.prep) {
+        return Ok((prompt, entry_count));
+    }
+    // The button compresses itself. It waits for a background compression on its way, and none begins until it ends.
+    let _button = this.turns.await_compaction(provider, || cancel.load(Ordering::Acquire) || this.closing.load(Ordering::Acquire)).await?;
+    // Meanwhile the background compression may have moved the memory on: the fresh one, while it is still this room's.
+    let checkpoint = {
+        let session = this.session.lock().unwrap();
+        session.room.as_ref().filter(|open| open.id == room.id && open.memory_through <= entry_count)
+            .map(|open| context::MemoryCheckpoint { memory: open.memory.clone(), through: open.memory_through })
+            .unwrap_or(checkpoint)
+    };
+    let prepared = context::prepare_with(room.entries, checkpoint, budget, summary, &room.prep,
         |chunk| {
             let this = this.clone(); let app = app.clone(); let cancel = cancel.clone();
             async move {
@@ -743,9 +1026,7 @@ async fn prepare_context(this: &Arc<Backend>, app: &tauri::AppHandle, provider: 
                 this.view.lock().unwrap().context_status = format!("Сжимаю историю · часть {}, реплика {} из {}", chunk.id,
                     (chunk.to_entry + usize::from(chunk.to_byte > 0)).min(entry_count), entry_count);
                 this.emit(&app);
-                this.clients().reset_context(provider).await?;
-                check_generation(&this, &cancel)?;
-                this.clients().answer(provider, &chunk.prompt, &[], Arc::new(|_| {}), cancel).await.map(|answer| answer.text)
+                this.clients().compress(provider, &chunk.prompt, cancel).await
             }
         },
         |checkpoint| {
@@ -1434,6 +1715,7 @@ pub fn run() {
             install_hotkeys(app.handle(), &backend);
             backend.prepare_audio(app.handle().clone());
             spawn_translation(backend.clone(), app.handle().clone());
+            spawn_compaction(backend.clone(), app.handle().clone());
             #[cfg(windows)]
             {
                 // Headphones connected later appear in the settings without a restart.
@@ -1494,21 +1776,75 @@ mod close_tests {
         assert_eq!(state.status, "Вход отменён");
     }
     #[test]
-    fn a_refused_translation_shows_on_the_card_unless_a_login_owns_it() {
+    fn a_refused_background_request_shows_on_the_card_unless_a_login_owns_it() {
         let ready = || ProviderState { connected: true, budget_confirmed: true, selected_model: Some("claude-example".into()),
             models: vec![UiModel { id: "claude-example".into(), name: "Claude".into(), context_window: None }],
             status: "Моделей: 1 · готово".into(), ..Default::default() };
         // The service turned the login down: the card says so, as after a refused answer.
         let logged_out = Catalog { connected: false, ..Default::default() };
         let mut card = ready();
-        show_translation_refusal(&mut card, ProviderId::Claude, logged_out.clone());
+        show_background_refusal(&mut card, ProviderId::Claude, logged_out.clone());
         assert_eq!((card.connected, card.status.as_str()), (false, "Нужно войти"));
         // A login or a check of the connection owns the card: the refusal leaves it alone.
         for (loading, auth_pending) in [(true, false), (false, true)] {
             let mut card = ProviderState { loading, auth_pending, status: "Проверяю подключение…".into(), ..ready() };
-            show_translation_refusal(&mut card, ProviderId::Claude, logged_out.clone());
+            show_background_refusal(&mut card, ProviderId::Claude, logged_out.clone());
             assert_eq!((card.loading, card.auth_pending, card.connected, card.status.as_str()), (loading, auth_pending, true, "Проверяю подключение…"));
         }
+    }
+    #[test]
+    fn background_compression_asks_what_the_answer_button_asks() {
+        let mut view = AppState::new(Settings::defaults(Path::new("C:/test")));
+        view.settings.provider = "claude".into();
+        view.providers.claude = ProviderState { connected: true, budget_confirmed: true, selected_model: Some("sonnet".into()),
+            models: vec![UiModel { id: "sonnet".into(), name: "Sonnet".into(), context_window: Some(200_000) }], ..Default::default() };
+        assert_eq!(compaction_service(&view), Some((ProviderId::Claude, 160_000)));
+        view.busy = true;
+        assert_eq!(compaction_service(&view), Some((ProviderId::Claude, 160_000)), "сжатие идёт и во время ответа");
+        view.providers.claude.budget_confirmed = false;
+        assert_eq!(compaction_service(&view), None);
+        view.providers.claude.budget_confirmed = true;
+        view.providers.claude.loading = true;
+        assert_eq!(compaction_service(&view), None);
+        view.settings.provider = "antigravity".into();
+        view.providers.antigravity = ProviderState { selected_model: Some("agy".into()),
+            models: vec![UiModel { id: "agy".into(), name: "Agy".into(), context_window: None }], ..Default::default() };
+        assert_eq!(compaction_service(&view), Some((ProviderId::Antigravity, 52_428)));
+    }
+    #[test]
+    fn a_learned_window_changes_only_the_window_on_the_card() {
+        let model = |id: &str, name: &str| UiModel { id: id.into(), name: name.into(), context_window: None };
+        let mut card = ProviderState { connected: true, budget_confirmed: true, selected_model: Some("sonnet".into()),
+            status: "Моделей: 2 · готово".into(), models: vec![model("sonnet", "Sonnet"), model("opus", "Opus")], ..Default::default() };
+        let catalog = Catalog { models: vec![providers::ModelOption { id: "sonnet".into(), name: "Другое имя".into(), context_window: Some(200_000) }], ..Default::default() };
+        take_windows(&mut card, &catalog);
+        assert_eq!(card.models.iter().map(|m| m.context_window).collect::<Vec<_>>(), [Some(200_000), None]);
+        assert_eq!((card.models[0].name.as_str(), card.connected, card.budget_confirmed, card.selected_model.as_deref(), card.status.as_str()),
+            ("Sonnet", true, true, Some("sonnet"), "Моделей: 2 · готово"));
+    }
+    #[test]
+    fn the_answer_button_names_extra_usage_that_is_on() {
+        use providers::ExtraUsage;
+        let card = |extra_usage, budget_confirmed| ProviderState { connected: true, budget_confirmed, extra_usage, ..Default::default() };
+        assert_eq!(not_ready(ProviderId::Claude, &card(ExtraUsage::On, false)), Some(providers::EXTRA_USAGE_ON));
+        assert_eq!(not_ready(ProviderId::Claude, &card(ExtraUsage::Unknown, false)),
+            Some("Подключи Claude Code и подтверди отключение дополнительного использования"));
+        assert_eq!(not_ready(ProviderId::Claude, &card(ExtraUsage::Off, true)), None);
+        assert_eq!(not_ready(ProviderId::Chatgpt, &card(ExtraUsage::Unknown, false)), Some("Подключи ChatGPT и подтверди лимит подписки"));
+        assert_eq!(not_ready(ProviderId::Antigravity, &ProviderState::default()), None);
+    }
+    #[test]
+    fn the_claude_card_carries_what_claude_code_said_about_extra_usage() {
+        use providers::ExtraUsage;
+        let catalog = |extra_usage, budget_confirmed| Catalog { connected: true, budget_confirmed, extra_usage, selected: Some("sonnet".into()),
+            models: vec![providers::ModelOption { id: "sonnet".into(), name: "Sonnet".into(), context_window: None }], ..Default::default() };
+        let mut card = ProviderState::default();
+        show_catalog(&mut card, ProviderId::Claude, catalog(ExtraUsage::On, false));
+        assert_eq!((card.extra_usage, card.status.as_str()), (ExtraUsage::On, providers::EXTRA_USAGE_ON));
+        show_catalog(&mut card, ProviderId::Claude, catalog(ExtraUsage::Off, true));
+        assert_eq!((card.extra_usage, card.status.as_str()), (ExtraUsage::Off, "Моделей: 1 · готово"));
+        show_catalog(&mut card, ProviderId::Claude, catalog(ExtraUsage::Unknown, false));
+        assert_eq!((card.extra_usage, card.status.as_str()), (ExtraUsage::Unknown, "Ты вошёл в аккаунт. Проверь лимиты подписки."));
     }
     #[test]
     fn closing_waits_for_a_successful_save_and_retry_preserves_ready_text() {
@@ -1569,7 +1905,7 @@ mod turn_tests {
         assert!(session.lock().unwrap().next_translation(ProviderId::Claude).is_none());
 
         drop(hold);
-        tokio::time::timeout(Duration::from_secs(1), turns.wake.notified()).await.expect("конец ответа будит перевод");
+        tokio::time::timeout(Duration::from_secs(1), turns.translate.notified()).await.expect("конец ответа будит перевод");
         let _gate = turns.try_translation(ProviderId::Claude).expect("сервис снова свободен");
         let again = session.lock().unwrap().next_translation(ProviderId::Claude).expect("фраза снова в очереди");
         assert_eq!(again.ids, [phrase]);
@@ -1605,6 +1941,181 @@ mod turn_tests {
         let _gate = turns.try_translation(ProviderId::Claude).expect("сервис снова свободен");
         let again = session.lock().unwrap().next_translation(ProviderId::Claude).expect("фраза снова в очереди");
         assert_eq!(again.ids, [phrase]);
+        drop(turns); drop(session);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    const BUDGET: usize = 52_428;
+    /// A room past the threshold of background compression, with listening on.
+    fn long_room() -> (PathBuf, Arc<Mutex<RoomSession>>, Turns) {
+        let directory = std::env::temp_dir().join(format!("sobesednik-lanes-{:032x}", rand::random::<u128>()));
+        let mut room = RoomSession::new(rooms::RoomStore::open(directory.clone()).unwrap());
+        room.create().unwrap();
+        for index in 0..200 { room.add_utterance("user", &format!("{index}: {}", "слово ".repeat(25)), Instant::now()).unwrap(); }
+        room.compactor.set_listening(true);
+        let session = Arc::new(Mutex::new(room));
+        let turns = Turns::new(session.clone());
+        (directory, session, turns)
+    }
+
+    #[tokio::test]
+    async fn an_answer_does_not_wait_for_a_background_compression() {
+        let (directory, session, turns) = long_room();
+        let lane = turns.try_compaction(ProviderId::Claude).expect("дорожка свободна");
+        let job = session.lock().unwrap().next_compaction(ProviderId::Claude, BUDGET).expect("история перешла порог");
+        let answer = tokio::time::timeout(Duration::from_secs(1), turns.hold_for_answer(ProviderId::Claude)).await.expect("ответ не ждёт сжатия");
+        assert!(!job.cancel.load(Ordering::Acquire), "ответ не отменяет сжатие");
+        assert!(turns.try_compaction(ProviderId::Claude).is_none(), "второе сжатие не начинается");
+        drop(answer);
+        // A change of connection cancels the compression, waits for its end and starts no other.
+        let change = tokio::spawn({ let turns = turns.clone(); async move { turns.hold(ProviderId::Claude).await } });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(job.cancel.load(Ordering::Acquire) && !change.is_finished());
+        session.lock().unwrap().finish_compaction(&job, Err("Запрос отменён".into()));
+        drop(lane);
+        let change = tokio::time::timeout(Duration::from_secs(1), change).await.expect("подключение меняется после сжатия").unwrap();
+        assert!(session.lock().unwrap().next_compaction(ProviderId::Claude, BUDGET).is_none(), "пока меняется подключение, сжатие не начинается");
+        drop(change);
+        assert!(session.lock().unwrap().next_compaction(ProviderId::Claude, BUDGET).is_some());
+        drop(turns); drop(session);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_button_waits_for_a_running_compression_instead_of_starting_another() {
+        let (directory, session, turns) = long_room();
+        let lane = turns.try_compaction(ProviderId::Claude).unwrap();
+        let waiting = tokio::spawn({ let turns = turns.clone(); async move { turns.await_compaction(ProviderId::Claude, || false).await } });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiting.is_finished(), "кнопка ждёт идущее сжатие");
+        assert!(session.lock().unwrap().next_compaction(ProviderId::Claude, BUDGET).is_none(), "пока ждёт кнопка, новое сжатие не начинается");
+        drop(lane);
+        let button = tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("кнопка дождалась").unwrap().unwrap();
+        assert!(turns.try_compaction(ProviderId::Claude).is_none(), "кнопка держит дорожку");
+        // The end of the background job already woke the loop: that wake is used up first.
+        let _ = tokio::time::timeout(Duration::from_millis(50), turns.compact.notified()).await;
+        drop(button);
+        tokio::time::timeout(Duration::from_secs(1), turns.compact.notified()).await.expect("конец кнопки будит фоновое сжатие");
+        assert!(session.lock().unwrap().next_compaction(ProviderId::Claude, BUDGET).is_some());
+        drop(turns); drop(session);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn waiting_for_the_compression_stops_when_the_answer_is_cancelled() {
+        let (directory, session, turns) = long_room();
+        let lane = turns.try_compaction(ProviderId::Claude).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let waiting = tokio::spawn({
+            let turns = turns.clone(); let cancel = cancel.clone();
+            async move { turns.await_compaction(ProviderId::Claude, move || cancel.load(Ordering::Acquire)).await.map(drop) }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel.store(true, Ordering::Release);
+        let stopped = tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("отмена прекращает ожидание").unwrap();
+        assert_eq!(stopped.unwrap_err(), "Запрос отменён");
+        drop(lane);
+        assert!(session.lock().unwrap().next_compaction(ProviderId::Claude, BUDGET).is_some(), "отменённая кнопка не держит сжатие");
+        drop(turns); drop(session);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_antigravity_compression_gives_way_to_an_answer() {
+        let (directory, session, turns) = long_room();
+        let lane = turns.try_compaction(ProviderId::Antigravity).expect("сервис свободен");
+        let job = session.lock().unwrap().next_compaction(ProviderId::Antigravity, BUDGET).unwrap();
+        assert!(turns.try_translation(ProviderId::Antigravity).is_none(), "у Antigravity один запрос за раз");
+        let answer = tokio::spawn({ let turns = turns.clone(); async move { turns.hold_for_answer(ProviderId::Antigravity).await } });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(job.cancel.load(Ordering::Acquire), "ответ отменяет сжатие");
+        drop(lane);
+        drop(tokio::time::timeout(Duration::from_secs(1), answer).await.expect("ответ получил сервис").unwrap());
+        drop(turns); drop(session);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_compression_loop_with_nothing_to_do_does_not_wake_itself() {
+        let (directory, session, turns) = long_room();
+        session.lock().unwrap().compactor.set_listening(false);
+        assert!(turns.background_job(ProviderId::Claude, BUDGET).is_none(), "без расшифровки сжатия нет");
+        // The loop asks after every wake: an empty try that woke it would bring it back at once, without end.
+        assert!(tokio::time::timeout(Duration::from_millis(100), turns.compact.notified()).await.is_err(), "пустая попытка не будит сжатие");
+        assert!(tokio::time::timeout(Duration::from_millis(100), turns.translate.notified()).await.is_err(), "пустая попытка не будит перевод");
+        assert!(turns.try_compaction(ProviderId::Claude).is_some(), "дорожка снова свободна");
+        let _ = tokio::time::timeout(Duration::from_millis(50), turns.compact.notified()).await;
+        session.lock().unwrap().compactor.set_listening(true);
+        let (lane, job) = turns.background_job(ProviderId::Claude, BUDGET).expect("история перешла порог");
+        session.lock().unwrap().finish_compaction(&job, Ok(()));
+        drop(lane);
+        tokio::time::timeout(Duration::from_secs(1), turns.compact.notified()).await.expect("конец сжатия будит цикл");
+        drop(turns); drop(session);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_compression_sends_no_new_part_once_listening_stops() {
+        let (directory, session, turns) = long_room();
+        // A smaller window: the beginning of the room takes several parts.
+        let job = session.lock().unwrap().next_compaction(ProviderId::Claude, 30_000).expect("история перешла порог");
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        let result = compress_job(&session, &job,
+            |_prompt, _cancel| {
+                sent.fetch_add(1, Ordering::SeqCst);
+                // The user stops listening while the first part is on its way: that part finishes and is saved.
+                session.lock().unwrap().compactor.set_listening(false);
+                async { Ok("Память о начале разговора".to_string()) }
+            },
+            |_, saved| saved, || {}, || false).await;
+        assert_eq!(sent.load(Ordering::SeqCst), 1, "после остановки расшифровки новая часть не уходит");
+        assert_eq!(result.unwrap_err(), "Запрос отменён");
+        assert!(job.cancel.load(Ordering::Acquire), "задание кончается отменённым, а не отказом сервиса");
+        assert!(session.lock().unwrap().room.as_ref().unwrap().memory_through > 0, "готовая часть сохранена");
+        drop(turns); drop(session);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_antigravity_compression_goes_once_translation_has_nothing_left() {
+        let (directory, session, turns) = long_room();
+        let batch = {
+            let mut room = session.lock().unwrap();
+            let id = room.room.as_ref().unwrap().id.clone();
+            room.set_translate(&id, true).unwrap();
+            room.add_speech("system", "How are you?", "en", Instant::now()).unwrap();
+            room.next_translation(ProviderId::Antigravity).expect("фраза ждёт перевода")
+        };
+        // While the phrase is translated, Antigravity does not compress.
+        assert!(session.lock().unwrap().next_compaction(ProviderId::Antigravity, BUDGET).is_none());
+        let reply = format!("{{\"{}\":\"Как дела?\"}}", batch.ids[0]);
+        session.lock().unwrap().finish_translation(&batch, Outcome::Reply(reply)).unwrap();
+        // The translation loop finds nothing more to send and gives the service back.
+        let gate = turns.try_translation(ProviderId::Antigravity).expect("сервис свободен");
+        assert!(session.lock().unwrap().next_translation(ProviderId::Antigravity).is_none());
+        turns.translation_idle(ProviderId::Antigravity, gate);
+        tokio::time::timeout(Duration::from_secs(1), turns.compact.notified()).await.expect("сжатие получает очередь без новой фразы");
+        assert!(turns.background_job(ProviderId::Antigravity, BUDGET).is_some(), "и начинается");
+        drop(turns); drop(session);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_antigravity_compression_try_gives_the_service_to_a_waiting_translation() {
+        let (directory, session, turns) = long_room();
+        {
+            let mut room = session.lock().unwrap();
+            let id = room.room.as_ref().unwrap().id.clone();
+            room.set_translate(&id, true).unwrap();
+            room.add_speech("system", "How are you?", "en", Instant::now()).unwrap();
+        }
+        // The phrase came while the try held the service: translation found it taken and waits for a wake.
+        assert!(turns.background_job(ProviderId::Antigravity, BUDGET).is_none(), "пока перевод ждёт, сжатия нет");
+        tokio::time::timeout(Duration::from_secs(1), turns.translate.notified()).await.expect("перевод получает сервис");
+        // A translation that cannot go is not woken: the two loops would wake each other without end.
+        session.lock().unwrap().translator.pause(ProviderId::Antigravity);
+        assert!(turns.background_job(ProviderId::Antigravity, BUDGET).is_none());
+        assert!(tokio::time::timeout(Duration::from_millis(100), turns.translate.notified()).await.is_err(), "перевод на паузе не будят");
         drop(turns); drop(session);
         fs::remove_dir_all(directory).unwrap();
     }
@@ -1657,7 +2168,7 @@ mod screenshot_request_tests {
         let encoded = |picture: &str| base64::engine::general_purpose::STANDARD.encode(picture);
         let (images, note, seen) = screenshots_for(&session.store, &room, ProviderId::Claude);
         assert_eq!(images, ["two", "three", "four"].map(encoded));
-        assert!(note.contains("index: 2, 3, 4,") && note.contains("Остальные снимки (1) не приложены."), "{note}");
+        assert!(note.contains("реплики #2, #3, #4 в истории") && note.contains("Остальные снимки (1) не приложены."), "{note}");
         assert!(seen);
         // A service without pictures leaves them for the next answer from one that sees them.
         let (images, note, seen) = screenshots_for(&session.store, &room, ProviderId::Antigravity);
@@ -1666,7 +2177,7 @@ mod screenshot_request_tests {
         fs::remove_file(directory.join("screenshots").join(&room.id).join(room.entries[3].image.as_deref().unwrap())).unwrap();
         let (images, note, _) = screenshots_for(&session.store, &room, ProviderId::Chatgpt);
         assert_eq!(images, ["two", "four"].map(encoded));
-        assert!(note.contains("index: 2, 4,") && note.contains("Остальные снимки (2) не приложены."), "{note}");
+        assert!(note.contains("реплики #2, #4 в истории") && note.contains("Остальные снимки (2) не приложены."), "{note}");
         drop(session); fs::remove_dir_all(directory).unwrap();
     }
 }

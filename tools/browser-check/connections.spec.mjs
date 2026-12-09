@@ -51,6 +51,33 @@ test('three services connect independently and retain a single selected service'
   expect(data.calls.some(call => ['request_answer', 'summarize_room', 'start_listening'].includes(call.command))).toBe(false);
 });
 
+test('Claude Code reports Extra usage itself: off needs no checkbox, on stops answers', async ({ page }) => {
+  await page.evaluate(() => window.__SOBESEDNIK_TEST__.disconnectProviders());
+  await page.evaluate(() => window.__SOBESEDNIK_TEST__.reportClaudeExtraUsage('off'));
+  await openConnections(page);
+  const claude = card(page, 'Claude Code');
+  await expect(claude).toContainText('После входа приложение само проверит, выключено ли Extra usage.');
+  await claude.getByRole('button', { name: 'Войти через Claude Code', exact: true }).click();
+  await expect(claude).toContainText('Claude Code проверил: Extra usage выключено.');
+  await expect(claude.locator('.connection-badge')).toHaveText('Готово');
+  await expect(claude.getByRole('checkbox')).toHaveCount(0);
+  // Turned on in the account: the next check stops answers until it is off again.
+  await page.evaluate(() => window.__SOBESEDNIK_TEST__.reportClaudeExtraUsage('on'));
+  await claude.getByRole('button', { name: 'Проверить вход', exact: true }).click();
+  await expect(claude).toContainText('Claude Code сообщил, что Extra usage включено.');
+  await expect(claude.locator('.connection-badge')).toHaveText('Выключи Extra usage');
+  await expect(claude.getByRole('checkbox')).toHaveCount(0);
+  await expect(claude.getByRole('button', { name: 'Выбрать для ответов', exact: true })).toBeDisabled();
+  // No clear word from Claude Code: the person confirms by hand, as before.
+  await page.evaluate(() => window.__SOBESEDNIK_TEST__.reportClaudeExtraUsage('unknown'));
+  await claude.getByRole('button', { name: 'Проверить вход', exact: true }).click();
+  await claude.getByRole('checkbox', { name: /Extra usage/ }).click();
+  await expect(claude.locator('.connection-badge')).toHaveText('Готово');
+  const data = await inspect(page);
+  expect(data.calls.filter(call => call.command === 'confirm_claude_subscription')).toHaveLength(1);
+  expect(data.calls.some(call => ['request_answer', 'summarize_room'].includes(call.command))).toBe(false);
+});
+
 test('Claude billing gate blocks answering until explicit confirmation, then only the chosen model answers', async ({ page }) => {
   await note(page); await openConnections(page);
   await card(page, 'Claude Code').getByRole('button', { name: 'Войти через Claude Code', exact: true }).click();

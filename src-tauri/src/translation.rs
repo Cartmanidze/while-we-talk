@@ -197,6 +197,15 @@ impl Translator {
             if *count == 0 { self.paused.remove(&provider); }
         }
     }
+    /// Translation has work: a request runs, phrases wait in the live queue, or «Перевести» was pressed.
+    pub fn waiting(&self) -> bool {
+        self.running.is_some() || !self.live.is_empty() || self.missed_requested
+    }
+    /// Translation could send a request for `provider` now: phrases wait, and nothing runs, stops or pauses it.
+    pub fn ready(&self, provider: ProviderId) -> bool {
+        self.running.is_none() && self.stopped.is_none() && !self.paused.contains_key(&provider)
+            && (!self.live.is_empty() || self.missed_requested)
+    }
     /// The next request for `provider`, if one may start now.
     pub fn next_batch(&mut self, room_id: &str, provider: ProviderId, entries: &[TranscriptEntry]) -> Option<Batch> {
         if self.running.is_some() || self.stopped.is_some() || self.paused.contains_key(&provider) { return None; }
@@ -327,7 +336,7 @@ mod tests {
 
     const ROOM: &str = "0123456789abcdef0123456789abcdef";
     const LOGIN_EXPIRED: &str = "Вход в Claude Code истёк. Открой «Подключения» и нажми «Войти через Claude Code»";
-    const OVERAGE_ERROR: &str = "Claude сообщил об использовании дополнительной квоты. Запрос остановлен. Отключи дополнительные расходы в Claude, затем обнови подключение и подтверди ограничение заново";
+    const OVERAGE_ERROR: &str = "Claude сообщил, что запрос пошёл в доплату сверх подписки. Запрос остановлен. Выключи Extra usage в настройках Claude и нажми «Проверить вход»";
 
     /// An English phrase from the computer's sound that waits for a translation.
     fn said(id: usize, text: &str) -> TranscriptEntry {
@@ -350,6 +359,21 @@ mod tests {
     fn ids(batch: &Batch) -> Vec<&str> { batch.ids.iter().map(String::as_str).collect() }
     fn live(translator: &mut Translator, entries: &[TranscriptEntry]) {
         for entry in entries { translator.phrase_added(&entry.id); }
+    }
+
+    #[test]
+    fn translation_waits_while_a_phrase_waits_or_a_request_runs() {
+        let mut translator = Translator::default();
+        let mut entries = [said(1, "Hello")];
+        assert!(!translator.waiting());
+        translator.phrase_added("1");
+        assert!(translator.waiting());
+        let batch = translator.next_batch(ROOM, ProviderId::Antigravity, &entries).unwrap();
+        assert!(translator.waiting(), "запрос идёт");
+        apply(&mut entries, &translator.finish(&batch, Outcome::Reply(r#"{"1":"Привет"}"#.into())));
+        assert!(!translator.waiting());
+        translator.request_missed();
+        assert!(translator.waiting());
     }
 
     #[test]

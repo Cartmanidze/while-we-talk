@@ -51,6 +51,22 @@ pub struct ModelOption {
     pub context_window: Option<usize>,
 }
 
+/// What the app says while Claude Code reports Extra usage on.
+pub const EXTRA_USAGE_ON: &str = "В аккаунте Claude включено Extra usage. Выключи его и нажми «Проверить вход».";
+
+/// What Claude Code said about Extra usage, the paid use of Claude beyond the subscription.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ExtraUsage {
+    /// Claude Code did not say: the person confirms by hand that it is off.
+    #[default]
+    Unknown,
+    /// Off in the account: requests may go.
+    Off,
+    /// On in the account: no request goes until it is turned off.
+    On,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Catalog {
     pub models: Vec<ModelOption>,
@@ -59,6 +75,8 @@ pub struct Catalog {
     pub budget_confirmed: bool,
     #[serde(default)]
     pub catalog_source: Option<String>,
+    #[serde(default)]
+    pub extra_usage: ExtraUsage,
 }
 
 pub struct Providers {
@@ -175,7 +193,7 @@ impl Providers {
         }
         match provider {
             ProviderId::Chatgpt => {
-                let mut client = self.chatgpt.try_lock().map_err(|_| busy())?;
+                let mut client = lock_unless_cancelled(&self.chatgpt, &cancel, &self.closed).await?;
                 validate_prompt(prompt, selected_window(&client.catalog))?;
                 client
                     .answer(&self.http, prompt, images, on_delta, &cancel, &self.closed)
@@ -187,9 +205,9 @@ impl Providers {
                 client.answer(prompt, on_delta, &cancel, &self.closed).await
             }
             ProviderId::Claude => {
-                let mut client = self.claude.try_lock().map_err(|_| busy())?;
-                if !client.catalog.connected || !client.catalog.budget_confirmed {
-                    return Err("Войди в Claude Code и подтверди отключение дополнительного использования".into());
+                let mut client = lock_unless_cancelled(&self.claude, &cancel, &self.closed).await?;
+                if let Some(refusal) = client.refusal() {
+                    return Err(refusal.into());
                 }
                 validate_prompt(prompt, selected_window(&client.catalog))?;
                 client.answer(prompt, images, on_delta, &cancel, &self.closed).await
@@ -197,8 +215,49 @@ impl Providers {
         }
     }
 
-    /// A translation: the same checks and the same «one request to a service at a time» as an answer,
-    /// with its own `instructions` and `model` (None: the model for answers). Returns the model's text.
+    /// One part of the history to compress, by the model for answers. Claude and ChatGPT compress on a copy of
+    /// their client: the client is locked only to take the copy and to take back what the request changed,
+    /// so an answer or a translation goes beside the compression. Antigravity takes one request at a time.
+    pub async fn compress(&self, provider: ProviderId, prompt: &str, cancel: Arc<AtomicBool>) -> Result<String, String> {
+        self.ensure_open()?;
+        check_cancel(&cancel, &self.closed)?;
+        match provider {
+            ProviderId::Chatgpt => {
+                let (mut copy, token_then) = {
+                    let client = lock_unless_cancelled(&self.chatgpt, &cancel, &self.closed).await?;
+                    validate_prompt(prompt, selected_window(&client.catalog))?;
+                    client.detach()
+                };
+                let result = copy.compress(&self.http, prompt, &cancel, &self.closed).await;
+                // Even after a cancellation: an expired login found by the copy reaches the card.
+                self.chatgpt.lock().await.take_back(copy, token_then);
+                result
+            }
+            ProviderId::Antigravity => {
+                let mut client = self.antigravity.try_lock().map_err(|_| busy())?;
+                client.dispose().await;
+                validate_prompt(prompt, selected_window(&client.catalog))?;
+                Ok(client.answer(prompt, no_delta(), &cancel, &self.closed).await?.text)
+            }
+            ProviderId::Claude => {
+                let (mut copy, identity_then) = {
+                    let client = lock_unless_cancelled(&self.claude, &cancel, &self.closed).await?;
+                    if let Some(refusal) = client.refusal() {
+                        return Err(refusal.into());
+                    }
+                    validate_prompt(prompt, selected_window(&client.catalog))?;
+                    client.detach()
+                };
+                let result = copy.compress(prompt, &cancel, &self.closed).await;
+                // Even after a cancellation: a refusal and a learned window reach the client.
+                self.claude.lock().await.take_back(copy, identity_then);
+                result
+            }
+        }
+    }
+
+    /// A translation: the same checks as an answer, and like an answer it waits for a busy client of Claude or ChatGPT
+    /// until it is cancelled. It has its own `instructions` and `model` (None: the model for answers). Returns the model's text.
     pub async fn translate(
         &self,
         provider: ProviderId,
@@ -211,7 +270,7 @@ impl Providers {
         check_cancel(&cancel, &self.closed)?;
         match provider {
             ProviderId::Chatgpt => {
-                let mut client = self.chatgpt.try_lock().map_err(|_| busy())?;
+                let mut client = lock_unless_cancelled(&self.chatgpt, &cancel, &self.closed).await?;
                 validate_prompt(prompt, selected_window(&client.catalog))?;
                 client.translate(&self.http, model, instructions, prompt, &cancel, &self.closed).await
             }
@@ -221,9 +280,9 @@ impl Providers {
                 client.translate(model, instructions, prompt, &cancel, &self.closed).await
             }
             ProviderId::Claude => {
-                let mut client = self.claude.try_lock().map_err(|_| busy())?;
-                if !client.catalog.connected || !client.catalog.budget_confirmed {
-                    return Err("Войди в Claude Code и подтверди отключение дополнительного использования".into());
+                let mut client = lock_unless_cancelled(&self.claude, &cancel, &self.closed).await?;
+                if let Some(refusal) = client.refusal() {
+                    return Err(refusal.into());
                 }
                 validate_prompt(prompt, selected_window(&client.catalog))?;
                 client.translate(model, instructions, prompt, &cancel, &self.closed).await
@@ -262,6 +321,15 @@ impl Providers {
             ProviderId::Claude => self.claude.try_lock().map_err(|_| busy())?.catalog.clone(),
         })
     }
+    /// The catalog of `provider` once its client is free: a request still on its way finishes first.
+    pub async fn settled_catalog(&self, provider: ProviderId) -> Result<Catalog, String> {
+        self.ensure_open()?;
+        Ok(match provider {
+            ProviderId::Chatgpt => self.chatgpt.lock().await.catalog.clone(),
+            ProviderId::Antigravity => self.antigravity.lock().await.catalog.clone(),
+            ProviderId::Claude => self.claude.lock().await.catalog.clone(),
+        })
+    }
     pub async fn confirm_claude_subscription(&self) -> Result<Catalog, String> {
         self.ensure_open()?;
         let mut account = self.claude.try_lock().map_err(|_| busy())?;
@@ -297,6 +365,14 @@ impl Providers {
 
 fn busy() -> String {
     "Дождись окончания запроса или отмени её".into()
+}
+
+/// The client of a service once it is free, unless the request is cancelled or the connections close first.
+async fn lock_unless_cancelled<'a, T>(mutex: &'a Mutex<T>, cancel: &AtomicBool, closed: &AtomicBool) -> Result<tokio::sync::MutexGuard<'a, T>, String> {
+    tokio::select! {
+        guard = mutex.lock() => Ok(guard),
+        _ = cancelled(cancel, closed) => Err("Запрос отменён".into()),
+    }
 }
 
 /// The model chosen for translations is no longer in the service's catalog. Another one is never put in silently.
@@ -722,6 +798,21 @@ mod tests {
         .await;
         assert!(answer.unwrap().unwrap_err().contains("Дождись"));
         assert!(providers.confirm_budget(100).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_request_waits_for_a_busy_client_until_it_is_cancelled() {
+        let providers = Providers::new(PathBuf::from("missing-test-registration"), PathBuf::from("missing-test-cli"),
+            PathBuf::from("unused"), PathBuf::from("missing-test-claude")).unwrap();
+        let held = providers.claude.lock().await;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let waiting = providers.translate(ProviderId::Claude, None, "Переводи.", "Hello", cancel.clone());
+        tokio::pin!(waiting);
+        assert!(tokio::time::timeout(Duration::from_millis(100), &mut waiting).await.is_err(), "ждёт клиента, а не отказывает сразу");
+        cancel.store(true, Ordering::Release);
+        let stopped = tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("отмена прекращает ожидание");
+        assert_eq!(stopped.unwrap_err(), "Запрос отменён");
+        drop(held);
     }
 
     #[test]

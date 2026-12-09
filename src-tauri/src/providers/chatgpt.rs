@@ -11,6 +11,8 @@ use tokio::net::TcpListener;
 const ISSUER: &str = "https://auth.openai.com";
 const RESOURCE: &str = "https://api.openai.com/v1";
 
+/// A copy (`detach`) carries a request beside the others; `take_back` returns what it changed.
+#[derive(Clone)]
 pub(super) struct ChatGpt {
     pub catalog: Catalog,
     registration_dir: PathBuf,
@@ -35,6 +37,16 @@ impl ChatGpt {
         self.expires_at = None;
         self.catalog = Catalog::default();
         self.loaded = false;
+    }
+    /// A copy of the client for a request that goes beside the others, and the token it was made with.
+    pub fn detach(&self) -> (ChatGpt, Option<String>) {
+        (self.clone(), self.access_token.clone())
+    }
+    /// The copy from `detach` found the login expired: the client signs out too, unless it signed in again meanwhile.
+    pub fn take_back(&mut self, copy: ChatGpt, token_then: Option<String>) {
+        if copy.access_token.is_none() && self.access_token == token_then {
+            self.clear_credentials();
+        }
     }
     fn token(&mut self) -> Result<String, String> {
         if self
@@ -243,6 +255,17 @@ impl ChatGpt {
         closed: &AtomicBool,
     ) -> Result<String, String> {
         let answer = self.request(http, model, instructions, prompt, &[], no_delta(), cancel, closed).await?;
+        Ok(answer.text)
+    }
+    /// One part of the history to compress, by the model for answers, with the checks of an answer.
+    pub async fn compress(
+        &mut self,
+        http: &reqwest::Client,
+        prompt: &str,
+        cancel: &AtomicBool,
+        closed: &AtomicBool,
+    ) -> Result<String, String> {
+        let answer = self.request(http, None, ANSWER_INSTRUCTIONS, prompt, &[], no_delta(), cancel, closed).await?;
         Ok(answer.text)
     }
     #[allow(clippy::too_many_arguments)]
@@ -571,6 +594,27 @@ mod tests {
         account.catalog.selected = Some("gpt-test".into());
         account.loaded = true;
         account
+    }
+    #[tokio::test]
+    async fn a_compression_passes_the_checks_of_an_answer() {
+        let mut account = signed_in_account();
+        account.catalog.budget_confirmed = false;
+        let refused = account.compress(&reqwest::Client::new(), "Сожми", &AtomicBool::new(false), &AtomicBool::new(false)).await;
+        assert_eq!(refused.unwrap_err(), "Подтверди ограничение расходов ChatGPT");
+    }
+    #[test]
+    fn an_expired_token_found_by_the_copy_signs_the_client_out_unless_it_signed_in_again() {
+        let mut account = signed_in_account();
+        let (mut copy, then) = account.detach();
+        copy.clear_credentials();
+        account.take_back(copy, then);
+        assert!(account.access_token.is_none() && !account.catalog.budget_confirmed);
+        let mut account = signed_in_account();
+        let (mut copy, then) = account.detach();
+        copy.clear_credentials();
+        account.access_token = Some("новый вход".into());
+        account.take_back(copy, then);
+        assert_eq!(account.access_token.as_deref(), Some("новый вход"));
     }
     #[test]
     fn screenshots_go_to_chatgpt_as_pictures_after_the_text() {

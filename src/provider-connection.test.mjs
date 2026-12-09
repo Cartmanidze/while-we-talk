@@ -36,3 +36,10 @@ test('one service waiting for login does not change another service readiness', 
   assert.equal(providerReady('claude', connections.claude), true);
   assert.equal(connections.chatgpt.authPending, true);
 });
+test('Claude with Extra usage on asks to turn it off instead of checking limits', () => {
+  const on = account({ budgetConfirmed: false, extraUsage: 'on' });
+  assert.deepEqual(connectionPhase('claude', on), { key: 'limits', label: 'Выключи Extra usage', step: 2 });
+  assert.equal(providerReady('claude', on), false);
+  assert.equal(connectionPhase('claude', account({ budgetConfirmed: false, extraUsage: 'unknown' })).label, 'Проверь лимиты');
+  assert.equal(connectionPhase('claude', account({ extraUsage: 'off' })).key, 'ready');
+});

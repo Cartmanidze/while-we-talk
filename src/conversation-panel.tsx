@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Icon, type IconName } from './icons';
-import { entryIntro, historyWindow, MAX_MESSAGE_BYTES, messageBytes, sourceLabel } from './room-helpers';
+import { entryIntro, footerLines, historyWindow, MAX_MESSAGE_BYTES, messageBytes, sourceLabel } from './room-helpers';
 import type { HistorySource, TranscriptEntry } from './types';
 import { MarkdownContent } from './markdown-content';
 import { useRoomDraft } from './use-room-draft';
@@ -61,10 +61,10 @@ function newReplies(count: number) {
   return `${count} ${form === 'one' ? 'новая реплика' : form === 'few' ? 'новые реплики' : 'новых реплик'}`;
 }
 
-export function ConversationPanel({ roomId, visible = true, focusEntryId = null, focusRequestId = 0, focusPending = false, entries, listening, total, loadingEarlier, adding, addEnabled, blockedReason, contextStatus, onLoadMore, onAddMessage }: {
+export function ConversationPanel({ roomId, visible = true, focusEntryId = null, focusRequestId = 0, focusPending = false, entries, listening, total, loadingEarlier, adding, addEnabled, blockedReason, contextStatus, compaction, onLoadMore, onAddMessage }: {
   roomId: string; visible?: boolean; focusEntryId?: string | null; focusRequestId?: number; focusPending?: boolean;
   entries: TranscriptEntry[]; listening: boolean; total: number;
-  loadingEarlier: boolean; adding: boolean; addEnabled: boolean; blockedReason: string; contextStatus: string;
+  loadingEarlier: boolean; adding: boolean; addEnabled: boolean; blockedReason: string; contextStatus: string; compaction: string | null;
   onLoadMore: (before: number) => Promise<boolean>; onAddMessage: (text: string) => Promise<boolean>;
 }) {
   const history = useHistoryScroll({ roomId, entries, total, visible, focusEntryId, focusRequestId, focusPending });
@@ -75,6 +75,7 @@ export function ConversationPanel({ roomId, visible = true, focusEntryId = null,
   // While listening the conversation needs the height, so an empty note is one line.
   // The first typed character brings back the full field and the reminder about saving.
   const compact = listening && !draft;
+  const footer = footerLines(contextStatus, compaction, listening);
 
   async function addMessage() {
     if (!addEnabled || adding || oversized || !draft.trim()) return;
@@ -118,6 +119,6 @@ export function ConversationPanel({ roomId, visible = true, focusEntryId = null,
       {(draft || !persisted) && <div className="draft-state"><span role="status">{persisted ? 'Черновик останется здесь, пока открыто окно' : 'Черновик может потеряться при закрытии окна'}</span><button className="text-button" type="button" disabled={adding || !draft} onClick={clearDraft}>Очистить черновик</button></div>}
       <div className={`composer-footer${compact ? ' sr-only' : ''}`}><span id="message-note" className={oversized ? 'error-text' : ''}>{oversized ? 'Текст больше 1 МБ. Раздели его на несколько реплик.' : listening ? 'Останови расшифровку, чтобы сохранить реплику.' : !addEnabled && blockedReason ? blockedReason : 'Ctrl+Enter сохраняет текст в комнате'}</span><button className="button button-secondary" type="submit" disabled={!addEnabled || adding || oversized || !draft.trim()}>{adding ? 'Сохраняю реплику…' : 'Сохранить реплику'}</button></div>
     </form>
-    {(!listening || contextStatus) && <div className="context-footer"><span>{contextStatus || 'Реплики сохраняются на этом компьютере'}</span></div>}
+    {footer.length > 0 && <div className="context-footer">{footer.map(line => <span key={line}>{line}</span>)}</div>}
   </section>;
 }

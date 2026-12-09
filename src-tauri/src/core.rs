@@ -132,6 +132,7 @@ pub struct ProviderState {
     pub connected: bool, pub loading: bool, pub models: Vec<UiModel>,
     pub selected_model: Option<String>, pub status: String, pub budget_confirmed: bool,
     pub auth_pending: bool, pub catalog_source: Option<String>,
+    pub extra_usage: crate::providers::ExtraUsage,
 }
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct ProviderStates { pub chatgpt: ProviderState, pub antigravity: ProviderState, pub claude: ProviderState }
@@ -244,6 +245,8 @@ pub struct AppState {
     pub translation: crate::translation::TranslationView,
     /// The saved preparation of the open room; empty without a room.
     pub room_prep: RoomPrep,
+    /// What the footer says about background compression: it runs, or why it stopped. None: nothing to say.
+    pub compaction: Option<String>,
 }
 impl AppState {
     pub fn new(settings: Settings) -> Self {
@@ -262,6 +265,7 @@ impl AppState {
             room_language: SpeechLanguage::default(), room_translate: false,
             translation: crate::translation::TranslationView::default(),
             room_prep: RoomPrep::default(),
+            compaction: None,
             context_status: "История сохраняется целиком на этом компьютере".into() }
     }
     /// Recognition has started. `processor_notice` explains why it runs without the graphics card.

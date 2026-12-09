@@ -9,7 +9,9 @@ export function connectionPhase(id: ProviderId, provider: ProviderState): Connec
   if (!provider.connected) return id === 'antigravity' && provider.models.length > 0
     ? { key: 'catalog', label: 'Список моделей получен', step: 2 }
     : { key: 'login', label: 'Нужен вход', step: 1 };
-  if (id !== 'antigravity' && !provider.budgetConfirmed) return { key: 'limits', label: 'Проверь лимиты', step: 2 };
+  if (id !== 'antigravity' && !provider.budgetConfirmed) return provider.extraUsage === 'on'
+    ? { key: 'limits', label: 'Выключи Extra usage', step: 2 }
+    : { key: 'limits', label: 'Проверь лимиты', step: 2 };
   if (!provider.models.some(model => model.id === provider.selectedModel)) return { key: 'model', label: 'Выбери модель', step: 3 };
   return { key: 'ready', label: 'Готово', step: 3 };
 }
