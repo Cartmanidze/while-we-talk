@@ -11,6 +11,7 @@ mod screenshot;
 mod translation;
 mod blocks;
 mod compaction;
+mod early;
 
 use crate::core::*;
 use providers::{Catalog, ProviderEvent, ProviderId, Providers};
@@ -743,48 +744,76 @@ fn start_listening(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> R
                 view.levels = Levels { microphone: selected.0.as_ref().map(|_| 0.0), system: selected.1.as_ref().map(|_| 0.0) };
                 selected
             };
-            let mut session = audio::start_capture(mic, system)?;
+            // A phrase is decoded ahead of its pause only where that is fast enough to pay off: on the graphics card.
+            // The worker does not change while listening runs.
+            let early_copies = this.transcriber.lock().unwrap().as_ref().is_some_and(Transcriber::on_graphics_card);
+            let mut session = audio::start_capture(mic, system, early_copies)?;
             *this.capture_stop.lock().unwrap() = Some(session.stop.clone());
             if cancel.load(Ordering::Acquire) { session.request_stop(); }
             else { this.view.lock().unwrap().audio_status = "Слушаю. Нажми «Получить ответ», когда понадобится ответ модели.".into(); this.emit(&app); }
             let mut last_level = Instant::now();
             let failure = Arc::new(Mutex::new(None::<String>));
-            let (segments, pending) = std::sync::mpsc::sync_channel::<audio::AudioSegment>(6);
+            let queue = Arc::new(early::WorkQueue::default());
+            // Closes the queue however this thread leaves the loop below: the recogniser must not wait forever.
+            struct Closing(Arc<early::WorkQueue>);
+            impl Drop for Closing { fn drop(&mut self) { self.0.close(); } }
+            let closing_queue = Closing(queue.clone());
             let decoder_this = this.clone(); let decoder_app = app.clone();
             let decoder_stop = session.stop.clone(); let decoder_failure = failure.clone();
+            let decoder_queue = queue.clone();
             let decoder = std::thread::spawn(move || {
-                while let Ok(segment) = pending.recv() {
+                // The texts of early copies wait here for their phrases. By themselves they are shown and saved nowhere.
+                let mut texts = early::EarlyTexts::default();
+                while let Some(job) = decoder_queue.next() {
                     if decoder_this.closing.load(Ordering::Acquire) || decoder_failure.lock().unwrap().is_some() { continue; }
                     let hint = decoder_this.view.lock().unwrap().settings.whisper_hint.clone();
                     // The language is read for each phrase: the room may change it while listening.
                     let language = decoder_this.session.lock().unwrap().room.as_ref().map(|room| room.language).unwrap_or_default();
-                    let result = decoder_this.transcriber.lock().unwrap().as_mut()
-                        .ok_or_else(|| "Распознавание закрыто".to_string())
-                        .and_then(|engine| engine.transcribe(&segment.samples, &hint, language));
-                    match result {
-                        Ok(result) if !result.text.trim().is_empty() => {
-                            let source = match segment.source { audio::AudioSource::Microphone => "microphone", audio::AudioSource::System => "system" };
-                            let text = if segment.unreliable { format!("{UNRELIABLE_MARK} {}", result.text) } else { result.text };
-                            let mut room = decoder_this.session.lock().unwrap();
-                            let saved = room.add_speech(source, &text, &result.language, segment.speech_end);
-                            let saved = decoder_this.sync_saved_room(&room, saved); drop(room);
-                            if let Err(error) = saved {
-                                *decoder_failure.lock().unwrap() = Some(error);
-                                decoder_stop.request_stop();
-                            } else if saved == Ok(true) {
-                                let mut view = decoder_this.view.lock().unwrap();
-                                view.audio_status = format!("Последняя фраза появилась через {:.2} с", segment.speech_end.elapsed().as_secs_f64());
-                                drop(view); decoder_this.emit(&decoder_app);
-                                decoder_this.turns.wake();
-                            }
-                        }
-                        Ok(_) => {}
+                    let heard = early::decode(job, &hint, language, &mut texts, |samples| {
+                        decoder_this.transcriber.lock().unwrap().as_mut()
+                            .ok_or_else(|| "Распознавание закрыто".to_string())
+                            .and_then(|engine| engine.transcribe(samples, &hint, language))
+                    });
+                    let early::Heard { phrase, result, early_text } = match heard {
+                        Ok(Some(heard)) => heard,
+                        // An early copy: its text waits for the phrase.
+                        Ok(None) => continue,
                         Err(error) => {
                             decoder_this.view.lock().unwrap().audio_ready = false;
                             *decoder_failure.lock().unwrap() = Some(error);
                             decoder_stop.request_stop();
+                            continue;
+                        }
+                    };
+                    let mut shown_after = None;
+                    if !result.text.trim().is_empty() {
+                        let source = match phrase.source { audio::AudioSource::Microphone => "microphone", audio::AudioSource::System => "system" };
+                        let text = if phrase.unreliable { format!("{UNRELIABLE_MARK} {}", result.text) } else { result.text };
+                        let mut room = decoder_this.session.lock().unwrap();
+                        // The window learns about the phrase before the disk does. The room stays locked from
+                        // the one to the other, so translation and compression cannot come in between.
+                        // `emit` only hands the state to the window. It must never wait for the main thread
+                        // here: a command of the window may be waiting for this very lock.
+                        let saved = room.add_speech_shown(source, &text, &result.language, phrase.speech_end, |room| {
+                            decoder_this.sync_room(room);
+                            let after = phrase.speech_end.elapsed();
+                            decoder_this.view.lock().unwrap().audio_status = format!("Последняя фраза появилась через {:.2} с", after.as_secs_f64());
+                            decoder_this.emit(&decoder_app);
+                            shown_after = Some(after);
+                        });
+                        let saved = decoder_this.sync_saved_room(&room, saved); drop(room);
+                        match saved {
+                            Ok(true) => decoder_this.turns.wake(),
+                            Ok(false) => {}
+                            Err(error) => { *decoder_failure.lock().unwrap() = Some(error); decoder_stop.request_stop(); }
                         }
                     }
+                    // How often the pause after a phrase is quiet enough for an early copy, and what that saves.
+                    // The text of the phrase is never written here.
+                    audio::audio_diagnostic(serde_json::json!({"pid": std::process::id(), "phrase": {
+                        "source": phrase.source, "seconds": phrase.samples.len() as f64 / audio::SAMPLE_RATE as f64,
+                        "early_copy": phrase.early.is_some(), "early_text": early_text,
+                        "shown_after_ms": shown_after.map(|after: std::time::Duration| after.as_secs_f64() * 1000.0)}}));
                 }
             });
             while let Ok(event) = session.receiver.recv() {
@@ -794,10 +823,12 @@ fn start_listening(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> R
                         if segment.sample_rate != audio::SAMPLE_RATE || segment.ready_at < segment.started_at {
                             *failure.lock().unwrap() = Some("Некорректный звуковой фрагмент".into()); session.stop.request_stop(); continue;
                         }
-                        if segments.try_send(segment).is_err() {
+                        if queue.push_phrase(segment).is_err() {
                             *failure.lock().unwrap() = Some("Распознавание не успевает за звуком. Слушание остановлено.".into()); session.stop.request_stop();
                         }
                     }
+                    // Only a head start for the recogniser: it never fills the queue of phrases.
+                    audio::AudioEvent::Early(copy) => { if !this.closing.load(Ordering::Acquire) { queue.offer_early(copy); } }
                     audio::AudioEvent::Level { source, dbfs } => {
                         let level = 10.0_f32.powf(dbfs / 20.0).clamp(0.0, 1.0);
                         let mut view = this.view.lock().unwrap();
@@ -823,7 +854,7 @@ fn start_listening(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> R
                 }
             }
             let captured = session.join();
-            drop(segments);
+            drop(closing_queue);
             decoder.join().map_err(|_| "Поток распознавания неожиданно завершился")?;
             captured?;
             if let Some(error) = failure.lock().unwrap().take() { return Err(error); }

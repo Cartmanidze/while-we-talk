@@ -15,6 +15,9 @@ pub struct RoomSession {
     pub translator: Translator,
     /// Background compression of the open room, under the same lock for the same reason.
     pub compactor: Compactor,
+    /// A phrase of speech that the window is being shown and the disk does not hold yet. Translation hears of
+    /// it right after the write: until then the phrase is on its way to the queue, not missed.
+    showing: Option<String>,
 }
 
 impl RoomSession {
@@ -33,7 +36,7 @@ impl RoomSession {
     pub fn restore(&mut self,id:&str)->Result<(),String> { self.store.restore_room(id) }
     pub fn new(store: RoomStore) -> Self {
         Self { store: Arc::new(store), room: None, conversation: Conversation::default(), translator: Translator::default(),
-            compactor: Compactor::default() }
+            compactor: Compactor::default(), showing: None }
     }
     fn activate(&mut self, room: Room) {
         self.conversation = Conversation::from_entries(room.entries.clone());
@@ -82,14 +85,21 @@ impl RoomSession {
         Ok(recovered)
     }
     pub fn save(&mut self) -> Result<(), String> {
+        self.refresh();
+        self.write()
+    }
+    /// Brings the room in memory up to date with the conversation. Nothing is written.
+    fn refresh(&mut self) {
         if let Some(room) = self.room.as_mut() {
             room.entries = self.conversation.entries();
             room.refresh_title();
             room.updated_at = chrono::Utc::now().to_rfc3339();
-            // Keep unsaved text in memory on disk errors; switching rooms retries this write first.
-            self.store.save(room)?;
         }
-        Ok(())
+    }
+    /// Writes the open room as it is in memory.
+    fn write(&self) -> Result<(), String> {
+        // Keep unsaved text in memory on disk errors; switching rooms retries this write first.
+        self.room.as_ref().map_or(Ok(()), |room| self.store.save(room))
     }
     pub fn add_utterance(&mut self, source: &str, text: &str, when: Instant) -> Result<bool, String> {
         if self.room.is_none() { return Err("Сначала создай или открой комнату".into()); }
@@ -98,13 +108,26 @@ impl RoomSession {
         Ok(added)
     }
     /// A phrase of speech decoded in `language`. In a room that translates it waits for a translation.
-    /// Returns whether the phrase was saved: an echo of the other source is not.
-    pub fn add_speech(&mut self, source: &str, text: &str, language: &str, when: Instant) -> Result<bool, String> {
+    /// `shown` runs once the phrase is in the room in memory and before the room is written: the window is told
+    /// there. Translation learns about the phrase after the write.
+    /// Returns whether the phrase was new: an echo of the other source is not, and `shown` does not run for it.
+    pub fn add_speech_shown(&mut self, source: &str, text: &str, language: &str, when: Instant,
+        shown: impl FnOnce(&RoomSession)) -> Result<bool, String> {
         let translate = self.room.as_ref().ok_or("Сначала создай или открой комнату")?.translate;
         let Some(id) = self.conversation.add_speech(source, text, language, translate, when) else { return Ok(false); };
-        self.save()?;
+        self.refresh();
+        self.showing = Some(id.clone());
+        shown(self);
+        self.showing = None;
+        // The room goes to disk exactly as it was shown.
+        self.write()?;
         if self.conversation.awaits_translation(&id) { self.translator.phrase_added(&id); }
         Ok(true)
+    }
+    /// A phrase of speech that nobody waits to see: straight into the room and to disk.
+    #[cfg(test)]
+    pub fn add_speech(&mut self, source: &str, text: &str, language: &str, when: Instant) -> Result<bool, String> {
+        self.add_speech_shown(source, text, language, when, |_| {})
     }
     /// The speech language of the open room `room_id`. Phrases decoded after this use it.
     pub fn set_language(&mut self, room_id: &str, language: SpeechLanguage) -> Result<(), String> {
@@ -144,7 +167,12 @@ impl RoomSession {
     }
     pub fn translation_view(&self) -> TranslationView {
         if self.room.is_none() { return TranslationView::default(); }
-        self.translator.view(&self.conversation.entries())
+        let mut entries = self.conversation.entries();
+        // The phrase being shown joins the queue right after the write: it is not one that translation missed.
+        if let Some(entry) = self.showing.as_ref().and_then(|id| entries.iter_mut().rev().find(|entry| &entry.id == id)) {
+            entry.awaiting_translation = false;
+        }
+        self.translator.view(&entries)
     }
     /// The next background compression for `provider` in the open room, if one may start now.
     /// Antigravity takes one request at a time, and its translation goes first.
@@ -310,6 +338,54 @@ mod tests {
     }
     fn reply(pairs:&[(&str,&str)])->Outcome {
         Outcome::Reply(serde_json::Value::Object(pairs.iter().map(|(id,text)|(id.to_string(),(*text).into())).collect()).to_string())
+    }
+    #[test]
+    fn the_window_learns_about_a_phrase_before_the_disk_and_translation_after_it() {
+        let path = std::env::temp_dir().join(format!("sobesednik-session-{:032x}", rand::random::<u128>()));
+        let (mut session, id) = translating_room(&path);
+        let mut seen = None;
+        let added = session.add_speech_shown("system", "Hello", "en", Instant::now(), |session| {
+            let in_memory: Vec<String> = session.room.as_ref().unwrap().entries.iter().map(|entry| entry.text.clone()).collect();
+            seen = Some((in_memory, session.store.load(&id).unwrap().entries.len(), session.translation_view(), session.translator.waiting()));
+        }).unwrap();
+        assert!(added);
+        // Shown: in the room in memory, not in the file, not counted as missed, and translation has not heard of it.
+        assert_eq!(seen, Some((vec!["Hello".to_string()], 0, TranslationView::default(), false)));
+        assert_eq!(session.store.load(&id).unwrap().entries.len(), 1);
+        assert!(session.translator.waiting());
+        assert_eq!(session.translation_view(), TranslationView::default());
+        drop(session); cleanup(path);
+    }
+    #[test]
+    fn a_phrase_that_could_not_be_written_stays_shown_and_waits_for_the_next_save() {
+        let path = std::env::temp_dir().join(format!("sobesednik-session-{:032x}", rand::random::<u128>()));
+        let (mut session, id) = translating_room(&path);
+        let file = path.join(format!("{id}.json"));
+        let original = std::fs::read(&file).unwrap();
+        std::fs::write(&file, b"broken test file").unwrap();
+        let mut shown = false;
+        assert!(session.add_speech_shown("system", "Hello", "en", Instant::now(), |_| shown = true).is_err());
+        assert!(shown);
+        assert_eq!(session.room.as_ref().unwrap().entries.len(), 1);
+        // As before this change: translation was not told, so the phrase is one that «Перевести» will send.
+        assert!(!session.translator.waiting());
+        assert_eq!(session.translation_view().missed, 1);
+        std::fs::write(&file, original).unwrap();
+        session.save().unwrap();
+        assert_eq!(session.store.load(&id).unwrap().entries[0].text, "Hello");
+        drop(session); cleanup(path);
+    }
+    #[test]
+    fn an_echo_of_the_other_source_is_neither_shown_nor_written() {
+        let path = std::env::temp_dir().join(format!("sobesednik-session-{:032x}", rand::random::<u128>()));
+        let mut session = RoomSession::new(RoomStore::open(path.clone()).unwrap());
+        let (now, mut shown) = (Instant::now(), 0);
+        assert!(session.add_speech_shown("system", "Привет, как дела", "ru", now, |_| shown += 1).is_err(), "no room is open");
+        session.create().unwrap();
+        assert!(session.add_speech_shown("system", "Привет, как дела", "ru", now, |_| shown += 1).unwrap());
+        assert!(!session.add_speech_shown("microphone", "Привет, как дела", "ru", now + Duration::from_secs(1), |_| shown += 1).unwrap());
+        assert_eq!((shown, session.conversation.entries().len()), (1, 1));
+        drop(session); cleanup(path);
     }
     #[test]
     fn a_translation_is_saved_with_its_phrase_and_survives_a_restart() {

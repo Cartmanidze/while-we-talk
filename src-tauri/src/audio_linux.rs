@@ -75,6 +75,7 @@ pub fn enumerate_devices() -> Result<DeviceCatalog, String> {
 pub(super) fn capture_device(
     source: AudioSource,
     id: &str,
+    early_copies: bool,
     tx: &SyncSender<AudioEvent>,
     ready: &mpsc::Sender<Result<(), String>>,
     stop: &AtomicBool,
@@ -107,6 +108,7 @@ pub(super) fn capture_device(
         let mut buf = [0u8; 2560 + 3];
         let mut carry = 0;
         let mut splitter = Segmenter::new(source);
+        splitter.early_copies = early_copies;
         let mut last_level = Instant::now();
         let mut opened = false;
         let pid = child.id().to_string();
@@ -170,6 +172,9 @@ pub(super) fn capture_device(
                 }
                 (20.0 * rms(&samples).max(0.000001).log10()).clamp(-120.0, 0.0)
             };
+            if let Some(copy) = splitter.early_copy(Instant::now()) {
+                emit_early(tx, copy);
+            }
             if last_level.elapsed() >= Duration::from_millis(100) {
                 let _ = tx.try_send(AudioEvent::Level {
                     source,
@@ -230,6 +235,7 @@ mod tests {
         let mut session = start_capture(
             Some(Endpoint::Fixed("wwt_test_mic".into())),
             Some(Endpoint::Fixed("wwt_test_output.monitor".into())),
+            false,
         )
         .unwrap();
         let playback = thread::spawn(move || {

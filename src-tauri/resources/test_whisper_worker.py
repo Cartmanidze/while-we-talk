@@ -1,16 +1,19 @@
 import io
 import json
 import math
+import os
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+import time
+import types
 import unittest
 from unittest import mock
 
-from whisper_worker import (WhisperInference, candidate_models, clean_text, pick_language, pick_model, read_audio,
-                            trim_repeats)
+from whisper_worker import (WhisperInference, allowed_tokens, candidate_models, clean_text, pick_language, pick_model,
+                            read_audio, trim_repeats)
 
 WORKER = Path(__file__).resolve().with_name('whisper_worker.py')
 
@@ -32,6 +35,12 @@ class ProtocolTests(unittest.TestCase):
                 read_audio(io.BytesIO(), count)
         with self.assertRaisesRegex(ValueError, 'nonfinite'):
             read_audio(io.BytesIO(struct.pack('<f', math.nan)), 1)
+
+    def test_infinity_is_rejected_and_the_longest_phrase_passes(self):
+        with self.assertRaisesRegex(ValueError, 'nonfinite'):
+            read_audio(io.BytesIO(struct.pack('<3f', 0.1, math.inf, 0.2)), 3)
+        data = speech_like(20.0)
+        self.assertEqual(read_audio(io.BytesIO(data), 320000), data)
 
 
 class InventedTextTests(unittest.TestCase):
@@ -135,12 +144,34 @@ class Info:
         self.language, self.all_language_probs = language, all_language_probs
 
 
-class RecordingModel:
+class FakeTokens:
+    """The tokenizer file of a model: one token for every letter of a hint, some id for every special token."""
+
+    def token_to_id(self, token):
+        return 50257
+
+    def encode(self, text, add_special_tokens=False):
+        return types.SimpleNamespace(ids=[0] * len(text))
+
+
+class PromptParts:
+    """What the worker reads from a loaded model to count the start of a request. The request itself is built by
+    faster-whisper's own get_prompt."""
+    max_length = 448
+    hf_tokenizer = FakeTokens()
+
+    def get_prompt(self, *arguments, **options):
+        from faster_whisper import WhisperModel
+        return WhisperModel.get_prompt(self, *arguments, **options)
+
+
+class RecordingModel(PromptParts):
     """Stands in for the neural network only: the worker's own decisions stay real."""
 
     def __init__(self, texts, probabilities=()):
         self.texts = texts
         self.calls = []
+        self.model = types.SimpleNamespace(is_multilingual=True)
         # Language chances as faster-whisper reports them: (code, probability) pairs, the likeliest first.
         self.probabilities = list(probabilities)
         self.detections = 0
@@ -209,6 +240,60 @@ class DecodingTests(unittest.TestCase):
         self.assertEqual(self.worker([]).warmup()['model'], 'small')
 
 
+class LimitTests(unittest.TestCase):
+    def worker(self, probabilities=()):
+        worker = WhisperInference(None, 'auto')
+        worker.model, worker.model_name = RecordingModel([' Текст. '], probabilities), 'small'
+        return worker
+
+    def test_one_pass_may_write_32_tokens_and_15_more_for_each_second(self):
+        self.assertEqual([allowed_tokens(int(16000 * seconds)) for seconds in (0.5, 1.0, 2.0, 20.0)], [39, 47, 62, 332])
+
+    def test_a_request_starts_with_three_tokens_and_a_hint_adds_its_own(self):
+        worker = self.worker()
+        self.assertEqual(worker.prompt_tokens('  '), 3)
+        # The mark of a hint, a space and three letters, then the three tokens every request starts with.
+        self.assertEqual(worker.prompt_tokens(' SSR '), 8)
+
+    def test_after_a_short_start_twice_the_tokens_are_asked_for(self):
+        # CTranslate2 ends a pass at half of the request's start and the tokens asked for, counted together.
+        # After a start of 3 tokens the model writes 62 tokens only when 121 are asked for. Asked for 62,
+        # it stops at 32, and twenty seconds of fast speech lose their last sentences.
+        for seconds, asked in ((0.5, 75), (1.0, 91), (2.0, 121)):
+            worker = self.worker()
+            worker.transcribe(speech_like(seconds), '')
+            self.assertEqual(worker.model.calls[0]['max_new_tokens'], asked, seconds)
+        # The longer the start, the less is added: a pass writes 62 tokens after 8 when 116 are asked for.
+        worker = self.worker()
+        worker.transcribe(speech_like(2.0), ' SSR ')
+        self.assertEqual(worker.model.calls[0]['max_new_tokens'], 116)
+
+    def test_after_a_long_start_the_tokens_are_asked_for_as_they_are(self):
+        # Half of a long start and the tokens asked for is more than those tokens: nothing is added.
+        worker = self.worker()
+        worker.transcribe(speech_like(2.0), 'я' * 400)
+        self.assertEqual(worker.model.calls[0]['max_new_tokens'], 62)
+
+    def test_the_limit_never_leaves_the_window_of_the_model(self):
+        # Asked for more than its window of 448 tokens has left, faster-whisper raises an error and the worker
+        # stops. Without a hint the request starts with 3 tokens. 400 letters are the longest hint the app
+        # accepts: faster-whisper keeps 223 tokens of it, and the request starts with 227.
+        for hint, start, asked in (('', 3, 445), ('я' * 400, 227, 221)):
+            worker = self.worker()
+            worker.transcribe(speech_like(20.0), hint)
+            self.assertEqual((worker.prompt_tokens(hint), worker.model.calls[0]['max_new_tokens']), (start, asked))
+
+    def test_both_passes_of_a_mixed_room_carry_the_limit(self):
+        worker = self.worker([('uk', 0.7), ('ru', 0.2), ('en', 0.1)])
+        worker.transcribe(speech_like(2.0), '', 'ru+en')
+        self.assertEqual([call['max_new_tokens'] for call in worker.model.calls], [121, 121])
+
+    def test_the_spare_passes_stay(self):
+        worker = self.worker()
+        worker.transcribe(speech_like(), '')
+        self.assertEqual(worker.model.calls[0]['temperature'], (0.0, 0.2, 0.4))
+
+
 def silence():
     return struct.pack('<16000f', *([0.0] * 16000))
 
@@ -264,6 +349,7 @@ class LanguageTests(unittest.TestCase):
 
 class FakeNetwork:
     """The CTranslate2 network inside faster-whisper: language chances for one encoded window."""
+    is_multilingual = True
 
     def __init__(self, chances):
         self.chances = chances
@@ -272,7 +358,7 @@ class FakeNetwork:
         return [[(f'<|{code}|>', chance) for code, chance in self.chances]]
 
 
-class FakeWhisperModel:
+class FakeWhisperModel(PromptParts):
     """faster-whisper 1.2.1 where the worker hooks in. Without a language, transcribe asks detect_language,
     which encodes the first 30 seconds of frames; then the decoder encodes the frames without the last one,
     as generate_segments does. Each encoding is counted."""
@@ -359,6 +445,107 @@ class RepeatTests(unittest.TestCase):
 
     def test_repeats_are_trimmed_across_parts(self):
         self.assertEqual(clean_text(['сестра'] * 10), 'сестра сестра сестра…')
+
+
+REAL_SPEECH = os.environ.get('WWT_TEST_SPEECH_F32')
+FAST_SPEECH = os.environ.get('WWT_TEST_FAST_SPEECH_F32')
+# Letters and commas the tokenizer cannot merge: this hint alone fills its half of the model's window.
+LONGEST_HINT = 'ё, ' * 133
+
+
+class CountingNetwork:
+    """The CTranslate2 network of a loaded model, counting the tokens every pass writes."""
+
+    def __init__(self, network):
+        self.network, self.written = network, []
+
+    def __getattr__(self, name):
+        return getattr(self.network, name)
+
+    def generate(self, features, prompts, **options):
+        result = self.network.generate(features, prompts, **options)
+        self.written.append(len(result[0].sequences_ids[0]))
+        return result
+
+
+@unittest.skipUnless(REAL_SPEECH, 'Runs the real Whisper model. Needs WWT_TEST_SPEECH_F32 (16 kHz mono f32le). '
+                                  'WWT_TEST_CUDA names the NVIDIA libraries, WWT_TEST_MODEL the model.')
+class RealModelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.worker = WhisperInference(os.environ.get('WWT_TEST_CUDA') or None, os.environ.get('WWT_TEST_MODEL') or 'auto')
+        cls.worker.warmup()
+        cls.speech = Path(REAL_SPEECH).read_bytes()
+        # The first phrase after loading takes longer than the rest.
+        cls.worker.transcribe(cls.speech[64000:4 * 64000], '', 'ru')
+
+    def looping(self, phrase, hint='', limited=True):
+        """Decodes `phrase` with the end-of-text token forbidden: no recording makes the model loop on demand,
+        and this way it writes until something stops it, as it does in a real loop. Returns the tokens every
+        pass wrote and the seconds the phrase took.
+        On the graphics card a process that decoded this way ends with an error code when Python shuts down,
+        after the results are printed (CTranslate2 4.7.1): the line with OK is the verdict, not the exit code."""
+        model = self.worker.model
+        end_of_text = model.hf_tokenizer.token_to_id('<|endoftext|>')
+        real, network = model.transcribe, model.model
+        counting = model.model = CountingNetwork(network)
+
+        def transcribe(audio, **options):
+            if not limited:
+                options['max_new_tokens'] = None
+            return real(audio, suppress_tokens=[-1, end_of_text], **options)
+
+        model.transcribe = transcribe
+        try:
+            started = time.perf_counter()
+            self.worker.transcribe(phrase, hint, 'ru')
+            return counting.written, time.perf_counter() - started
+        finally:
+            del model.transcribe
+            model.model = network
+
+    def test_a_decoding_loop_stops_where_the_limit_says(self):
+        phrase = self.speech[64000:4 * 64000]
+        allowed = allowed_tokens(len(phrase) // 4)
+        written, limited = self.looping(phrase)
+        free, unlimited = self.looping(phrase, limited=False)
+        print(f'never-ending phrase of {len(phrase) / 64000:.1f} s: {limited:.2f} s, passes of {written} tokens with '
+              f'the limit; {unlimited:.2f} s, passes of {free} tokens without')
+        # Every pass writes what the limit allows: not half of it, and not as much as the model writes on its own.
+        self.assertEqual(set(written), {allowed})
+        self.assertGreater(min(free), 2 * allowed)
+        self.assertLess(limited, unlimited)
+        # After a hint a pass may write one token more, whatever the length of the hint.
+        for hint in ('SSR, метатеги, спринт', LONGEST_HINT):
+            written, _ = self.looping(phrase, hint)
+            self.assertLessEqual(set(written), {allowed, allowed + 1}, hint[:12])
+
+    def test_the_longest_hint_and_the_longest_phrase_fit_the_window(self):
+        self.assertEqual(self.worker.prompt_tokens(LONGEST_HINT), 227)
+        phrase = (self.speech * (20 * 64000 // len(self.speech) + 1))[:20 * 64000]
+        self.assertIsInstance(self.worker.transcribe(phrase, LONGEST_HINT, 'ru')['text'], str)
+
+    @unittest.skipUnless(FAST_SPEECH, 'Needs WWT_TEST_FAST_SPEECH_F32: about 20 s of fast speech in Russian without '
+                                      'pauses (16 kHz mono f32le).')
+    def test_the_limit_leaves_long_fast_speech_whole(self):
+        # Twenty seconds of speech twice as fast as usual take about 170 tokens. A limit that works as half of
+        # itself cut the last sentences of such a phrase.
+        phrase = Path(FAST_SPEECH).read_bytes()[:20 * 64000]
+        model = self.worker.model
+        limited = self.worker.transcribe(phrase, '', 'ru')['text']
+        real = model.transcribe
+
+        def unlimited(audio, **options):
+            options['max_new_tokens'] = None
+            return real(audio, **options)
+
+        model.transcribe = unlimited
+        try:
+            free = self.worker.transcribe(phrase, '', 'ru')['text']
+        finally:
+            del model.transcribe
+        self.assertGreater(len(free), 300, 'The recording must hold a lot of speech')
+        self.assertEqual(limited, free)
 
 
 if __name__ == '__main__':

@@ -82,6 +82,11 @@ fn launch_plan<'a>(python_path: &Path, worker_path: &Path, cuda_lib_dir: &'a Pat
     Ok(Launch { cuda: None, notice: Some(format!("{PROCESSOR_NOTICE} Библиотеки NVIDIA не найдены в папке {}. Укажи верную папку: «Настройки» → «Программы и распознавание» → «Распознавание речи» → «Папка с библиотеками NVIDIA».", cuda_lib_dir.display())) })
 }
 
+/// Whether the worker's first message says that it runs on the graphics card.
+fn runs_on_graphics_card(ready: &Value) -> bool {
+    ready.get("device").and_then(Value::as_str) == Some("cuda")
+}
+
 pub struct Transcriber {
     child: Child,
     input: BufWriter<ChildStdin>,
@@ -89,6 +94,7 @@ pub struct Transcriber {
     reader: Option<JoinHandle<()>>,
     healthy: bool,
     notice: Option<String>,
+    graphics_card: bool,
 }
 
 impl Transcriber {
@@ -122,13 +128,17 @@ impl Transcriber {
                 if tx.try_send(response).is_err() || failed { break; }
             }
         });
-        let mut worker = Self { child, input, output, reader: Some(reader), healthy: true, notice: launch.notice };
-        worker.receive("ready", Duration::from_secs(15))?;
+        let mut worker = Self { child, input, output, reader: Some(reader), healthy: true, notice: launch.notice, graphics_card: false };
+        let ready = worker.receive("ready", Duration::from_secs(15))?;
+        worker.graphics_card = runs_on_graphics_card(&ready);
         Ok(worker)
     }
 
     /// What the user should know about how recognition runs, such as running without the graphics card.
     pub fn notice(&self) -> Option<&str> { self.notice.as_deref() }
+
+    /// Whether the worker runs on the graphics card: only there a phrase is decoded ahead of its pause.
+    pub fn on_graphics_card(&self) -> bool { self.graphics_card }
 
     fn receive(&mut self, expected: &str, timeout: Duration) -> Result<Value, String> {
         let value = self.output.recv_timeout(timeout).map_err(|_| "Истекло время ожидания локального Whisper".to_string())
@@ -202,6 +212,17 @@ mod tests {
     #[test]
     #[ignore = "Runs the real Whisper worker. Needs WWT_TEST_PYTHON and WWT_TEST_SPEECH_F32 (16 kHz mono f32le). On Windows WWT_TEST_CUDA names the NVIDIA libraries; without them the worker runs on the processor. Optional: WWT_TEST_MODEL, WWT_TEST_HINT, WWT_TEST_LANGUAGE (ru, en or ru+en; ru by default)."]
     fn a_recording_goes_through_phrase_splitting_and_whisper() {
+        let (mut whisper, samples, hint, language) = real_whisper();
+        let mut heard = 0;
+        for phrase in crate::audio::split_phrases(&samples) {
+            let result = whisper.transcribe(&phrase, &hint, language).unwrap();
+            println!("PHRASE {:.1} s in {:.2} s | {} | {}", phrase.len() as f64 / crate::audio::SAMPLE_RATE as f64, result.seconds, result.language, result.text);
+            heard += usize::from(!result.text.trim().is_empty());
+        }
+        assert!(heard > 0, "A recording with speech must produce text");
+    }
+    /// The real Whisper worker, the recording, the hint and the room language that the WWT_TEST_* variables name.
+    fn real_whisper() -> (Transcriber, Vec<f32>, String, SpeechLanguage) {
         let variable = |name: &str| std::env::var(name).unwrap_or_default();
         let bytes = std::fs::read(variable("WWT_TEST_SPEECH_F32")).expect("WWT_TEST_SPEECH_F32 must name a recording");
         let samples: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
@@ -209,16 +230,35 @@ mod tests {
         let model = Some(variable("WWT_TEST_MODEL")).filter(|model| !model.is_empty()).unwrap_or_else(|| "auto".into());
         let mut whisper = Transcriber::new(Path::new(&variable("WWT_TEST_PYTHON")), &worker, Path::new(&variable("WWT_TEST_CUDA")), &model).unwrap();
         let loaded = whisper.warmup().unwrap();
-        println!("model: {} (loaded in {:.1} s), notice: {:?}", loaded.model, loaded.load_seconds + loaded.warmup_seconds, whisper.notice());
+        println!("model: {} (loaded in {:.1} s), on the graphics card: {}, notice: {:?}", loaded.model,
+            loaded.load_seconds + loaded.warmup_seconds, whisper.on_graphics_card(), whisper.notice());
         assert!(!loaded.model.is_empty(), "The worker must report the model it loaded");
         let language = match variable("WWT_TEST_LANGUAGE").as_str() { "en" => SpeechLanguage::En, "ru+en" => SpeechLanguage::RuEn, _ => SpeechLanguage::Ru };
-        let mut heard = 0;
-        for phrase in crate::audio::split_phrases(&samples) {
-            let result = whisper.transcribe(&phrase, &variable("WWT_TEST_HINT"), language).unwrap();
-            println!("PHRASE {:.1} s in {:.2} s | {} | {}", phrase.len() as f64 / crate::audio::SAMPLE_RATE as f64, result.seconds, result.language, result.text);
-            heard += usize::from(!result.text.trim().is_empty());
+        (whisper, samples, variable("WWT_TEST_HINT"), language)
+    }
+    #[test]
+    #[ignore = "Runs the real Whisper worker on the recording of WWT_TEST_SPEECH_F32, which must hold a phrase shorter than 5 s with a second of silence around it. The variables are those of a_recording_goes_through_phrase_splitting_and_whisper."]
+    fn an_early_copy_reads_as_its_closed_phrase() {
+        let (mut whisper, samples, hint, language) = real_whisper();
+        // Capitals and punctuation may differ between two runs of Whisper; the words may not.
+        let words = |text: &str| text.to_lowercase().chars().filter(|letter| letter.is_alphanumeric() || letter.is_whitespace())
+            .collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut compared = 0;
+        for (phrase, copy) in crate::audio::split_phrases_with_copies(&samples) {
+            let Some(copy) = copy else { continue };
+            let early = whisper.transcribe(&copy, &hint, language).unwrap();
+            let closed = whisper.transcribe(&phrase, &hint, language).unwrap();
+            println!("EARLY {:.2} s | {} || CLOSED {:.2} s | {}", early.seconds, early.text, closed.seconds, closed.text);
+            assert_eq!(words(&early.text), words(&closed.text));
+            compared += 1;
         }
-        assert!(heard > 0, "A recording with speech must produce text");
+        assert!(compared > 0, "No phrase of the recording closed with an early copy");
+    }
+    #[test]
+    fn the_worker_tells_whether_it_runs_on_the_graphics_card() {
+        assert!(runs_on_graphics_card(&json!({"type":"ready","engine":"faster-whisper","device":"cuda","model":"auto"})));
+        assert!(!runs_on_graphics_card(&json!({"type":"ready","device":"cpu"})));
+        assert!(!runs_on_graphics_card(&json!({"type":"ready"})));
     }
     #[test]
     fn the_longest_phrase_from_the_splitter_fits_one_request() {

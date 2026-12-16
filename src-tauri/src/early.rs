@@ -1,0 +1,269 @@
+//! What the recogniser takes next, and when the text of an early copy may stand for its phrase.
+//! No Whisper and no window here: `start_listening` supplies both.
+use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex};
+use std::time::Instant;
+use crate::audio::{AudioSegment, AudioSource, EarlyCopy};
+use crate::core::SpeechLanguage;
+use crate::transcription::Transcription;
+
+/// Closed phrases that may wait for the recogniser. One more stops listening, as before.
+pub const WAITING_PHRASES: usize = 6;
+
+/// One piece of work for the recogniser.
+pub enum Job {
+    /// A phrase the pause has closed: its text goes to the room.
+    Phrase(AudioSegment),
+    /// A phrase the pause has not closed yet: its text only waits for the phrase.
+    Early(EarlyCopy),
+}
+
+/// Closed phrases in the order they were heard, and at most one early copy. No threads here.
+#[derive(Default)]
+pub struct Work {
+    phrases: VecDeque<AudioSegment>,
+    early: Option<EarlyCopy>,
+    closed: bool,
+}
+
+impl Work {
+    /// A closed phrase joins the queue. Err gives it back when `WAITING_PHRASES` already wait.
+    /// An early copy of this very phrase that still waits is dropped: its text can no longer come in time.
+    pub fn push_phrase(&mut self, phrase: AudioSegment) -> Result<(), AudioSegment> {
+        if self.phrases.len() >= WAITING_PHRASES { return Err(phrase); }
+        if self.early.as_ref().is_some_and(|copy| Some(copy.id) == phrase.early) { self.early = None; }
+        self.phrases.push_back(phrase);
+        Ok(())
+    }
+    /// The newest early copy replaces the one that waits. Never fails.
+    pub fn offer_early(&mut self, copy: EarlyCopy) {
+        if !self.closed { self.early = Some(copy); }
+    }
+    /// No more work will come. The phrases that wait are still handed out, the early copy is dropped.
+    pub fn close(&mut self) {
+        self.closed = true;
+        self.early = None;
+    }
+    /// Phrases first. An early copy goes only when no phrase waits, and is dropped instead once `now >= closes_at`:
+    /// by then its phrase has closed or gone on.
+    pub fn take(&mut self, now: Instant) -> Option<Job> {
+        if let Some(phrase) = self.phrases.pop_front() { return Some(Job::Phrase(phrase)); }
+        self.early.take().filter(|copy| now < copy.closes_at).map(Job::Early)
+    }
+    /// Closed, and every phrase is handed out.
+    pub fn finished(&self) -> bool { self.closed && self.phrases.is_empty() }
+}
+
+/// `Work` shared between the listening thread, which fills it, and the recogniser, which waits on it.
+#[derive(Default)]
+pub struct WorkQueue {
+    work: Mutex<Work>,
+    wake: Condvar,
+}
+
+impl WorkQueue {
+    pub fn push_phrase(&self, phrase: AudioSegment) -> Result<(), AudioSegment> {
+        let pushed = self.work.lock().unwrap().push_phrase(phrase);
+        self.wake.notify_one();
+        pushed
+    }
+    pub fn offer_early(&self, copy: EarlyCopy) {
+        self.work.lock().unwrap().offer_early(copy);
+        self.wake.notify_one();
+    }
+    pub fn close(&self) {
+        self.work.lock().unwrap().close();
+        self.wake.notify_all();
+    }
+    /// Waits for work. None once the queue is closed and its phrases are handed out.
+    pub fn next(&self) -> Option<Job> {
+        let mut work = self.work.lock().unwrap();
+        loop {
+            if let Some(job) = work.take(Instant::now()) { return Some(job); }
+            if work.finished() { return None; }
+            work = self.wake.wait(work).unwrap();
+        }
+    }
+}
+
+/// The text of an early copy, with what it was decoded with.
+struct EarlyText {
+    id: u64,
+    hint: String,
+    language: SpeechLanguage,
+    result: Transcription,
+}
+
+/// The latest text of an early copy of each source. The microphone and the computer's sound never share one:
+/// a copy of the one must not displace the text the other still waits to use.
+#[derive(Default)]
+pub struct EarlyTexts {
+    microphone: Option<EarlyText>,
+    system: Option<EarlyText>,
+}
+
+impl EarlyTexts {
+    fn slot(&mut self, source: AudioSource) -> &mut Option<EarlyText> {
+        match source { AudioSource::Microphone => &mut self.microphone, AudioSource::System => &mut self.system }
+    }
+}
+
+/// What a closed phrase came to.
+pub struct Heard {
+    pub phrase: AudioSegment,
+    pub result: Transcription,
+    /// The text is the text of the early copy: Whisper was not called for the phrase.
+    pub early_text: bool,
+}
+
+/// One step of the recogniser. An early copy only leaves its text in `texts`: Ok(None), nothing to show.
+/// A closed phrase takes the text of its own early copy if the hint and the room language are still the same,
+/// and is decoded by `transcribe` otherwise. A text is used once.
+pub fn decode(job: Job, hint: &str, language: SpeechLanguage, texts: &mut EarlyTexts,
+    transcribe: impl FnOnce(&[f32]) -> Result<Transcription, String>) -> Result<Option<Heard>, String> {
+    match job {
+        Job::Early(copy) => {
+            let result = transcribe(&copy.samples)?;
+            *texts.slot(copy.source) = Some(EarlyText { id: copy.id, hint: hint.to_owned(), language, result });
+            Ok(None)
+        }
+        Job::Phrase(phrase) => {
+            let slot = texts.slot(phrase.source);
+            // The text of this very copy leaves the slot, usable or not: no later phrase carries its number.
+            let own = if slot.as_ref().is_some_and(|text| Some(text.id) == phrase.early) { slot.take() } else { None };
+            let early = own.filter(|text| text.hint == hint && text.language == language).map(|text| text.result);
+            let early_text = early.is_some();
+            let result = match early { Some(result) => result, None => transcribe(&phrase.samples)? };
+            Ok(Some(Heard { phrase, result, early_text }))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn phrase(source: AudioSource, early: Option<u64>) -> AudioSegment {
+        let now = Instant::now();
+        AudioSegment { source, samples: vec![0.1; 6400], sample_rate: crate::audio::SAMPLE_RATE, started_at: now,
+                       speech_end: now, ready_at: now, unreliable: false, early }
+    }
+    fn copy(id: u64, closes_at: Instant) -> EarlyCopy { EarlyCopy { id, source: AudioSource::System, samples: vec![0.2; 3200], closes_at } }
+    fn text(text: &str) -> Transcription { Transcription { text: text.into(), seconds: 0.1, language: "ru".into() } }
+    /// What `take` handed out: a phrase with the number it carries, or an early copy with its own number.
+    fn kind(job: Option<Job>) -> Option<(&'static str, Option<u64>)> {
+        job.map(|job| match job { Job::Phrase(phrase) => ("phrase", phrase.early), Job::Early(copy) => ("early", Some(copy.id)) })
+    }
+    #[test]
+    fn closed_phrases_go_first_and_in_the_order_they_came() {
+        let (mut work, now) = (Work::default(), Instant::now());
+        work.push_phrase(phrase(AudioSource::System, None)).unwrap();
+        work.offer_early(copy(7, now + Duration::from_millis(400)));
+        work.push_phrase(phrase(AudioSource::Microphone, Some(3))).unwrap();
+        assert_eq!(kind(work.take(now)), Some(("phrase", None)));
+        assert_eq!(kind(work.take(now)), Some(("phrase", Some(3))));
+        assert_eq!(kind(work.take(now)), Some(("early", Some(7))));
+        assert_eq!(kind(work.take(now)), None);
+    }
+    #[test]
+    fn the_newest_copy_replaces_the_one_that_waits() {
+        let (mut work, now) = (Work::default(), Instant::now());
+        work.offer_early(copy(1, now + Duration::from_millis(400)));
+        work.offer_early(copy(2, now + Duration::from_millis(400)));
+        assert_eq!(kind(work.take(now)), Some(("early", Some(2))));
+        assert_eq!(kind(work.take(now)), None);
+    }
+    #[test]
+    fn a_copy_is_not_decoded_once_the_pause_of_its_phrase_has_run_out() {
+        let (mut work, now) = (Work::default(), Instant::now());
+        work.offer_early(copy(1, now + Duration::from_millis(400)));
+        // By then the phrase has closed or gone on: either way the copy is of no use.
+        assert_eq!(kind(work.take(now + Duration::from_millis(400))), None);
+        assert_eq!(kind(work.take(now)), None, "a stale copy is dropped, not kept for later");
+    }
+    #[test]
+    fn a_closed_phrase_drops_only_its_own_waiting_copy() {
+        let (mut work, now) = (Work::default(), Instant::now());
+        work.offer_early(copy(7, now + Duration::from_millis(400)));
+        work.push_phrase(phrase(AudioSource::System, Some(7))).unwrap();
+        assert_eq!(kind(work.take(now)), Some(("phrase", Some(7))));
+        assert_eq!(kind(work.take(now)), None);
+        work.offer_early(copy(8, now + Duration::from_millis(400)));
+        work.push_phrase(phrase(AudioSource::Microphone, None)).unwrap();
+        assert_eq!(kind(work.take(now)), Some(("phrase", None)));
+        assert_eq!(kind(work.take(now)), Some(("early", Some(8))));
+    }
+    #[test]
+    fn the_seventh_waiting_phrase_is_refused_and_copies_do_not_count() {
+        let (mut work, now) = (Work::default(), Instant::now());
+        work.offer_early(copy(1, now + Duration::from_millis(400)));
+        for _ in 0..WAITING_PHRASES { work.push_phrase(phrase(AudioSource::System, None)).unwrap(); }
+        assert!(work.push_phrase(phrase(AudioSource::System, None)).is_err());
+        assert_eq!(kind(work.take(now)), Some(("phrase", None)));
+        work.push_phrase(phrase(AudioSource::System, None)).unwrap();
+    }
+    #[test]
+    fn after_closing_the_phrases_still_come_out_and_the_copy_does_not() {
+        let (mut work, now) = (Work::default(), Instant::now());
+        work.push_phrase(phrase(AudioSource::System, None)).unwrap();
+        work.offer_early(copy(1, now + Duration::from_millis(400)));
+        work.close();
+        assert!(!work.finished());
+        assert_eq!(kind(work.take(now)), Some(("phrase", None)));
+        assert_eq!(kind(work.take(now)), None);
+        assert!(work.finished());
+    }
+    #[test]
+    fn the_recogniser_waits_for_work_and_ends_when_listening_ends() {
+        let queue = std::sync::Arc::new(WorkQueue::default());
+        let worker = { let queue = queue.clone(); std::thread::spawn(move || (kind(queue.next()), kind(queue.next()))) };
+        std::thread::sleep(Duration::from_millis(50));
+        queue.push_phrase(phrase(AudioSource::System, None)).unwrap();
+        queue.close();
+        assert_eq!(worker.join().unwrap(), (Some(("phrase", None)), None));
+    }
+    #[test]
+    fn the_text_of_an_early_copy_serves_its_closed_phrase_without_whisper() {
+        let (mut texts, now, mut calls) = (EarlyTexts::default(), Instant::now(), 0);
+        // The copy only leaves its text behind: nothing to show yet.
+        let early = decode(Job::Early(copy(7, now)), "SSR", SpeechLanguage::Ru, &mut texts, |samples| { calls += 1; assert_eq!(samples.len(), 3200); Ok(text("Привет")) });
+        assert!(early.unwrap().is_none());
+        let heard = decode(Job::Phrase(phrase(AudioSource::System, Some(7))), "SSR", SpeechLanguage::Ru, &mut texts, |_| { calls += 1; Ok(text("Whisper again")) }).unwrap().unwrap();
+        assert_eq!((heard.result.text.as_str(), heard.early_text, calls), ("Привет", true, 1));
+        // The text is used once.
+        let again = decode(Job::Phrase(phrase(AudioSource::System, Some(7))), "SSR", SpeechLanguage::Ru, &mut texts, |_| Ok(text("Заново"))).unwrap().unwrap();
+        assert_eq!((again.result.text.as_str(), again.early_text), ("Заново", false));
+    }
+    #[test]
+    fn an_early_text_is_refused_when_anything_it_was_decoded_with_has_changed() {
+        // (the number the phrase carries, its source, the hint, the room language)
+        let cases = [(Some(8), AudioSource::System, "SSR", SpeechLanguage::Ru),      // the copy of another phrase
+                     (None, AudioSource::System, "SSR", SpeechLanguage::Ru),         // the copy was cancelled
+                     (Some(7), AudioSource::Microphone, "SSR", SpeechLanguage::Ru),  // the other source
+                     (Some(7), AudioSource::System, "SSR, спринт", SpeechLanguage::Ru),
+                     (Some(7), AudioSource::System, "SSR", SpeechLanguage::RuEn)];
+        for (early, source, hint, language) in cases {
+            let mut texts = EarlyTexts::default();
+            decode(Job::Early(copy(7, Instant::now())), "SSR", SpeechLanguage::Ru, &mut texts, |_| Ok(text("Пробный"))).unwrap();
+            let heard = decode(Job::Phrase(phrase(source, early)), hint, language, &mut texts, |_| Ok(text("Обычный"))).unwrap().unwrap();
+            assert_eq!((heard.result.text.as_str(), heard.early_text), ("Обычный", false), "{early:?} {source:?} {hint} {language:?}");
+        }
+    }
+    #[test]
+    fn each_source_keeps_its_own_early_text() {
+        let mut texts = EarlyTexts::default();
+        let microphone = EarlyCopy { source: AudioSource::Microphone, ..copy(2, Instant::now()) };
+        decode(Job::Early(copy(1, Instant::now())), "", SpeechLanguage::Ru, &mut texts, |_| Ok(text("Собеседник"))).unwrap();
+        decode(Job::Early(microphone), "", SpeechLanguage::Ru, &mut texts, |_| Ok(text("Я"))).unwrap();
+        let heard = decode(Job::Phrase(phrase(AudioSource::System, Some(1))), "", SpeechLanguage::Ru, &mut texts, |_| Ok(text("Whisper"))).unwrap().unwrap();
+        assert_eq!((heard.result.text.as_str(), heard.early_text), ("Собеседник", true));
+    }
+    #[test]
+    fn a_whisper_failure_on_a_copy_is_a_failure_like_on_a_phrase() {
+        for job in [Job::Early(copy(1, Instant::now())), Job::Phrase(phrase(AudioSource::System, None))] {
+            let result = decode(job, "", SpeechLanguage::Ru, &mut EarlyTexts::default(), |_| Err("Локальный Whisper: сбой".to_string()));
+            assert_eq!(result.err().as_deref(), Some("Локальный Whisper: сбой"));
+        }
+    }
+}

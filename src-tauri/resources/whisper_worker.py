@@ -1,11 +1,9 @@
 """Local inference. Rust owns devices, phrase boundaries, context and providers."""
 import argparse
 import json
-import math
 import os
 from pathlib import Path
 import re
-import struct
 import sys
 import time
 
@@ -42,6 +40,18 @@ STUCK_REPEATS = 8
 KEPT_REPEATS = 3
 LONGEST_REPEATED_GROUP = 4
 
+# A decoding loop writes until the model stops it at 224 tokens, half of its window, and the spare passes repeat
+# that. One pass may write this many pieces of text (tokens) instead: a few to start with and some for each second
+# of sound. Speech three times faster than usual filled 36 % of this in short phrases and 75 % in ten seconds
+# without a pause (16 December 2026).
+TOKENS_BASE = 32
+TOKENS_PER_SECOND = 15
+
+
+def allowed_tokens(samples):
+    """How many tokens one pass may write for a phrase of `samples`."""
+    return TOKENS_BASE + int(TOKENS_PER_SECOND * samples / 16000)
+
 
 def read_audio(stream, count):
     if type(count) is not int or not 0 <= count <= 320000:
@@ -55,7 +65,9 @@ def read_audio(stream, count):
         chunks.append(chunk)
         remaining -= len(chunk)
     data = b''.join(chunks)
-    if any(not math.isfinite(value[0]) for value in struct.iter_unpack('<f', data)):
+    # Imported here: the worker reports that it is ready before anything heavy loads.
+    import numpy as np
+    if not np.isfinite(np.frombuffer(data, dtype='<f4')).all():
         raise ValueError('nonfinite_audio')
     return data
 
@@ -222,6 +234,24 @@ class WhisperInference:
         return {'type': 'warmup', 'load_seconds': loaded - started, 'warmup_seconds': time.perf_counter() - loaded,
                 'model': self.model_name}
 
+    def prompt_tokens(self, hint):
+        """How many tokens a request to the model starts with. faster-whisper builds that start itself, so the
+        count stays right when the library changes it. The language does not change the length."""
+        from faster_whisper.tokenizer import Tokenizer
+        tokenizer = Tokenizer(self.model.hf_tokenizer, self.model.model.is_multilingual, task='transcribe', language='en')
+        return len(self.model.get_prompt(tokenizer, [], hotwords=hint.strip() or None))
+
+    def token_limit(self, samples, hint):
+        """What to ask faster-whisper for (`max_new_tokens`), so that one pass may write `allowed_tokens`.
+        CTranslate2 ends a pass at half of the start of the request and the tokens asked for, counted together,
+        and one token past what was asked: asked for X after a start of P tokens, a pass writes
+        min(X + 1, (P + X) // 2). Measured with CTranslate2 4.7.1 on 16 December 2026, 44 pairs of P and X.
+        So after a short start twice the tokens are asked for, less the start. Never less than the tokens
+        themselves: a library that counts differently must not cut speech. Never more than the model's window
+        has left after the start: asked for more, faster-whisper raises an error."""
+        allowed, start = allowed_tokens(samples), self.prompt_tokens(hint)
+        return min(max(allowed, 2 * allowed - start), self.model.max_length - start)
+
     def transcribe(self, data, hint='', language='ru'):
         self.warmup()
         import numpy as np
@@ -234,7 +264,8 @@ class WhisperInference:
             # Each phrase is decoded on its own: text carried between phrases lets one invented
             # phrase repeat for minutes. The wide search is used only where it is fast.
             options = dict(beam_size=5 if self.device == 'cuda' else 1, vad_filter=True, condition_on_previous_text=False,
-                           temperature=(0.0, 0.2, 0.4), hotwords=hint.strip() or None)
+                           temperature=(0.0, 0.2, 0.4), hotwords=hint.strip() or None,
+                           max_new_tokens=self.token_limit(len(audio), hint))
             if language == 'ru+en':
                 # Forced to the wrong language Whisper translates the phrase, so each one is decoded
                 # in the language it is more likely spoken in. The loaded model tells it in the same pass.
