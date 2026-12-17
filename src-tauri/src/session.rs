@@ -109,7 +109,7 @@ impl RoomSession {
     }
     /// A phrase of speech decoded in `language`. In a room that translates it waits for a translation.
     /// `shown` runs once the phrase is in the room in memory and before the room is written: the window is told
-    /// there. Translation learns about the phrase after the write.
+    /// there. Translation learns about the phrase after the write, also when the write fails (the error is returned).
     /// Returns whether the phrase was new: an echo of the other source is not, and `shown` does not run for it.
     pub fn add_speech_shown(&mut self, source: &str, text: &str, language: &str, when: Instant,
         shown: impl FnOnce(&RoomSession)) -> Result<bool, String> {
@@ -120,8 +120,10 @@ impl RoomSession {
         shown(self);
         self.showing = None;
         // The room goes to disk exactly as it was shown.
-        self.write()?;
+        let written = self.write();
+        // The phrase is on screen and in memory even when the write failed: translation learns of it either way.
         if self.conversation.awaits_translation(&id) { self.translator.phrase_added(&id); }
+        written?;
         Ok(true)
     }
     /// A phrase of speech that nobody waits to see: straight into the room and to disk.
@@ -357,7 +359,7 @@ mod tests {
         drop(session); cleanup(path);
     }
     #[test]
-    fn a_phrase_that_could_not_be_written_stays_shown_and_waits_for_the_next_save() {
+    fn a_phrase_that_could_not_be_written_stays_shown_and_translation_learns_of_it() {
         let path = std::env::temp_dir().join(format!("sobesednik-session-{:032x}", rand::random::<u128>()));
         let (mut session, id) = translating_room(&path);
         let file = path.join(format!("{id}.json"));
@@ -367,9 +369,9 @@ mod tests {
         assert!(session.add_speech_shown("system", "Hello", "en", Instant::now(), |_| shown = true).is_err());
         assert!(shown);
         assert_eq!(session.room.as_ref().unwrap().entries.len(), 1);
-        // As before this change: translation was not told, so the phrase is one that «Перевести» will send.
-        assert!(!session.translator.waiting());
-        assert_eq!(session.translation_view().missed, 1);
+        // The phrase is on screen and in memory, so translation is told of it as of any other: it is not missed.
+        assert!(session.translator.waiting());
+        assert_eq!(session.translation_view().missed, 0);
         std::fs::write(&file, original).unwrap();
         session.save().unwrap();
         assert_eq!(session.store.load(&id).unwrap().entries[0].text, "Hello");

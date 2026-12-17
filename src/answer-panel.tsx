@@ -7,10 +7,10 @@ function duration(value: number | null) {
   return value === null ? '—' : `${new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 2 }).format(value / 1000)} с`;
 }
 
-export function AnswerPanel({ answer, busy, enabled, setupRequired, setupBusy, blockedReason, contextStatus, folded = false, onFold, onSetup, onAnswer, onCancel }: {
+export function AnswerPanel({ answer, busy, enabled, setupRequired, setupBusy, blockedReason, contextStatus, folded = false, onFold, onSetup, onAnswer, onDetailed, onCancel }: {
   answer: AppState['answer']; busy: boolean; enabled: boolean; setupRequired: boolean; setupBusy: boolean;
   blockedReason: string; contextStatus: string; folded?: boolean; onFold?: (folded: boolean) => void;
-  onSetup: () => void; onAnswer: () => void; onCancel: () => void;
+  onSetup: () => void; onAnswer: () => void; onDetailed: () => void; onCancel: () => void;
 }) {
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
@@ -56,7 +56,10 @@ export function AnswerPanel({ answer, busy, enabled, setupRequired, setupBusy, b
       {copyError && <p className="field-note error-text" role="status">Выдели ответ и скопируй его вручную.</p>}
       {busy ? <button className="button answer-action cancel-answer" type="button" onClick={onCancel}><Icon name="stop" size={17} /><span>Остановить ответ</span></button>
         : setupRequired ? <button className="button button-primary answer-action answer-setup" type="button" disabled={setupBusy} onClick={onSetup}>{setupBusy ? 'Получаю список моделей…' : 'Подключить модель'}<Icon name="arrow" size={17} /></button>
-        : <button className="button button-primary answer-action" type="button" onClick={onAnswer} disabled={!enabled}><Icon name="spark" size={18} /><span>Получить ответ</span><kbd>Ctrl ↵</kbd></button>}
+        : <div className="answer-actions">
+          <button className="button button-primary answer-action" type="button" onClick={onAnswer} disabled={!enabled} aria-keyshortcuts="Control+Enter"><Icon name="spark" size={18} /><span>Получить ответ</span><kbd>Ctrl ↵</kbd></button>
+          <button className="button button-secondary answer-detailed" type="button" onClick={onDetailed} disabled={!enabled} title="Подробный ответ с размышлением · Ctrl+Shift+Enter" aria-keyshortcuts="Control+Shift+Enter">Подробно</button>
+        </div>}
       {!busy && !enabled && !setupRequired && <p className="answer-footnote" role="status">{blockedReason}</p>}
     </div>
   </section>;

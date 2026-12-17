@@ -5,9 +5,9 @@ import { ProviderPanel } from './provider-panel';
 import { WindowAppearancePanel } from './window-appearance-panel';
 import type { AppState, RunCommand, Settings } from './types';
 
-export function ControlsDialog({ open, state, connected, pending, run, changingSettings, error, onDismissError, onChange, onClose, onComponents, onConnections }: {
+export function ControlsDialog({ open, state, connected, pending, run, changingSettings, error, onDismissError, onChange, onClose, onComponents, onConnections, onHotkeys }: {
   open: boolean; state: AppState; connected: boolean; pending: Set<string>; run: RunCommand; changingSettings: boolean;
-  error: string | null; onDismissError: () => void; onChange: (settings: Settings) => void; onClose: () => void; onComponents: () => void; onConnections: () => void;
+  error: string | null; onDismissError: () => void; onChange: (settings: Settings) => void; onClose: () => void; onComponents: () => void; onConnections: () => void; onHotkeys: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => { if (open) { if (!dialog.current?.open) dialog.current?.showModal(); } else dialog.current?.close(); }, [open, state.menuRequestId]);
@@ -20,11 +20,10 @@ export function ControlsDialog({ open, state, connected, pending, run, changingS
     {state.platform === 'linux'
       ? <p className="field-note">В Linux окно видно при демонстрации всего экрана. Для звонка выбери нужное окно в программе демонстрации.</p>
       : <WindowAppearancePanel settings={state.settings} applied={state.windowAppearanceApplied} connected={connected} run={run} />}
-    <div className="hotkeys-help" role="group" aria-label="Горячие клавиши">
-      <div className="hotkeys-list"><span><kbd>Ctrl+Alt+M</kbd> Настройки</span><span><kbd>Ctrl+Alt+N</kbd> Новая комната</span><span><kbd>Ctrl+Alt+S</kbd> Снимок экрана</span></div>
-      <p>Работают, пока приложение запущено.</p>
+    <div className="hotkeys-help">
+      <button className="text-button" type="button" onClick={onHotkeys}><Icon name="keyboard" size={16} />Горячие клавиши</button>
       {state.hotkeyError && <p className="hotkey-warning" role="alert">{state.hotkeyError}</p>}
     </div>
-    <div className="controls-dialog-footer"><p>Речь расшифровывается на компьютере. Модель получает текст, когда ты просишь ответ или итог, а с ответом — и новые снимки экрана.</p><button className="text-button" type="button" onClick={onComponents}>Программы и распознавание <Icon name="arrow" size={14} /></button></div>
+    <div className="controls-dialog-footer"><p>Речь расшифровывается на компьютере. Модель получает текст, когда ты просишь ответ или итог, а с ответом — и новые снимки экрана.</p><button className="text-button" type="button" onClick={onComponents}>Программы и распознавание <Icon name="arrow" size={14} /></button><button className="text-button" type="button" onClick={() => void run('open_journal_folder')}>Открыть папку журнала</button></div>
   </dialog>;
 }

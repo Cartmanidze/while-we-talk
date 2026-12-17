@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}, mpsc::{self, Receiver, SyncSender, TrySendError}};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}, mpsc::{self, Receiver, Sender}};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use std::io::Write;
@@ -586,7 +586,7 @@ pub fn start_capture(microphone: Option<Endpoint>, system: Option<Endpoint>, ear
     if selected.iter().any(|(_, target)| matches!(target, Endpoint::Fixed(id) if id.is_empty() || id.len() > 4096 || id.contains('\0'))) {
         return Err("Некорректный идентификатор аудиоустройства".into());
     }
-    let (tx, receiver) = mpsc::sync_channel(16);
+    let (tx, receiver) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let errors = Arc::new(Mutex::new(None));
@@ -632,37 +632,30 @@ pub fn start_capture(microphone: Option<Endpoint>, system: Option<Endpoint>, ear
 }
 
 #[cfg(target_os = "linux")]
-fn capture_source(source: AudioSource, target: Endpoint, early_copies: bool, tx: &SyncSender<AudioEvent>, ready: &mpsc::Sender<Result<(), String>>, stop: &AtomicBool) -> Result<(), String> {
+fn capture_source(source: AudioSource, target: Endpoint, early_copies: bool, tx: &Sender<AudioEvent>, ready: &mpsc::Sender<Result<(), String>>, stop: &AtomicBool) -> Result<(), String> {
     match target {
         Endpoint::Fixed(id) => capture_device(source, &id, early_copies, tx, ready, stop),
         Endpoint::Auto => Err("Выбери устройство звука в настройках".into()),
     }
 }
 
-fn emit_segment(tx: &SyncSender<AudioEvent>, mut segment: AudioSegment) -> Result<(), String> {
+fn emit_segment(tx: &Sender<AudioEvent>, mut segment: AudioSegment) -> Result<(), String> {
     segment.ready_at = Instant::now();
-    tx.try_send(AudioEvent::Segment(segment)).map_err(|error| match error {
-        TrySendError::Full(_) => "Распознавание не успевает за звуком: очередь заполнена. Захват остановлен.".into(),
-        TrySendError::Disconnected(_) => "Получатель звука закрыт".into(),
-    })
+    tx.send(AudioEvent::Segment(segment)).map_err(|_| "Получатель звука закрыт".to_string())
 }
 
-/// An early copy is only a head start. With the queue full it is dropped without an error: the phrase is
-/// decoded as usual once the pause has closed it.
-fn emit_early(tx: &SyncSender<AudioEvent>, copy: EarlyCopy) {
-    let _ = tx.try_send(AudioEvent::Early(copy));
+/// An early copy is only a head start. If the receiver is closed nobody needs it: the send is ignored.
+fn emit_early(tx: &Sender<AudioEvent>, copy: EarlyCopy) {
+    let _ = tx.send(AudioEvent::Early(copy));
 }
 
-fn recover_discontinuity(tx: &SyncSender<AudioEvent>, splitter: &mut Segmenter, source: AudioSource,
+fn recover_discontinuity(tx: &Sender<AudioEvent>, splitter: &mut Segmenter, source: AudioSource,
     last_warning: &mut Option<Instant>) -> Result<(), String> {
     let now = Instant::now();
     if last_warning.is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1)) {
         let label = match source { AudioSource::Microphone => "Микрофон", AudioSource::System => "Звук компьютера" };
-        tx.try_send(AudioEvent::Warning(format!("{label}: возможен пропуск речи на границе фраз. Распознавание продолжается.")))
-            .map_err(|error| match error {
-                TrySendError::Full(_) => "Очередь звука заполнена. Захват остановлен.".to_string(),
-                TrySendError::Disconnected(_) => "Получатель звука закрыт".to_string(),
-            })?;
+        tx.send(AudioEvent::Warning(format!("{label}: возможен пропуск речи на границе фраз. Распознавание продолжается.")))
+            .map_err(|_| "Получатель звука закрыт".to_string())?;
         *last_warning = Some(now);
     }
     if let Some(previous) = splitter.discontinuity(now) { emit_segment(tx, previous)?; }
@@ -721,7 +714,7 @@ impl EndpointStream {
 
     /// Reads every waiting packet. After a device error the collected speech stays in the
     /// splitter until `close` hands it over.
-    fn poll(&mut self, tx: &SyncSender<AudioEvent>, stop: &AtomicBool) -> Result<(), StreamError> {
+    fn poll(&mut self, tx: &Sender<AudioEvent>, stop: &AtomicBool) -> Result<(), StreamError> {
         use StreamError::Device;
         let polled_at = Instant::now();
         let poll_gap = polled_at.saturating_duration_since(self.last_poll);
@@ -775,7 +768,7 @@ impl EndpointStream {
 
     /// Stops the stream and hands over the speech collected so far. `lost` marks a phrase
     /// that the device cut short.
-    fn close(mut self, tx: &SyncSender<AudioEvent>, lost: bool) -> Result<(), String> {
+    fn close(mut self, tx: &Sender<AudioEvent>, lost: bool) -> Result<(), String> {
         let _ = self.client.stop_stream();
         if lost { self.splitter.unreliable = true; }
         self.splitter.flush(Instant::now()).map_or(Ok(()), |segment| emit_segment(tx, segment))
@@ -787,23 +780,15 @@ impl EndpointStream {
 struct Plan { ids: Vec<String>, waiting: String }
 
 #[cfg(windows)]
-fn send_route(tx: &SyncSender<AudioEvent>, stop: &AtomicBool, mut event: AudioEvent) -> Result<(), String> {
-    // A route change is rare and must reach the user, but shutdown may not wait for a full queue.
-    while !stop.load(Ordering::Acquire) {
-        match tx.try_send(event) {
-            Ok(()) => break,
-            Err(TrySendError::Full(unsent)) => { event = unsent; thread::sleep(Duration::from_millis(10)); }
-            Err(TrySendError::Disconnected(_)) => return Err("Получатель звука закрыт".into()),
-        }
-    }
-    Ok(())
+fn send_route(tx: &Sender<AudioEvent>, event: AudioEvent) -> Result<(), String> {
+    tx.send(event).map_err(|_| "Получатель звука закрыт".to_string())
 }
 
 /// Keeps `source` attached to the devices that `plan` names, reopening them as they come and
 /// go. A missing or failing device never ends the capture: the source waits for it.
 #[cfg(windows)]
 fn follow(enumerator: &DeviceEnumerator, source: AudioSource, early_copies: bool, mut plan: impl FnMut(Instant, bool) -> Plan,
-    changed: &AtomicBool, tx: &SyncSender<AudioEvent>, stop: &AtomicBool) -> Result<(), String> {
+    changed: &AtomicBool, tx: &Sender<AudioEvent>, stop: &AtomicBool) -> Result<(), String> {
     const REPLAN: Duration = Duration::from_millis(300);
     // Drivers may invalidate a stream before Windows announces its replacement.
     const RETRY: Duration = Duration::from_millis(350);
@@ -839,7 +824,7 @@ fn follow(enumerator: &DeviceEnumerator, source: AudioSource, early_copies: bool
                     else { streams.iter().map(|stream| stream.name.as_str()).collect::<Vec<_>>().join(" + ") };
                 if reported.as_ref().is_none_or(|(known, text)| *known != ids || *text != status) {
                     let devices = streams.iter().map(|stream| AudioDevice { id: stream.id.clone(), name: stream.name.clone(), is_default: false }).collect();
-                    send_route(tx, stop, AudioEvent::Route { source, devices, status: status.clone() })?;
+                    send_route(tx, AudioEvent::Route { source, devices, status: status.clone() })?;
                     reported = Some((ids, status));
                 }
                 // A device that failed is tried again as soon as its pause ends, not a whole round later.
@@ -862,8 +847,8 @@ fn follow(enumerator: &DeviceEnumerator, source: AudioSource, early_copies: bool
             let now = Instant::now();
             if now.saturating_duration_since(level_at) >= Duration::from_millis(100) {
                 let dbfs = streams.iter().map(|stream| stream.level(now)).fold(-120.0_f32, f32::max);
-                // Meter updates may be dropped; captured speech is never silently discarded.
-                let _ = tx.try_send(AudioEvent::Level { source, dbfs });
+                // A closed receiver is reported by the next phrase; a lost meter reading needs no error.
+                let _ = tx.send(AudioEvent::Level { source, dbfs });
                 level_at = now;
             }
             thread::sleep(Duration::from_millis(10));
@@ -901,7 +886,7 @@ fn endpoint_in_use(enumerator: &DeviceEnumerator, id: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn capture_source(source: AudioSource, target: Endpoint, early_copies: bool, tx: &SyncSender<AudioEvent>, ready: &mpsc::Sender<Result<(), String>>, stop: &AtomicBool) -> Result<(), String> {
+fn capture_source(source: AudioSource, target: Endpoint, early_copies: bool, tx: &Sender<AudioEvent>, ready: &mpsc::Sender<Result<(), String>>, stop: &AtomicBool) -> Result<(), String> {
     let _com = ComApartment::new()?;
     let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
     // Starts raised, so the first plan reads the current devices.
@@ -985,7 +970,7 @@ mod tests {
         let route = Arc::new(Mutex::new(vec![a.clone()]));
         let changed = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::sync_channel(16);
+        let (tx, rx) = mpsc::channel();
         let worker = {
             let (route, changed, stop) = (route.clone(), changed.clone(), stop.clone());
             thread::spawn(move || {
@@ -1243,13 +1228,16 @@ mod tests {
         assert!(s.push(&[f32::NAN], Instant::now()).is_err());
     }
     #[test]
-    fn overflowing_phrase_queue_is_an_explicit_error() {
-        let (tx, _rx) = mpsc::sync_channel(1);
-        tx.send(AudioEvent::Level { source: AudioSource::System, dbfs: -20.0 }).unwrap();
+    fn phrases_and_copies_are_never_dropped_however_many_levels_wait_before_them() {
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..1000 { tx.send(AudioEvent::Level { source: AudioSource::System, dbfs: -20.0 }).unwrap(); }
         let now = Instant::now();
-        let segment = AudioSegment { source: AudioSource::System, samples: vec![0.1; 6400], sample_rate: SAMPLE_RATE,
-                                     started_at: now, speech_end: now, ready_at: now, unreliable: false, early: None };
-        assert!(emit_segment(&tx, segment).unwrap_err().contains("очередь заполнена"));
+        emit_segment(&tx, AudioSegment { source: AudioSource::System, samples: vec![0.1; 6400], sample_rate: SAMPLE_RATE,
+            started_at: now, speech_end: now, ready_at: now, unreliable: false, early: None }).unwrap();
+        emit_early(&tx, EarlyCopy { id: 1, source: AudioSource::System, samples: vec![0.1; 6400], closes_at: now });
+        let events: Vec<AudioEvent> = rx.try_iter().collect();
+        assert_eq!(events.len(), 1002);
+        assert!(matches!(events[1000], AudioEvent::Segment(_)) && matches!(events[1001], AudioEvent::Early(_)));
     }
     #[test]
     fn loopback_resume_after_observed_idle_is_not_capture_overflow() {
@@ -1296,7 +1284,7 @@ mod tests {
     }
     #[test]
     fn recoverable_stream_flag_produces_warning_instead_of_error() {
-        let (tx, rx) = mpsc::sync_channel(4);
+        let (tx, rx) = mpsc::channel();
         let mut s = Segmenter::new(AudioSource::System);
         let mut last_warning = None;
         assert!(recover_discontinuity(&tx, &mut s, AudioSource::System, &mut last_warning).is_ok());
@@ -1310,7 +1298,7 @@ mod tests {
     }
     #[test]
     fn warning_coalesces_but_later_phrase_still_keeps_gap_marker() {
-        let (tx, rx) = mpsc::sync_channel(4);
+        let (tx, rx) = mpsc::channel();
         let mut s = Segmenter::new(AudioSource::Microphone);
         let mut last_warning = None;
         recover_discontinuity(&tx, &mut s, AudioSource::Microphone, &mut last_warning).unwrap();
@@ -1556,14 +1544,6 @@ mod tests {
         }
         assert_eq!(copies.len(), 2);
         assert_ne!(copies[0].id, copies[1].id);
-    }
-    #[test]
-    fn a_copy_that_does_not_fit_the_queue_is_dropped_without_an_error() {
-        let (tx, rx) = mpsc::sync_channel(1);
-        tx.send(AudioEvent::Level { source: AudioSource::System, dbfs: -20.0 }).unwrap();
-        emit_early(&tx, EarlyCopy { id: 1, source: AudioSource::System, samples: vec![0.1; 6400], closes_at: Instant::now() });
-        assert!(matches!(rx.try_recv(), Ok(AudioEvent::Level { .. })));
-        assert!(rx.try_recv().is_err());
     }
     #[test]
     fn a_forced_split_carries_no_number() {

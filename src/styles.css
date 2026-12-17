@@ -76,6 +76,7 @@ input::placeholder, textarea::placeholder { color: var(--subtle); }
 .live-source .level-track > span { background: var(--heard); }
 .listening-status, .engine-status { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; white-space: nowrap; }
 .listening-status.active { color: var(--accent-text); font-weight: 600; }
+.listening-status.trouble { color: var(--danger); }
 .status-dot { display: inline-block; width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: var(--control-line); }
 .status-dot.online, .stale-dot { background: var(--accent); }
 .button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 40px; padding: 9px 15px; border: 1px solid transparent; border-radius: 8px; font-size: 13px; font-weight: 600; line-height: 1.35; white-space: nowrap; }
@@ -277,6 +278,9 @@ input::placeholder, textarea::placeholder { color: var(--subtle); }
 .answer-bottom { flex-shrink: 0; padding: 12px 14px; border-top: 1px solid var(--line); }
 .answer-action { width: 100%; min-height: 38px; }
 .answer-action > span { margin-right: auto; }
+.answer-actions { display: flex; gap: 8px; }
+.answer-actions .answer-action { flex: 1 1 auto; width: auto; min-width: 0; }
+.answer-detailed { flex: 0 0 auto; min-height: 38px; }
 .answer-action kbd { margin-left: auto; font-family: inherit; font-size: 12px; font-weight: 400; opacity: .85; }
 .answer-footnote { margin: 9px 0 0; text-align: left; color: var(--subtle); font-size: 12px; line-height: 1.4; }
 .answer-timing { margin-bottom: 10px; color: var(--muted); font-size: 12px; }
@@ -426,11 +430,16 @@ option { color: var(--text); background: var(--surface); }
 .trash-restored-notice { color: var(--text); font-size: 12px; padding: 10px; border: 1px solid var(--control-line); border-radius: 4px; }
 .trash-empty { padding: 25px 0; text-align: center; color: var(--muted); }
 .hotkeys-help { margin-top: 20px; color: var(--muted); font-size: 12px; line-height: 1.5; }
-.hotkeys-list { display: flex; flex-wrap: wrap; gap: 8px 24px; }
-.hotkeys-list > span { display: inline-flex; align-items: baseline; gap: 8px; }
-.hotkeys-list kbd { color: var(--text); font: 11px/1.4 Consolas, monospace; }
 .hotkeys-help > p { margin: 7px 0 0; }
-.hotkeys-help .hotkey-warning { color: var(--danger); padding: 9px 10px; border: 1px solid var(--accent-text); border-radius: 4px; background: var(--accent-soft); overflow-wrap: anywhere; }
+.hotkeys-dialog { width: min(600px, calc(100vw - 40px)); }
+.hotkeys-group { margin-top: 20px; }
+.hotkeys-group h3 { margin: 0 0 8px; font-size: 13px; }
+.hotkeys-group dl { margin: 0; }
+.hotkeys-group dl > div { display: grid; grid-template-columns: minmax(150px, 220px) minmax(0, 1fr); gap: 12px; padding: 6px 0; border-top: 1px solid var(--line); font-size: 13px; line-height: 1.5; }
+.hotkeys-group dt, .hotkeys-group dd { margin: 0; }
+.hotkeys-group kbd { color: var(--text); font: 12px/1.4 Consolas, monospace; }
+.hotkeys-note { margin: 16px 0 0; color: var(--muted); font-size: 12px; }
+.hotkeys-help .hotkey-warning, .hotkeys-dialog .hotkey-warning { margin: 8px 0 0; color: var(--danger); padding: 9px 10px; border: 1px solid var(--accent-text); border-radius: 4px; background: var(--accent-soft); overflow-wrap: anywhere; }
 
 .window-appearance-panel { border-top: 1px solid var(--line); margin-top: 22px; padding-top: 18px; }
 .window-appearance-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }

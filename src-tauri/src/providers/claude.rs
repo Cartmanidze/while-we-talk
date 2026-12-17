@@ -855,8 +855,9 @@ impl Claude {
         delta: DeltaSink,
         cancel: &AtomicBool,
         closed: &AtomicBool,
+        think: bool,
     ) -> Result<Answer, String> {
-        self.request(None, SYSTEM_PROMPT, prompt, images, delta, cancel, closed, true).await
+        self.request(None, SYSTEM_PROMPT, prompt, images, delta, cancel, closed, think).await
     }
     /// A translation with its own `instructions`, by `model` or, without one, by the model for answers.
     pub async fn translate(
@@ -1766,11 +1767,11 @@ mod tests {
         }
         let never = || Arc::new(AtomicBool::new(false));
         // There is no checkbox to tick while Claude Code says it is on, so no refusal asks for one.
-        assert_eq!(providers.answer(ProviderId::Claude, "Вопрос", &[], Arc::new(|_| {}), never()).await.unwrap_err(), EXTRA_USAGE_ON);
+        assert_eq!(providers.answer(ProviderId::Claude, "Вопрос", &[], Arc::new(|_| {}), never(), true).await.unwrap_err(), EXTRA_USAGE_ON);
         assert_eq!(providers.translate(ProviderId::Claude, None, "Переводи.", "Hello", never()).await.unwrap_err(), EXTRA_USAGE_ON);
         assert_eq!(providers.compress(ProviderId::Claude, "Сожми", never()).await.unwrap_err(), EXTRA_USAGE_ON);
         let stop = AtomicBool::new(false);
-        let result = providers.claude.lock().await.answer("Вопрос", &[], Arc::new(|_| {}), &stop, &stop).await;
+        let result = providers.claude.lock().await.answer("Вопрос", &[], Arc::new(|_| {}), &stop, &stop, true).await;
         assert_eq!(result.unwrap_err(), EXTRA_USAGE_ON);
         // Without a word from Claude Code the checkbox is there, and the refusal asks for it as before.
         providers.claude.lock().await.apply_extra_usage(ExtraUsage::Unknown);
@@ -1844,7 +1845,7 @@ esac
         cli.catalog.models = fallback_models();
         cli.catalog.selected = Some("sonnet".into());
         cli.catalog.budget_confirmed = true;
-        assert_eq!(cli.answer("Вопрос", &[], Arc::new(|_| {}), &no, &no).await.unwrap().text, "Готово");
+        assert_eq!(cli.answer("Вопрос", &[], Arc::new(|_| {}), &no, &no, true).await.unwrap().text, "Готово");
         assert_eq!(cli.compress("Сожми", &no, &no).await.unwrap(), "Готово");
         let calls = std::fs::read_to_string(folder.join("calls.txt")).unwrap();
         let calls: Vec<&str> = calls.lines().collect();
@@ -1858,6 +1859,42 @@ esac
         again.apply_windows();
         assert_eq!(window(&again), Some(200_000), "окно пережило перезапуск");
         let _ = std::fs::remove_dir_all(&folder);
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fast_answer_asks_without_thinking_and_a_detailed_one_as_before() {
+        use std::os::unix::fs::PermissionsExt;
+        // Claude Code that writes the arguments of every request next to itself.
+        let script = r##"#!/bin/sh
+case " $* " in
+  *" --help "*) echo "--safe-mode --restricted --tools --strict-mcp-config --no-session-persistence --include-partial-messages" ;;
+  *" status "*) echo 'AUTH' ;;
+  *" --print "*) echo "$*" >> "$(dirname "$0")/calls.txt"; cat >/dev/null; cat <<'EOF'
+{"type":"system","subtype":"init","session_id":"s","model":"claude-sonnet-test","apiKeySource":"none","permissionMode":"dontAsk","tools":[],"mcp_servers":[],"plugins":[]}
+{"type":"result","subtype":"success","is_error":false,"num_turns":1,"session_id":"s","result":"Готово","usage":{"input_tokens":7,"output_tokens":1}}
+EOF
+  ;;
+esac
+"##.replace("AUTH", AUTH);
+        let folder = std::env::temp_dir().join(format!("claude-fast-answer-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let fake = folder.join("claude");
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let no = AtomicBool::new(false);
+        let mut cli = Claude::new(fake, folder.join("work"));
+        cli.bind_identity(parse_auth(AUTH.as_bytes()).unwrap());
+        cli.catalog.models = fallback_models();
+        cli.catalog.selected = Some("sonnet".into());
+        cli.catalog.budget_confirmed = true;
+        assert_eq!(cli.answer("Вопрос", &[], Arc::new(|_| {}), &no, &no, false).await.unwrap().text, "Готово");
+        assert_eq!(cli.answer("Вопрос", &[], Arc::new(|_| {}), &no, &no, true).await.unwrap().text, "Готово");
+        let calls = std::fs::read_to_string(folder.join("calls.txt")).unwrap();
+        let _ = std::fs::remove_dir_all(&folder);
+        let calls: Vec<&str> = calls.lines().collect();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[0].contains("\"alwaysThinkingEnabled\":false"), "быстрый — без размышления");
+        assert!(!calls[1].contains("alwaysThinkingEnabled"), "подробный — как раньше");
     }
     #[cfg(unix)]
     #[tokio::test]
@@ -1937,7 +1974,7 @@ esac
         cli.catalog.selected = Some("sonnet".into());
         cli.catalog.budget_confirmed = true;
         let result = cli
-            .answer("Вопрос", &[], Arc::new(|_| {}), &AtomicBool::new(false), &AtomicBool::new(false))
+            .answer("Вопрос", &[], Arc::new(|_| {}), &AtomicBool::new(false), &AtomicBool::new(false), true)
             .await;
         let _ = std::fs::remove_dir_all(&folder);
         assert_eq!(result.unwrap_err(), LOGIN_EXPIRED);
@@ -1978,7 +2015,8 @@ esac
                 &[],
                 Arc::new(|_| panic!("must not emit")),
                 &cancel,
-                &closed
+                &closed,
+                true
             )
             .await
             .unwrap_err()

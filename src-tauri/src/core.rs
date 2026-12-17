@@ -247,6 +247,14 @@ pub struct AppState {
     pub room_prep: RoomPrep,
     /// What the footer says about background compression: it runs, or why it stopped. None: nothing to say.
     pub compaction: Option<String>,
+    /// The last warning of listening put in `error`; a new request leaves the red bar alone while it shows this.
+    #[serde(skip)]
+    listening_warning: Option<String>,
+    /// The line under the listening button instead of «Слушаю». None: nothing troubles listening.
+    pub listening_notice: Option<crate::listening::Notice>,
+    /// What troubles listening now; the window sees only `listening_notice`.
+    #[serde(skip)]
+    pub listening_issues: crate::listening::Issues,
 }
 impl AppState {
     pub fn new(settings: Settings) -> Self {
@@ -265,8 +273,36 @@ impl AppState {
             room_language: SpeechLanguage::default(), room_translate: false,
             translation: crate::translation::TranslationView::default(),
             room_prep: RoomPrep::default(),
-            compaction: None,
+            compaction: None, listening_warning: None,
+            listening_notice: None, listening_issues: crate::listening::Issues::default(),
             context_status: "История сохраняется целиком на этом компьютере".into() }
+    }
+    /// Busy with what an answer is not: a summary, a change of room or of settings. Listening may start only when false.
+    pub fn busy_beyond_answer(&self) -> bool {
+        self.busy && !(self.answer.streaming && !self.summary_busy)
+    }
+    /// Shows a warning of listening in the red bar. A new request leaves it there.
+    pub fn warn_listening(&mut self, message: String) {
+        self.listening_warning = Some(message.clone());
+        self.error = Some(message);
+    }
+    /// Before a new request (an answer, a summary, a connection refresh): clears the red bar
+    /// unless it shows a warning of listening.
+    pub fn clear_error_for_request(&mut self) {
+        if self.error != self.listening_warning { self.error = None; }
+    }
+    /// The trouble behind `message` has passed: the red bar is cleared if it still shows this very message.
+    pub fn withdraw_listening_warning(&mut self, message: &str) {
+        if self.error.as_deref() == Some(message) { self.error = None; }
+        if self.listening_warning.as_deref() == Some(message) { self.listening_warning = None; }
+    }
+    /// Listening has ended: no levels, device lines or troubles, and `status` under the button.
+    /// `bar`, why listening stopped or what it left unsaved, is a warning of listening: a new request leaves it in the red bar.
+    pub fn listening_ended(&mut self, status: String, bar: Option<String>) {
+        self.listening = false; self.levels = Levels::default(); self.microphone_status = None; self.system_output_status = None;
+        self.listening_issues = crate::listening::Issues::default(); self.listening_notice = None;
+        self.audio_status = status;
+        if let Some(bar) = bar { self.warn_listening(bar); }
     }
     /// Recognition has started. `processor_notice` explains why it runs without the graphics card.
     pub fn recognition_ready(&mut self, model: &str, processor_notice: Option<String>) {
@@ -411,6 +447,17 @@ fn normalize(text: &str) -> String {
 mod tests {
     use super::*;
     use std::time::Duration;
+    #[test]
+    fn only_an_answer_lets_listening_start_while_the_app_is_busy() {
+        let mut state = AppState::new(Settings::defaults(Path::new("C:/test")));
+        assert!(!state.busy_beyond_answer());
+        state.busy = true;
+        assert!(state.busy_beyond_answer(), "a change of room or of settings");
+        state.answer.streaming = true;
+        assert!(!state.busy_beyond_answer(), "an answer");
+        state.summary_busy = true;
+        assert!(state.busy_beyond_answer(), "a summary");
+    }
     #[test]
     fn transcript_is_local_and_follow_up_keeps_topic() {
         let mut c = Conversation::default();
@@ -561,6 +608,41 @@ mod tests {
         let mut settings = Settings::defaults(Path::new("C:/test"));
         for value in [0, 29, 101, 255] { settings.window_opacity = value; assert!(settings.validate().is_err()); }
         for value in [30, 75, 100] { settings.window_opacity = value; assert!(settings.validate().is_ok()); }
+    }
+    #[test]
+    fn a_new_request_keeps_a_listening_warning_and_clears_other_errors() {
+        let mut state = AppState::new(Settings::defaults(Path::new("C:/test")));
+        state.error = Some("Запрос не завершён".into());
+        state.clear_error_for_request();
+        assert_eq!(state.error, None);
+        state.warn_listening("Распознавание не успевает: часть речи пропущена".into());
+        state.clear_error_for_request();
+        assert_eq!(state.error.as_deref(), Some("Распознавание не успевает: часть речи пропущена"));
+        state.error = Some("Подключи ChatGPT и подтверди лимит подписки".into());
+        state.clear_error_for_request();
+        assert_eq!(state.error, None, "another message took the bar");
+        assert!(serde_json::to_value(&state).unwrap().get("listeningWarning").is_none());
+    }
+    #[test]
+    fn a_save_that_works_again_takes_back_only_its_own_warning() {
+        let mut state = AppState::new(Settings::defaults(Path::new("C:/test")));
+        let warning = "Не удалось сохранить комнату: Диск заполнен. Запись продолжается, сохраню вместе со следующей фразой.";
+        state.warn_listening(warning.into());
+        state.withdraw_listening_warning(warning);
+        assert_eq!(state.error, None);
+        state.warn_listening(warning.into());
+        state.warn_listening("Распознавание не успевает: часть речи пропущена".into());
+        state.withdraw_listening_warning(warning);
+        assert_eq!(state.error.as_deref(), Some("Распознавание не успевает: часть речи пропущена"), "the bar shows another message");
+    }
+    #[test]
+    fn why_listening_stopped_stays_in_the_red_bar_through_the_next_request() {
+        let mut state = AppState::new(Settings::defaults(Path::new("C:/test")));
+        state.listening = true;
+        state.listening_ended("Расшифровка прервалась".into(), Some("Whisper не запускается: нет памяти. Слушание остановлено.".into()));
+        assert_eq!((state.listening, state.audio_status.as_str()), (false, "Расшифровка прервалась"));
+        state.clear_error_for_request();
+        assert_eq!(state.error.as_deref(), Some("Whisper не запускается: нет памяти. Слушание остановлено."));
     }
     #[test]
     fn recognition_without_the_graphics_card_says_so_until_the_folder_is_fixed() {

@@ -8,8 +8,13 @@ pub const PREP_TOO_LARGE: &str = "Подготовка комнаты не по�
 /// The last entries the button always leaves word for word.
 pub const KEEP_LAST: usize = 8;
 /// The question may come from anyone: the person on the call, a screenshot, a note or the user.
-const ANSWER_TASK: &str = "Задача: ответь на последний вопрос или просьбу в разговоре, от кого бы они ни были: \
-    от собеседника, на снимке экрана, в заметке или в микрофоне. Учитывай весь доступный контекст. \
+/// It may stretch over several lines or come with others, so the model gathers every open one, not the last line alone;
+/// with nothing new since its last answer the person wants the same questions answered again.
+const ANSWER_TASK: &str = "Задача: пойми по последним репликам, на что сейчас нужно ответить, и ответь. \
+    Вопрос может растянуться на несколько реплик, а вопросов может быть несколько подряд: собери вместе все вопросы и просьбы \
+    из последних реплик, на которые ещё не ответили ни ты, ни сам пользователь в микрофон. Они могут быть от кого угодно: \
+    от собеседника, на снимке экрана, в заметке или в микрофоне. Если после твоего прошлого ответа новых вопросов и просьб нет, \
+    тебя просят ответить на те же ещё раз. Учитывай весь доступный контекст. \
     Пиши по-русски, если указания комнаты не требуют другого языка. Разрешай ссылки вроде «это» по предыдущим сообщениям. \
     Учитывай предупреждения о неполной записи. Если вопрос или нужные факты неясны, попроси уточнение; не выдумывай недостающие сведения.";
 /// What the headings of the history say: the names are those of the window.
@@ -557,6 +562,18 @@ pub fn answer_prompt(
     task_prompt(entries, memory, through, budget, ANSWER_TASK, prep, true)
 }
 
+/// The line that makes a fast answer short enough to say aloud. The room's own instructions still win.
+pub const BRIEF_ANSWER: &str = "Если в указаниях комнаты не сказано иначе, отвечай коротко: 2–5 предложений разговорным языком, без заголовков, списков и таблиц, чтобы ответ можно было сразу сказать вслух.";
+/// The line of a detailed answer: «Подробно» right after a fast answer to the same questions must go further than it.
+pub const DEEPER_ANSWER: &str = "Если на эти вопросы ты уже отвечал, раскрой глубже то, что в прошлом ответе сказано коротко, и не повторяй его слово в слово.";
+
+/// What follows the task on the first line of an answer: the line of its kind (brief for a fast answer,
+/// deeper for a detailed one), then the note about screenshots.
+pub fn answer_note(detailed: bool, screenshots: &str) -> String {
+    let kind = if detailed { DEEPER_ANSWER } else { BRIEF_ANSWER };
+    if screenshots.is_empty() { kind.to_owned() } else { format!("{kind} {screenshots}") }
+}
+
 /// Adds `note` to the task of a prompt, before the materials of the conversation.
 pub fn with_task_note(prompt: &str, note: &str) -> String {
     if note.is_empty() { return prompt.to_owned(); }
@@ -589,6 +606,42 @@ mod tests {
             at: "2026-11-16".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_fast_answer_asks_for_brevity_right_after_the_task_and_a_detailed_one_does_not() {
+        assert_eq!(answer_note(false, ""), BRIEF_ANSWER);
+        assert_eq!(answer_note(false, "К запросу приложены снимки экрана."), format!("{BRIEF_ANSWER} К запросу приложены снимки экрана."));
+        assert!(!answer_note(true, "К запросу приложены снимки экрана.").contains(BRIEF_ANSWER));
+        assert!(!answer_note(true, "").contains(BRIEF_ANSWER));
+        let prompt = answer_prompt(&[entry(1, "Что такое SSR?")], "", 0, 5000, &RoomPrep::default()).unwrap();
+        let noted = with_task_note(&prompt, &answer_note(false, ""));
+        let first = noted.lines().next().unwrap();
+        assert!(first.starts_with("Задача:") && first.ends_with(BRIEF_ANSWER), "{first}");
+    }
+
+    /// A question may stretch over several lines or come with others: the task takes them all, not the last line alone.
+    #[test]
+    fn an_answer_gathers_the_open_questions_of_the_last_lines() {
+        let prompt = answer_prompt(&[entry(1, "Как бы вы сделали очередь?"), entry(2, "И что будет при сбое?")], "", 0, 5000, &RoomPrep::default()).unwrap();
+        let task = prompt.lines().next().unwrap();
+        assert!(!task.contains("ответь на последний вопрос"), "{task}");
+        assert!(task.contains("собери вместе все вопросы и просьбы из последних реплик"), "{task}");
+    }
+
+    /// «Подробно» right after a fast answer: the last line of the history is that answer, and nothing new was asked.
+    #[test]
+    fn an_answer_with_nothing_new_since_the_last_one_answers_the_same_questions_again() {
+        let prompt = answer_prompt(&[entry(1, "Как это проверить?")], "", 0, 5000, &RoomPrep::default()).unwrap();
+        let task = prompt.lines().next().unwrap();
+        assert!(task.contains("новых вопросов и просьб нет, тебя просят ответить на те же ещё раз"), "{task}");
+    }
+
+    #[test]
+    fn a_detailed_answer_goes_deeper_than_an_earlier_answer_to_the_same_questions() {
+        assert_eq!(answer_note(true, ""), DEEPER_ANSWER);
+        assert_eq!(answer_note(true, "К запросу приложены снимки экрана."), format!("{DEEPER_ANSWER} К запросу приложены снимки экрана."));
+        assert!(!answer_note(false, "").contains(DEEPER_ANSWER));
     }
 
     #[test]
@@ -731,7 +784,7 @@ mod tests {
     fn an_empty_preparation_leaves_only_the_new_language_rule() {
         let entries = [entry(1, "Вопрос")];
         let plain = answer_prompt(&entries, "", 0, 5000, &RoomPrep::default()).unwrap();
-        assert!(plain.starts_with("Задача: ответь на последний вопрос") && plain.contains("Пиши по-русски, если указания комнаты не требуют другого языка."));
+        assert!(plain.starts_with("Задача: пойми по последним репликам") && plain.contains("Пиши по-русски, если указания комнаты не требуют другого языка."));
         assert!(!plain.contains("ответь по-русски"));
         for absent in ["Подготовка комнаты", "Цель комнаты", "Как отвечать", "КОНТЕКСТ КОМНАТЫ"] { assert!(!plain.contains(absent), "{absent}"); }
         let spaces = RoomPrep { goal: " ".into(), context: "\n".into(), answer_style: "\t".into() };
@@ -794,7 +847,7 @@ mod tests {
     fn the_answer_explains_the_sources_and_answers_whoever_asked() {
         let prompt = answer_prompt(&[entry(1, "Раньше"), entry(2, "Вопрос")], "Память", 1, 5000, &RoomPrep::default()).unwrap();
         let task = prompt.lines().next().unwrap();
-        assert!(task.contains("последний вопрос или просьбу в разговоре, от кого бы они ни были: от собеседника, на снимке экрана, в заметке или в микрофоне"), "{task}");
+        assert!(task.contains("Они могут быть от кого угодно: от собеседника, на снимке экрана, в заметке или в микрофоне"), "{task}");
         assert!(!task.contains("просьбу пользователя"));
         assert!(prompt.contains("\nИсточники реплик: «Микрофон» — сам пользователь; «Звук компьютера» — собеседники"), "{prompt}");
         assert!(prompt.contains("\nСжатая память покрывает первые 1 реплик; дальше дословно идут все остальные, начиная с #1.\n"));

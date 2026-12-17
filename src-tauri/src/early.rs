@@ -2,13 +2,23 @@
 //! No Whisper and no window here: `start_listening` supplies both.
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use crate::audio::{AudioSegment, AudioSource, EarlyCopy};
 use crate::core::SpeechLanguage;
 use crate::transcription::Transcription;
 
-/// Closed phrases that may wait for the recogniser. One more stops listening, as before.
-pub const WAITING_PHRASES: usize = 6;
+/// Sound that may wait for the recogniser. Beyond it the oldest waiting phrase is dropped.
+pub const MAX_WAITING_SOUND: Duration = Duration::from_secs(300);
+
+/// Closed phrases and their sound. The early copy is never counted.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Amount { pub phrases: usize, pub sound: Duration }
+
+/// The length of a phrase: samples × 10⁹ / sample_rate nanoseconds, counted in integers.
+pub fn length(phrase: &AudioSegment) -> Duration {
+    let nanos = phrase.samples.len() as u128 * 1_000_000_000 / u128::from(phrase.sample_rate.max(1));
+    Duration::from_nanos(nanos as u64)
+}
 
 /// One piece of work for the recogniser.
 pub enum Job {
@@ -24,16 +34,51 @@ pub struct Work {
     phrases: VecDeque<AudioSegment>,
     early: Option<EarlyCopy>,
     closed: bool,
+    /// The next phrase of the microphone / of the computer's sound to come takes the mark.
+    mark_microphone: bool,
+    mark_system: bool,
 }
 
 impl Work {
-    /// A closed phrase joins the queue. Err gives it back when `WAITING_PHRASES` already wait.
+    fn pending(&mut self, source: AudioSource) -> &mut bool {
+        match source { AudioSource::Microphone => &mut self.mark_microphone, AudioSource::System => &mut self.mark_system }
+    }
+    /// A closed phrase joins the queue and takes the mark that waits for its source.
+    /// While more than `MAX_WAITING_SOUND` waits, the oldest phrase is dropped, never the one just pushed,
+    /// and the next phrase of its source gets the mark (`mark_next`). Some: what was dropped.
     /// An early copy of this very phrase that still waits is dropped: its text can no longer come in time.
-    pub fn push_phrase(&mut self, phrase: AudioSegment) -> Result<(), AudioSegment> {
-        if self.phrases.len() >= WAITING_PHRASES { return Err(phrase); }
+    pub fn push_phrase(&mut self, mut phrase: AudioSegment) -> Option<Amount> {
         if self.early.as_ref().is_some_and(|copy| Some(copy.id) == phrase.early) { self.early = None; }
+        if std::mem::take(self.pending(phrase.source)) { phrase.unreliable = true; }
         self.phrases.push_back(phrase);
-        Ok(())
+        let mut dropped = Amount::default();
+        while self.phrases.len() > 1 && self.waiting().sound > MAX_WAITING_SOUND {
+            let Some(oldest) = self.phrases.pop_front() else { break };
+            dropped.phrases += 1;
+            dropped.sound += length(&oldest);
+            self.mark_next(oldest.source);
+        }
+        (dropped.phrases > 0).then_some(dropped)
+    }
+    /// What waits now.
+    pub fn waiting(&self) -> Amount {
+        Amount { phrases: self.phrases.len(), sound: self.phrases.iter().map(length).sum() }
+    }
+    /// The first waiting phrase of `source` gets the mark; with none waiting, the next one to come.
+    pub fn mark_next(&mut self, source: AudioSource) {
+        match self.phrases.iter_mut().find(|phrase| phrase.source == source) {
+            Some(phrase) => phrase.unreliable = true,
+            None => *self.pending(source) = true,
+        }
+    }
+    /// The next phrase of `source` to come gets the mark; the ones already waiting do not.
+    pub fn mark_arriving(&mut self, source: AudioSource) { *self.pending(source) = true; }
+    /// Removes every waiting phrase and the early copy. What was removed.
+    pub fn drain(&mut self) -> Amount {
+        let removed = self.waiting();
+        self.phrases.clear();
+        self.early = None;
+        removed
     }
     /// The newest early copy replaces the one that waits. Never fails.
     pub fn offer_early(&mut self, copy: EarlyCopy) {
@@ -62,10 +107,19 @@ pub struct WorkQueue {
 }
 
 impl WorkQueue {
-    pub fn push_phrase(&self, phrase: AudioSegment) -> Result<(), AudioSegment> {
-        let pushed = self.work.lock().unwrap().push_phrase(phrase);
+    pub fn push_phrase(&self, phrase: AudioSegment) -> Option<Amount> {
+        let dropped = self.work.lock().unwrap().push_phrase(phrase);
         self.wake.notify_one();
-        pushed
+        dropped
+    }
+    pub fn waiting(&self) -> Amount { self.work.lock().unwrap().waiting() }
+    pub fn mark_next(&self, source: AudioSource) { self.work.lock().unwrap().mark_next(source); }
+    pub fn mark_arriving(&self, source: AudioSource) { self.work.lock().unwrap().mark_arriving(source); }
+    /// Wakes the recogniser: once the queue is closed, `next` gives None.
+    pub fn drain(&self) -> Amount {
+        let removed = self.work.lock().unwrap().drain();
+        self.wake.notify_all();
+        removed
     }
     pub fn offer_early(&self, copy: EarlyCopy) {
         self.work.lock().unwrap().offer_early(copy);
@@ -158,9 +212,9 @@ mod tests {
     #[test]
     fn closed_phrases_go_first_and_in_the_order_they_came() {
         let (mut work, now) = (Work::default(), Instant::now());
-        work.push_phrase(phrase(AudioSource::System, None)).unwrap();
+        work.push_phrase(phrase(AudioSource::System, None));
         work.offer_early(copy(7, now + Duration::from_millis(400)));
-        work.push_phrase(phrase(AudioSource::Microphone, Some(3))).unwrap();
+        work.push_phrase(phrase(AudioSource::Microphone, Some(3)));
         assert_eq!(kind(work.take(now)), Some(("phrase", None)));
         assert_eq!(kind(work.take(now)), Some(("phrase", Some(3))));
         assert_eq!(kind(work.take(now)), Some(("early", Some(7))));
@@ -186,27 +240,79 @@ mod tests {
     fn a_closed_phrase_drops_only_its_own_waiting_copy() {
         let (mut work, now) = (Work::default(), Instant::now());
         work.offer_early(copy(7, now + Duration::from_millis(400)));
-        work.push_phrase(phrase(AudioSource::System, Some(7))).unwrap();
+        work.push_phrase(phrase(AudioSource::System, Some(7)));
         assert_eq!(kind(work.take(now)), Some(("phrase", Some(7))));
         assert_eq!(kind(work.take(now)), None);
         work.offer_early(copy(8, now + Duration::from_millis(400)));
-        work.push_phrase(phrase(AudioSource::Microphone, None)).unwrap();
+        work.push_phrase(phrase(AudioSource::Microphone, None));
         assert_eq!(kind(work.take(now)), Some(("phrase", None)));
         assert_eq!(kind(work.take(now)), Some(("early", Some(8))));
     }
+    /// Takes every waiting phrase: whether each has the mark.
+    fn marks(work: &mut Work) -> Vec<bool> {
+        std::iter::from_fn(|| match work.take(Instant::now()) { Some(Job::Phrase(phrase)) => Some(phrase.unreliable), _ => None }).collect()
+    }
+    fn long(source: AudioSource) -> AudioSegment { AudioSegment { samples: vec![0.1; 20 * crate::audio::SAMPLE_RATE as usize], ..phrase(source, None) } }
+
     #[test]
-    fn the_seventh_waiting_phrase_is_refused_and_copies_do_not_count() {
+    fn the_seventh_waiting_phrase_is_kept_and_copies_do_not_count() {
         let (mut work, now) = (Work::default(), Instant::now());
         work.offer_early(copy(1, now + Duration::from_millis(400)));
-        for _ in 0..WAITING_PHRASES { work.push_phrase(phrase(AudioSource::System, None)).unwrap(); }
-        assert!(work.push_phrase(phrase(AudioSource::System, None)).is_err());
-        assert_eq!(kind(work.take(now)), Some(("phrase", None)));
-        work.push_phrase(phrase(AudioSource::System, None)).unwrap();
+        for _ in 0..7 { assert_eq!(work.push_phrase(phrase(AudioSource::System, None)), None); }
+        assert_eq!(work.waiting(), Amount { phrases: 7, sound: Duration::from_millis(2800) });
+        for _ in 0..7 { assert_eq!(kind(work.take(now)), Some(("phrase", None))); }
+        assert_eq!(kind(work.take(now)), Some(("early", Some(1))));
+        assert_eq!(work.waiting(), Amount::default());
+    }
+    #[test]
+    fn beyond_five_minutes_the_oldest_phrase_goes_and_the_next_of_its_own_source_is_marked() {
+        let mut work = Work::default();
+        work.push_phrase(long(AudioSource::Microphone));
+        for _ in 0..14 { assert_eq!(work.push_phrase(long(AudioSource::System)), None, "five minutes still fit"); }
+        assert_eq!(work.push_phrase(long(AudioSource::System)), Some(Amount { phrases: 1, sound: Duration::from_secs(20) }));
+        assert_eq!(work.waiting(), Amount { phrases: 15, sound: Duration::from_secs(300) });
+        assert_eq!(marks(&mut work), [false; 15], "no phrase of the microphone waits: the mark waits for the next one");
+        work.push_phrase(phrase(AudioSource::System, None));
+        work.push_phrase(phrase(AudioSource::Microphone, None));
+        work.push_phrase(phrase(AudioSource::Microphone, None));
+        assert_eq!(marks(&mut work), [false, true, false]);
+    }
+    #[test]
+    fn a_mark_goes_to_the_first_waiting_phrase_of_its_source_or_else_to_the_next_to_come() {
+        let mut work = Work::default();
+        work.push_phrase(phrase(AudioSource::Microphone, None));
+        work.push_phrase(phrase(AudioSource::System, None));
+        work.push_phrase(phrase(AudioSource::System, None));
+        work.mark_next(AudioSource::System);
+        assert_eq!(marks(&mut work), [false, true, false]);
+        work.mark_next(AudioSource::Microphone);
+        work.push_phrase(phrase(AudioSource::System, None));
+        work.push_phrase(phrase(AudioSource::Microphone, None));
+        work.push_phrase(phrase(AudioSource::Microphone, None));
+        assert_eq!(marks(&mut work), [false, true, false]);
+    }
+    #[test]
+    fn a_mark_for_an_arriving_phrase_passes_over_the_waiting_ones() {
+        let mut work = Work::default();
+        work.push_phrase(phrase(AudioSource::System, None));
+        work.mark_arriving(AudioSource::System);
+        work.push_phrase(phrase(AudioSource::System, None));
+        assert_eq!(marks(&mut work), [false, true]);
+    }
+    #[test]
+    fn draining_says_what_was_removed_and_ends_the_recogniser() {
+        let (queue, now) = (WorkQueue::default(), Instant::now());
+        queue.push_phrase(phrase(AudioSource::System, None));
+        queue.push_phrase(phrase(AudioSource::Microphone, None));
+        queue.offer_early(copy(1, now + Duration::from_millis(400)));
+        queue.close();
+        assert_eq!(queue.drain(), Amount { phrases: 2, sound: Duration::from_millis(800) });
+        assert!(queue.next().is_none());
     }
     #[test]
     fn after_closing_the_phrases_still_come_out_and_the_copy_does_not() {
         let (mut work, now) = (Work::default(), Instant::now());
-        work.push_phrase(phrase(AudioSource::System, None)).unwrap();
+        work.push_phrase(phrase(AudioSource::System, None));
         work.offer_early(copy(1, now + Duration::from_millis(400)));
         work.close();
         assert!(!work.finished());
@@ -219,7 +325,7 @@ mod tests {
         let queue = std::sync::Arc::new(WorkQueue::default());
         let worker = { let queue = queue.clone(); std::thread::spawn(move || (kind(queue.next()), kind(queue.next()))) };
         std::thread::sleep(Duration::from_millis(50));
-        queue.push_phrase(phrase(AudioSource::System, None)).unwrap();
+        queue.push_phrase(phrase(AudioSource::System, None));
         queue.close();
         assert_eq!(worker.join().unwrap(), (Some(("phrase", None)), None));
     }

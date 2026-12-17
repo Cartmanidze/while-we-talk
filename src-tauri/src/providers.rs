@@ -185,6 +185,7 @@ impl Providers {
         images: &[String],
         on_delta: DeltaSink,
         cancel: Arc<AtomicBool>,
+        think: bool,
     ) -> Result<Answer, String> {
         self.ensure_open()?;
         check_cancel(&cancel, &self.closed)?;
@@ -210,7 +211,7 @@ impl Providers {
                     return Err(refusal.into());
                 }
                 validate_prompt(prompt, selected_window(&client.catalog))?;
-                client.answer(prompt, images, on_delta, &cancel, &self.closed).await
+                client.answer(prompt, images, on_delta, &cancel, &self.closed, think).await
             }
         }
     }
@@ -779,7 +780,7 @@ mod tests {
     async fn antigravity_refuses_screenshots_before_starting() {
         let providers = Providers::new(PathBuf::new(), PathBuf::from("missing-test-cli"), PathBuf::new(), PathBuf::new()).unwrap();
         let error = providers
-            .answer(ProviderId::Antigravity, "Вопрос", &["AAAA".into()], Arc::new(|_| {}), Arc::new(AtomicBool::new(false)))
+            .answer(ProviderId::Antigravity, "Вопрос", &["AAAA".into()], Arc::new(|_| {}), Arc::new(AtomicBool::new(false)), true)
             .await
             .unwrap_err();
         assert!(error.contains("изображения"), "{error}");

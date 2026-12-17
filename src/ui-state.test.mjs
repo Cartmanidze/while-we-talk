@@ -19,6 +19,12 @@ test('subscription answer needs confirmed budget and an actual catalog selection
   s.providers.chatgpt.selectedModel = 'removed';
   assert.equal(ui.canRequestAnswer(s), false);
 });
+test('listening may start while an answer streams but not during a summary or a change', () => {
+  const s = (more) => ({ ...state(), ...more });
+  assert.equal(ui.canStartListening(s({ busy: true, answer: { text: '', streaming: true } })), true);
+  assert.equal(ui.canStartListening(s({ busy: true, summaryBusy: true, answer: { text: '', streaming: false } })), false);
+  assert.equal(ui.canStartListening(s({ busy: true, answer: { text: '', streaming: false } })), false);
+});
 test('listening stays local and does not require a connected model', () => {
   const s = state();
   s.providers.chatgpt.connected = false;
@@ -127,4 +133,14 @@ test('summary needs a room, saved history, a provider and stopped capture', () =
   s.listening = false;
   s.historyTotal = 0;
   assert.equal(ui.canSummarizeRoom(s), false);
+});
+test('the line under the button shows what troubles listening instead of «Слушаю»', () => {
+  const s = (more) => ({ ...state(), listeningNotice: null, ...more });
+  assert.deepEqual(ui.soundStatus(s({ listening: true })), { text: 'Слушаю', trouble: false });
+  assert.deepEqual(ui.soundStatus(s({ listening: true, listeningNotice: { text: 'Перезапускаю Whisper…', trouble: true } })), { text: 'Перезапускаю Whisper…', trouble: true });
+  assert.deepEqual(ui.soundStatus(s({ listening: true, listeningNotice: { text: 'Дорасшифровываю: ждут 3 фразы', trouble: false } })), { text: 'Дорасшифровываю: ждут 3 фразы', trouble: false });
+  assert.equal(ui.soundStatus(s({ audioReady: false, audioStatus: 'Не удалось запустить распознавание' })).text, 'Не удалось включить распознавание');
+  assert.equal(ui.soundStatus(s({ audioReady: false, audioStatus: 'Перезапуск Whisper…' })).text, 'Подготовка звука…');
+  assert.equal(ui.soundStatus(s({ listeningNotice: { text: 'Перезапускаю Whisper…', trouble: true } })).text, 'Можно начинать');
+  assert.equal(ui.soundStatus(s({ settings: { ...state().settings, micEnabled: false } })).text, 'Выбери источник звука');
 });

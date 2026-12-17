@@ -76,7 +76,7 @@ pub(super) fn capture_device(
     source: AudioSource,
     id: &str,
     early_copies: bool,
-    tx: &SyncSender<AudioEvent>,
+    tx: &Sender<AudioEvent>,
     ready: &mpsc::Sender<Result<(), String>>,
     stop: &AtomicBool,
 ) -> Result<(), String> {
@@ -176,7 +176,7 @@ pub(super) fn capture_device(
                 emit_early(tx, copy);
             }
             if last_level.elapsed() >= Duration::from_millis(100) {
-                let _ = tx.try_send(AudioEvent::Level {
+                let _ = tx.send(AudioEvent::Level {
                     source,
                     dbfs: level,
                 });

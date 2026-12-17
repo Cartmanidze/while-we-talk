@@ -120,6 +120,8 @@ export interface AppState {
   /** What the footer says about background compression: it runs, or why it stopped. null: nothing to say. */
   compaction: string | null;
   listening: boolean;
+  /** What troubles listening now, shown instead of «Слушаю». `trouble`: in the colour of errors. */
+  listeningNotice: { text: string; trouble: boolean } | null;
   audioReady: boolean;
   audioStatus: string;
   busy: boolean;
@@ -157,7 +159,7 @@ export const emptyState: AppState = {
   roomLanguage: 'ru', roomTranslate: false, translation: { working: false, stopped: null, missed: 0, missedRunning: false },
   roomPrep: { goal: '', context: '', answerStyle: '' },
   summaryBusy: false, historyTotal: 0, historyLimit: 200, contextStatus: '', compaction: null,
-  listening: false, audioReady: false, audioStatus: 'Готовлю распознавание речи…', busy: false,
+  listening: false, listeningNotice: null, audioReady: false, audioStatus: 'Готовлю распознавание речи…', busy: false,
   providers: { chatgpt: emptyProvider(), antigravity: emptyProvider(), claude: emptyProvider() },
   settings: { micEnabled: true, systemEnabled: true, micDeviceId: null, systemDeviceId: null, provider: 'chatgpt', antigravityPath: '', hideFromCapture: true, windowOpacity: 100 },
   devices: { microphones: [], system: [], defaultMicrophoneId: null, defaultSystemId: null },

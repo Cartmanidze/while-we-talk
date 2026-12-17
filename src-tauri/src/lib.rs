@@ -12,10 +12,12 @@ mod translation;
 mod blocks;
 mod compaction;
 mod early;
+mod journal;
+mod listening;
 
 use crate::core::*;
 use providers::{Catalog, ProviderEvent, ProviderId, Providers};
-use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::Instant};
+use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant}};
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use transcription::Transcriber;
@@ -127,7 +129,7 @@ impl Backend {
         let state = Self::provider_ui(&mut view, provider);
         if state.loading { return Err("Подключение уже обновляется".into()); }
         state.loading = true; state.status = "Проверяю подключение…".into();
-        view.error = None;
+        view.clear_error_for_request();
         Ok(())
     }
     fn apply_catalog(&self, provider: ProviderId, catalog: Catalog) {
@@ -200,24 +202,31 @@ impl Backend {
         let generation = self.audio_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let this = self.clone();
         let worker = std::thread::spawn(move || {
-            let prepared = (|| -> Result<(Transcriber, String), String> {
+            let prepared = (|| -> Result<(Transcriber, transcription::WarmupResult), String> {
                 let devices = audio::enumerate_devices()?;
                 // The saved choice stays empty while the user has not picked a device: an
                 // empty choice follows the system, a stored one would freeze it.
-                let settings = { let mut view = this.view.lock().unwrap(); view.devices = devices.into(); view.settings.clone() };
+                this.view.lock().unwrap().devices = devices.into();
                 this.emit(&app);
-                let mut engine = Transcriber::new(Path::new(&settings.python_path), &this.worker_path, Path::new(&settings.cuda_lib_path), &settings.whisper_model)?;
-                let model = engine.warmup()?.model;
-                Ok((engine, model))
+                this.launch_whisper()
             })();
+            match &prepared {
+                Ok((engine, warmup)) => journal::write(journal::Part::Whisper, "готов", &[
+                    ("модель", warmup.model.clone()),
+                    ("устройство", if engine.on_graphics_card() { "видеокарта" } else { "процессор" }.to_string()),
+                    ("загрузка", format!("{:.2}с", warmup.load_seconds)),
+                    ("прогрев", format!("{:.2}с", warmup.warmup_seconds)),
+                ]),
+                Err(error) => journal::write(journal::Part::Whisper, "не запустился", &[("причина", error.clone())]),
+            }
             if generation != this.audio_generation.load(Ordering::Acquire) || this.closing.load(Ordering::Acquire) {
                 this.audio_initializing.store(false, Ordering::Release); return;
             }
             match prepared {
-                Ok((engine, model)) => {
+                Ok((engine, warmup)) => {
                     let notice = engine.notice().map(str::to_owned);
                     *this.transcriber.lock().unwrap() = Some(engine);
-                    this.view.lock().unwrap().recognition_ready(&model, notice);
+                    this.view.lock().unwrap().recognition_ready(&warmup.model, notice);
                 }
                 Err(error) => {
                     let mut view = this.view.lock().unwrap();
@@ -253,6 +262,50 @@ impl Backend {
         if let Some(cancel) = self.capture_cancel.lock().unwrap().as_ref() { cancel.store(true, Ordering::Release); }
         if let Some(stop) = self.capture_stop.lock().unwrap().as_ref() { stop.request_stop(); }
     }
+    /// The window is closing or the app is quitting.
+    fn closes(&self) -> bool { self.closing.load(Ordering::Acquire) || self.close_requested.load(Ordering::Acquire) }
+    /// Starts Whisper with the current settings, as `prepare_audio` did: the worker and what its warm-up said.
+    fn launch_whisper(&self) -> Result<(Transcriber, transcription::WarmupResult), String> {
+        let settings = self.view.lock().unwrap().settings.clone();
+        let mut engine = Transcriber::new(Path::new(&settings.python_path), &self.worker_path, Path::new(&settings.cuda_lib_path), &settings.whisper_model)?;
+        let warmup = engine.warmup()?;
+        Ok((engine, warmup))
+    }
+    /// Changes what troubles listening, puts the notice into the view and sends the view if the notice changed.
+    /// Nothing troubles a listening that has ended: a change that comes after its end is dropped.
+    fn change_issues(&self, app: &tauri::AppHandle, change: impl FnOnce(&mut listening::Issues)) {
+        let changed = {
+            let mut view = self.view.lock().unwrap();
+            if !view.listening { return; }
+            change(&mut view.listening_issues);
+            let notice = view.listening_issues.notice();
+            let changed = notice != view.listening_notice;
+            view.listening_notice = notice;
+            changed
+        };
+        if changed { self.emit(app); }
+    }
+    /// The phrases waiting for Whisper into the notice: reads the queue under the view lock. Writes the start and the end of a lag.
+    fn track_waiting(&self, app: &tauri::AppHandle, queue: &early::WorkQueue) {
+        let mut lag = None;
+        // The listening thread and the recogniser both count: under the view lock the later count is the one that stays.
+        self.change_issues(app, |issues| {
+            let waiting = queue.waiting();
+            lag = issues.waiting(waiting.phrases).map(|started| (started, waiting));
+        });
+        match lag {
+            Some((true, waiting)) => journal::write(journal::Part::Listening, "отставание",
+                &[("ждут", waiting.phrases.to_string()), ("звук", journal::sound(waiting.sound))]),
+            Some((false, _)) => journal::write(journal::Part::Listening, "отставание прошло", &[]),
+            None => {}
+        }
+    }
+    /// A warning of listening: the red bar, `[слушание] предупреждение текст=…`, emit.
+    fn warn_listening(&self, app: &tauri::AppHandle, message: String) {
+        journal::write(journal::Part::Listening, "предупреждение", &[("текст", message.clone())]);
+        self.view.lock().unwrap().warn_listening(message);
+        self.emit(app);
+    }
     fn shutdown(&self) {
         self.closing.store(true, Ordering::Release);
         self.audio_generation.fetch_add(1, Ordering::AcqRel);
@@ -264,6 +317,63 @@ impl Backend {
         self.transcriber.lock().unwrap().take();
         let clients = self.clients();
         tauri::async_runtime::block_on(clients.shutdown());
+    }
+}
+
+/// The worker of `Backend` for `listening::Decoder`.
+struct LiveWhisper { this: Arc<Backend>, app: tauri::AppHandle }
+
+/// Why Whisper does not start while the window closes.
+const CLOSING_APP: &str = "Приложение закрывается";
+
+impl listening::Whisper for LiveWhisper {
+    fn transcribe(&mut self, samples: &[f32], hint: &str, language: SpeechLanguage) -> Result<transcription::Transcription, String> {
+        self.this.transcriber.lock().unwrap().as_mut()
+            .ok_or_else(|| "Распознавание закрыто".to_string())
+            .and_then(|engine| engine.transcribe(samples, hint, language))
+    }
+    fn on_graphics_card(&self) -> bool {
+        self.this.transcriber.lock().unwrap().as_ref().is_some_and(Transcriber::on_graphics_card)
+    }
+    /// `audio_ready` stays true and `audio_initializing` untouched: otherwise `update_settings` would start a second Whisper.
+    fn restart(&mut self) -> Result<(), String> {
+        let this = &self.this;
+        if this.closes() { return Err(CLOSING_APP.into()); }
+        this.change_issues(&self.app, |issues| issues.whisper = true);
+        // Closing a worker waits for its process to end: it leaves the lock first.
+        let broken = this.transcriber.lock().unwrap().take();
+        drop(broken);
+        let (engine, warmup) = this.launch_whisper()?;
+        let device = if engine.on_graphics_card() { "видеокарта" } else { "процессор" };
+        let mut worker = this.transcriber.lock().unwrap();
+        // `shutdown` takes the worker under this lock after it sets `closing`: a worker put here later would outlive the app.
+        if this.closes() {
+            drop(worker);
+            drop(engine);
+            return Err(CLOSING_APP.into());
+        }
+        *worker = Some(engine);
+        drop(worker);
+        this.change_issues(&self.app, |issues| issues.whisper = false);
+        journal::write(journal::Part::Whisper, "перезапущен", &[("модель", warmup.model), ("устройство", device.to_owned()),
+            ("загрузка", format!("{:.2}с", warmup.load_seconds))]);
+        Ok(())
+    }
+    /// The button does not cut the pause short: the queue is still to be decoded.
+    fn wait(&mut self, pause: Duration) -> bool {
+        let this = &self.this;
+        pause_unless(pause, || this.closes())
+    }
+}
+
+/// Sleeps `pause` in steps of 100 ms. False at once when `stop` says so.
+fn pause_unless(pause: Duration, stop: impl Fn() -> bool) -> bool {
+    let until = Instant::now() + pause;
+    loop {
+        if stop() { return false; }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() { return true; }
+        std::thread::sleep(left.min(Duration::from_millis(100)));
     }
 }
 
@@ -299,6 +409,11 @@ fn take_windows(state: &mut ProviderState, catalog: &Catalog) {
             model.context_window = learned.context_window;
         }
     }
+}
+
+/// The service as the journal names it.
+fn service_name(provider: ProviderId) -> &'static str {
+    match provider { ProviderId::Chatgpt => "chatgpt", ProviderId::Antigravity => "antigravity", ProviderId::Claude => "claude" }
 }
 
 fn provider_id(name: &str) -> Result<ProviderId, String> {
@@ -514,7 +629,16 @@ fn spawn_translation(this: Arc<Backend>, app: tauri::AppHandle) {
                 };
                 this.emit(&app);
                 let Some(batch) = batch else { this.turns.translation_idle(provider, gate); break };
+                let service = ("сервис", service_name(batch.provider).to_string());
+                journal::write(journal::Part::Translation, "начат", &[service.clone()]);
+                let started = Instant::now();
                 let reply = this.clients().translate(batch.provider, model.as_deref(), translation::INSTRUCTIONS, &batch.prompt, batch.cancel.clone()).await;
+                let took = ("длительность", journal::seconds(started.elapsed()));
+                match &reply {
+                    Ok(_) => journal::write(journal::Part::Translation, "завершён", &[took]),
+                    Err(_) if batch.cancel.load(Ordering::Acquire) => journal::write(journal::Part::Translation, "отменён", &[service]),
+                    Err(error) => journal::write(journal::Part::Translation, "не удался", &[took, ("ошибка", error.clone())]),
+                }
                 if reply.is_ok() { this.learn_windows(batch.provider).await; }
                 drop(gate);
                 if this.closing.load(Ordering::Acquire) { return; }
@@ -567,7 +691,16 @@ fn spawn_compaction(this: Arc<Backend>, app: tauri::AppHandle) {
                 // Only a job that began changes the footer.
                 this.sync_room(&this.session.lock().unwrap());
                 this.emit(&app);
+                let service = ("сервис", service_name(job.provider).to_string());
+                journal::write(journal::Part::Compression, "начато", &[service.clone()]);
+                let started = Instant::now();
                 let result = run_compaction(&this, &app, &job).await;
+                let took = ("длительность", journal::seconds(started.elapsed()));
+                match &result {
+                    Ok(()) => journal::write(journal::Part::Compression, "завершено", &[took]),
+                    Err(_) if job.cancel.load(Ordering::Acquire) => journal::write(journal::Part::Compression, "отменено", &[service]),
+                    Err(error) => journal::write(journal::Part::Compression, "не удалось", &[took, ("ошибка", error.clone())]),
+                }
                 drop(lane);
                 if this.closing.load(Ordering::Acquire) { return; }
                 // A request cancelled for a room, a connection or an answer is no refusal: the card stays as it is.
@@ -713,7 +846,7 @@ fn start_listening(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> R
     let this = backend.inner().clone();
     let cancel = {
         let mut view = this.view.lock().unwrap();
-        if !view.audio_ready || view.listening || view.busy || this.close_requested.load(Ordering::Acquire) || this.closing.load(Ordering::Acquire) { return Err("Дождись готовности распознавания и завершения текущего действия".into()); }
+        if !view.audio_ready || view.listening || view.busy_beyond_answer() || this.close_requested.load(Ordering::Acquire) || this.closing.load(Ordering::Acquire) { return Err("Дождись готовности распознавания и завершения текущего действия".into()); }
         if view.active_room_id.is_none() { return Err("Сначала создай или открой комнату".into()); }
         view.selected_devices()?;
         view.microphone_status = None; view.system_output_status = None;
@@ -722,6 +855,7 @@ fn start_listening(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> R
         let cancel = Arc::new(AtomicBool::new(false));
         *this.capture_cancel.lock().unwrap() = Some(cancel.clone());
         view.listening = true; view.audio_status = "Включаю выбранные источники звука…".into(); view.error = None;
+        view.listening_issues = listening::Issues::default(); view.listening_notice = None;
         cancel
     };
     {
@@ -732,153 +866,348 @@ fn start_listening(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> R
     }
     this.emit(&app);
     this.turns.wake();
-    std::thread::spawn(move || {
-        let result = (|| -> Result<(), String> {
+    std::thread::Builder::new().name("listening".into()).spawn(move || {
+        let chosen = (|| -> Result<_, String> {
             // Systems without live device tracking read the current default as listening starts.
             #[cfg(not(windows))]
             if let Ok(devices) = audio::enumerate_devices() { this.view.lock().unwrap().devices = devices.into(); }
-            let (mic, system) = {
-                let mut view = this.view.lock().unwrap();
-                let selected = view.selected_devices()?;
-                // An enabled source that got no device keeps an empty level for the whole session.
-                view.levels = Levels { microphone: selected.0.as_ref().map(|_| 0.0), system: selected.1.as_ref().map(|_| 0.0) };
-                selected
-            };
-            // A phrase is decoded ahead of its pause only where that is fast enough to pay off: on the graphics card.
-            // The worker does not change while listening runs.
-            let early_copies = this.transcriber.lock().unwrap().as_ref().is_some_and(Transcriber::on_graphics_card);
-            let mut session = audio::start_capture(mic, system, early_copies)?;
-            *this.capture_stop.lock().unwrap() = Some(session.stop.clone());
-            if cancel.load(Ordering::Acquire) { session.request_stop(); }
-            else { this.view.lock().unwrap().audio_status = "Слушаю. Нажми «Получить ответ», когда понадобится ответ модели.".into(); this.emit(&app); }
-            let mut last_level = Instant::now();
-            let failure = Arc::new(Mutex::new(None::<String>));
-            let queue = Arc::new(early::WorkQueue::default());
-            // Closes the queue however this thread leaves the loop below: the recogniser must not wait forever.
-            struct Closing(Arc<early::WorkQueue>);
-            impl Drop for Closing { fn drop(&mut self) { self.0.close(); } }
-            let closing_queue = Closing(queue.clone());
-            let decoder_this = this.clone(); let decoder_app = app.clone();
-            let decoder_stop = session.stop.clone(); let decoder_failure = failure.clone();
-            let decoder_queue = queue.clone();
-            let decoder = std::thread::spawn(move || {
-                // The texts of early copies wait here for their phrases. By themselves they are shown and saved nowhere.
-                let mut texts = early::EarlyTexts::default();
-                while let Some(job) = decoder_queue.next() {
-                    if decoder_this.closing.load(Ordering::Acquire) || decoder_failure.lock().unwrap().is_some() { continue; }
-                    let hint = decoder_this.view.lock().unwrap().settings.whisper_hint.clone();
-                    // The language is read for each phrase: the room may change it while listening.
-                    let language = decoder_this.session.lock().unwrap().room.as_ref().map(|room| room.language).unwrap_or_default();
-                    let heard = early::decode(job, &hint, language, &mut texts, |samples| {
-                        decoder_this.transcriber.lock().unwrap().as_mut()
-                            .ok_or_else(|| "Распознавание закрыто".to_string())
-                            .and_then(|engine| engine.transcribe(samples, &hint, language))
-                    });
-                    let early::Heard { phrase, result, early_text } = match heard {
-                        Ok(Some(heard)) => heard,
-                        // An early copy: its text waits for the phrase.
-                        Ok(None) => continue,
-                        Err(error) => {
-                            decoder_this.view.lock().unwrap().audio_ready = false;
-                            *decoder_failure.lock().unwrap() = Some(error);
-                            decoder_stop.request_stop();
-                            continue;
-                        }
-                    };
-                    let mut shown_after = None;
-                    if !result.text.trim().is_empty() {
-                        let source = match phrase.source { audio::AudioSource::Microphone => "microphone", audio::AudioSource::System => "system" };
-                        let text = if phrase.unreliable { format!("{UNRELIABLE_MARK} {}", result.text) } else { result.text };
-                        let mut room = decoder_this.session.lock().unwrap();
-                        // The window learns about the phrase before the disk does. The room stays locked from
-                        // the one to the other, so translation and compression cannot come in between.
-                        // `emit` only hands the state to the window. It must never wait for the main thread
-                        // here: a command of the window may be waiting for this very lock.
-                        let saved = room.add_speech_shown(source, &text, &result.language, phrase.speech_end, |room| {
-                            decoder_this.sync_room(room);
-                            let after = phrase.speech_end.elapsed();
-                            decoder_this.view.lock().unwrap().audio_status = format!("Последняя фраза появилась через {:.2} с", after.as_secs_f64());
-                            decoder_this.emit(&decoder_app);
-                            shown_after = Some(after);
-                        });
-                        let saved = decoder_this.sync_saved_room(&room, saved); drop(room);
-                        match saved {
-                            Ok(true) => decoder_this.turns.wake(),
-                            Ok(false) => {}
-                            Err(error) => { *decoder_failure.lock().unwrap() = Some(error); decoder_stop.request_stop(); }
-                        }
-                    }
-                    // How often the pause after a phrase is quiet enough for an early copy, and what that saves.
-                    // The text of the phrase is never written here.
-                    audio::audio_diagnostic(serde_json::json!({"pid": std::process::id(), "phrase": {
-                        "source": phrase.source, "seconds": phrase.samples.len() as f64 / audio::SAMPLE_RATE as f64,
-                        "early_copy": phrase.early.is_some(), "early_text": early_text,
-                        "shown_after_ms": shown_after.map(|after: std::time::Duration| after.as_secs_f64() * 1000.0)}}));
-                }
-            });
-            while let Ok(event) = session.receiver.recv() {
-                match event {
-                    audio::AudioEvent::Segment(segment) => {
-                        if this.closing.load(Ordering::Acquire) { continue; }
-                        if segment.sample_rate != audio::SAMPLE_RATE || segment.ready_at < segment.started_at {
-                            *failure.lock().unwrap() = Some("Некорректный звуковой фрагмент".into()); session.stop.request_stop(); continue;
-                        }
-                        if queue.push_phrase(segment).is_err() {
-                            *failure.lock().unwrap() = Some("Распознавание не успевает за звуком. Слушание остановлено.".into()); session.stop.request_stop();
-                        }
-                    }
-                    // Only a head start for the recogniser: it never fills the queue of phrases.
-                    audio::AudioEvent::Early(copy) => { if !this.closing.load(Ordering::Acquire) { queue.offer_early(copy); } }
-                    audio::AudioEvent::Level { source, dbfs } => {
-                        let level = 10.0_f32.powf(dbfs / 20.0).clamp(0.0, 1.0);
-                        let mut view = this.view.lock().unwrap();
-                        let slot = match source { audio::AudioSource::Microphone => &mut view.levels.microphone, audio::AudioSource::System => &mut view.levels.system };
-                        // A source without a device stays empty until its device opens.
-                        if slot.is_some() { *slot = Some(level); }
-                        drop(view);
-                        if last_level.elapsed().as_millis() >= 100 { last_level = Instant::now(); this.emit(&app); }
-                    }
-                    audio::AudioEvent::Error(error) => { *failure.lock().unwrap() = Some(error); session.stop.request_stop(); }
-                    #[cfg(windows)]
-                    audio::AudioEvent::Route { source, devices, status } => {
-                        let level = if devices.is_empty() { None } else { Some(0.0) };
-                        let mut view = this.view.lock().unwrap();
-                        match source {
-                            audio::AudioSource::Microphone => { view.microphone_status = Some(status); view.levels.microphone = level; }
-                            audio::AudioSource::System => { view.system_output_status = Some(status); view.levels.system = level; }
-                        }
-                        drop(view); this.emit(&app);
-                    }
-                    audio::AudioEvent::Warning(message) => { this.view.lock().unwrap().error = Some(message); this.emit(&app); }
-                    audio::AudioEvent::Stopped => break,
-                }
-            }
-            let captured = session.join();
-            drop(closing_queue);
-            decoder.join().map_err(|_| "Поток распознавания неожиданно завершился")?;
-            captured?;
-            if let Some(error) = failure.lock().unwrap().take() { return Err(error); }
-            Ok(())
+            let mut view = this.view.lock().unwrap();
+            let selected = view.selected_devices()?;
+            // An enabled source that got no device keeps an empty level for the whole session.
+            view.levels = Levels { microphone: selected.0.as_ref().map(|_| 0.0), system: selected.1.as_ref().map(|_| 0.0) };
+            Ok((selected, view.active_room_id.clone().unwrap_or_default()))
         })();
-        *this.capture_stop.lock().unwrap() = None;
-        *this.capture_cancel.lock().unwrap() = None;
-        {
-            // No new background compression; the one on its way finishes and saves.
-            let mut session = this.session.lock().unwrap();
-            session.compactor.set_listening(false);
-            this.sync_room(&session);
-        }
-        let mut view = this.view.lock().unwrap();
-        view.listening = false; view.levels = Levels::default(); view.microphone_status = None; view.system_output_status = None;
-        view.audio_status = "Расшифровка остановлена. Разговор сохранён.".into();
-        if let Err(error) = result { view.error = Some(error); view.audio_status = "Расшифровка прервалась".into(); }
-        drop(view); this.emit(&app);
-        if this.close_requested.load(Ordering::Acquire) {
-            if let Some(window) = app.get_webview_window("main") { let _ = window.close(); }
-        }
-    });
+        let (error, end) = match chosen {
+            Ok((selected, room)) => {
+                journal::write(journal::Part::Listening, "начато", &[("комната", room),
+                    ("микрофон", yes_no(selected.0.is_some())), ("звук_компьютера", yes_no(selected.1.is_some()))]);
+                // Listening ends whatever happens in it: a closing window waits for its end. A panic in the captures, where
+                // most of the work goes on, is caught inside `listen`, which still decodes the queue. This is the last guard, for the rest.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listen(&this, &app, &cancel, selected)))
+                    .unwrap_or_else(|_| (Some("Поток слушания неожиданно завершился".into()), DecoderEnd::default()))
+            }
+            Err(error) => (Some(error), DecoderEnd::default()),
+        };
+        end_listening(&this, &app, error, end);
+    }).expect("failed to spawn thread");
     Ok(())
 }
+
+/// What the recogniser of one listening came to.
+#[derive(Default)]
+struct DecoderEnd {
+    /// Whisper did not start again, or failed again and again: it is to be prepared anew.
+    whisper_gave_up: bool,
+    /// Why the last save of the room failed, while no save has worked since.
+    unsaved: Option<String>,
+}
+
+/// Listening on the chosen microphone and computer sound: one recogniser, and one capture after another until the
+/// button, the window or a failure that does not pass ends it. Then the queue is decoded, and the room saved once more
+/// if its last save failed. Returns why listening stopped, if not by the button or the window, and what the recogniser came to.
+fn listen(this: &Arc<Backend>, app: &tauri::AppHandle, cancel: &AtomicBool,
+    chosen: (Option<audio::Endpoint>, Option<audio::Endpoint>)) -> (Option<String>, DecoderEnd) {
+    let queue = Arc::new(early::WorkQueue::default());
+    // Closes the queue however this thread leaves: the recogniser must not wait forever.
+    struct Closing(Arc<early::WorkQueue>);
+    impl Drop for Closing { fn drop(&mut self) { self.0.close(); } }
+    let _closing_queue = Closing(queue.clone());
+    // Why the recogniser gave up, Whisper failing for good or the recogniser itself dying: it writes it, and listening stops.
+    let failure = Arc::new(Mutex::new(None::<String>));
+    let decoder = spawn_decoder(this.clone(), app.clone(), queue.clone(), failure.clone());
+    // The button or the window, the app quitting, or a recogniser that gave up.
+    let stopped = || cancel.load(Ordering::Acquire) || this.closing.load(Ordering::Acquire) || failure.lock().unwrap().is_some();
+    let sources: Vec<audio::AudioSource> = [(audio::AudioSource::Microphone, chosen.0.is_some()), (audio::AudioSource::System, chosen.1.is_some())]
+        .into_iter().filter_map(|(source, on)| on.then_some(source)).collect();
+    // Early copies pay off only on the graphics card. Nothing is decoded yet: the first answer may wait for the worker.
+    let mut graphics_card = this.transcriber.lock().unwrap().as_ref().is_some_and(Transcriber::on_graphics_card);
+    let mut first = true;
+    // A panic in the captures ends them like a failure that does not pass: the queue is still decoded, and the room saved.
+    let captured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listening::keep_capturing(&sources, &queue, &stopped,
+        || {
+            // A stop in the very moment a capture would start again: the devices stay closed.
+            if stopped() { return Ok(()); }
+            // The worker of the moment is asked at every start. While it decodes a phrase the last answer stands:
+            // a capture never waits for Whisper, and the recogniser itself skips a copy that the worker cannot use.
+            if let Ok(worker) = this.transcriber.try_lock() { graphics_card = worker.as_ref().is_some_and(Transcriber::on_graphics_card); }
+            capture(this, app, cancel, &queue, &chosen, graphics_card, &mut first)
+        },
+        |reason| {
+            journal::write(journal::Part::Sound, "сбой захвата", &[("причина", reason.to_owned())]);
+            this.change_issues(app, |issues| issues.capture = true);
+        },
+        |pause| pause_unless(pause, &stopped))))
+        .unwrap_or_else(|_| {
+            // The capture of that moment is told to stop.
+            this.stop_capture();
+            Err("Поток слушания неожиданно завершился".into())
+        });
+    // No capture starts any more: what is left is the queue.
+    this.change_issues(app, |issues| { issues.capture = false; issues.stopping = true; });
+    queue.close();
+    let decoded = wait_for_decoder(this, &queue, decoder);
+    // The recogniser empties the queue unless it died: what still waits is lost.
+    let lost = queue.drain();
+    if lost.phrases > 0 {
+        journal::write(journal::Part::Listening, "не расшифровано", &[("фраз", lost.phrases.to_string()), ("звук", journal::sound(lost.sound))]);
+    }
+    let (mut end, broken) = match decoded {
+        Ok(end) => (end, None),
+        Err(error) => (DecoderEnd::default(), Some(error)),
+    };
+    if let Some(reason) = end.unsaved.take() { end.unsaved = save_again(this, app, reason); }
+    let error = captured.err().or_else(|| failure.lock().unwrap().take()).or(broken);
+    (error, end)
+}
+
+/// One capture: starts it and hands its events on until it ends. Err: why this capture failed.
+fn capture(this: &Backend, app: &tauri::AppHandle, cancel: &AtomicBool, queue: &early::WorkQueue,
+    chosen: &(Option<audio::Endpoint>, Option<audio::Endpoint>), early_copies: bool, first: &mut bool) -> Result<(), String> {
+    let mut session = audio::start_capture(chosen.0.clone(), chosen.1.clone(), early_copies)?;
+    *this.capture_stop.lock().unwrap() = Some(session.stop.clone());
+    if cancel.load(Ordering::Acquire) { session.request_stop(); }
+    else if std::mem::take(first) { this.view.lock().unwrap().audio_status = "Слушаю. Нажми «Получить ответ», когда понадобится ответ модели.".into(); this.emit(app); }
+    this.change_issues(app, |issues| issues.capture = false);
+    journal::write(journal::Part::Sound, "захват начат", &[("копии", yes_no(early_copies))]);
+    let (mut failed, mut last_level) = (None, Instant::now());
+    while let Ok(event) = session.receiver.recv() {
+        match event {
+            audio::AudioEvent::Segment(segment) => {
+                if this.closing.load(Ordering::Acquire) { continue; }
+                if segment.sample_rate != audio::SAMPLE_RATE || segment.ready_at < segment.started_at {
+                    // The fragment is left out: the next phrase of its source may lack its start.
+                    queue.mark_arriving(segment.source);
+                    journal::write(journal::Part::Sound, "некорректный фрагмент",
+                        &[("источник", journal::source(segment.source).to_owned()), ("частота", segment.sample_rate.to_string())]);
+                    this.warn_listening(app, "Звуковой фрагмент повреждён: часть речи пропущена".into());
+                    continue;
+                }
+                if let Some(dropped) = queue.push_phrase(segment) {
+                    journal::write(journal::Part::Listening, "пропуск", &[("фраз", dropped.phrases.to_string()), ("звук", journal::sound(dropped.sound))]);
+                    this.warn_listening(app, "Распознавание не успевает: часть речи пропущена".into());
+                }
+                this.track_waiting(app, queue);
+            }
+            // Only a head start for the recogniser: it never fills the queue of phrases.
+            audio::AudioEvent::Early(copy) => { if !this.closing.load(Ordering::Acquire) { queue.offer_early(copy); } }
+            audio::AudioEvent::Level { source, dbfs } => {
+                let level = 10.0_f32.powf(dbfs / 20.0).clamp(0.0, 1.0);
+                let mut view = this.view.lock().unwrap();
+                let slot = match source { audio::AudioSource::Microphone => &mut view.levels.microphone, audio::AudioSource::System => &mut view.levels.system };
+                // A source without a device stays empty until its device opens.
+                if slot.is_some() { *slot = Some(level); }
+                drop(view);
+                if last_level.elapsed().as_millis() >= 100 { last_level = Instant::now(); this.emit(app); }
+            }
+            // The capture stops by itself after an error: no stop to ask for.
+            audio::AudioEvent::Error(error) => failed = Some(error),
+            #[cfg(windows)]
+            audio::AudioEvent::Route { source, devices, status } => {
+                journal::write(journal::Part::Sound, "устройства", &[("источник", journal::source(source).to_owned()), ("устройств", devices.len().to_string())]);
+                let level = if devices.is_empty() { None } else { Some(0.0) };
+                let mut view = this.view.lock().unwrap();
+                match source {
+                    audio::AudioSource::Microphone => { view.microphone_status = Some(status); view.levels.microphone = level; }
+                    audio::AudioSource::System => { view.system_output_status = Some(status); view.levels.system = level; }
+                }
+                drop(view); this.emit(app);
+            }
+            audio::AudioEvent::Warning(message) => this.warn_listening(app, message),
+            audio::AudioEvent::Stopped => break,
+        }
+    }
+    let joined = session.join();
+    match failed { Some(error) => Err(error), None => joined }
+}
+
+/// The recogniser of one listening: decodes what the queue hands out until it is closed and empty,
+/// and shows and saves each phrase. If it dies, listening stops, as when Whisper gives up.
+fn spawn_decoder(this: Arc<Backend>, app: tauri::AppHandle, queue: Arc<early::WorkQueue>,
+    failure: Arc<Mutex<Option<String>>>) -> std::thread::JoinHandle<DecoderEnd> {
+    std::thread::Builder::new().name("decoder".into()).spawn(move || {
+        // Outside the guard below: what was learned before a panic stays, the failed save above all.
+        let mut end = DecoderEnd::default();
+        // Phrases left undecoded because the app quits or Whisper gave up.
+        let mut undecoded = early::Amount::default();
+        let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut decoder = listening::Decoder::new(LiveWhisper { this: this.clone(), app: app.clone() }, queue.clone());
+            while let Some(job) = queue.next() {
+                let taken = Instant::now();
+                this.track_waiting(&app, &queue);
+                if this.closing.load(Ordering::Acquire) || end.whisper_gave_up {
+                    if let early::Job::Phrase(phrase) = &job { undecoded.phrases += 1; undecoded.sound += early::length(phrase); }
+                    continue;
+                }
+                let hint = this.view.lock().unwrap().settings.whisper_hint.clone();
+                // The language is read for each phrase: the room may change it while listening.
+                let language = this.session.lock().unwrap().room.as_ref().map(|room| room.language).unwrap_or_default();
+                // The length is lost with the phrase if Whisper gives up on it. A copy has none.
+                let (waited, length) = match &job {
+                    early::Job::Phrase(phrase) => (taken.saturating_duration_since(phrase.ready_at), Some(early::length(phrase))),
+                    early::Job::Early(_) => (Duration::ZERO, None),
+                };
+                let decoding = Instant::now();
+                match decoder.decode(job, &hint, language) {
+                    listening::Outcome::Heard(heard) => show_phrase(&this, &app, heard, waited, decoding.elapsed(), &mut end.unsaved),
+                    listening::Outcome::Nothing => {}
+                    listening::Outcome::Skipped { .. } => this.warn_listening(&app, "Whisper не смог расшифровать фразу: часть речи пропущена".into()),
+                    listening::Outcome::Stop(message) => {
+                        if let Some(sound) = length { undecoded.phrases += 1; undecoded.sound += sound; }
+                        this.view.lock().unwrap().audio_ready = false;
+                        *failure.lock().unwrap() = Some(message);
+                        end.whisper_gave_up = true;
+                        this.stop_capture();
+                    }
+                }
+            }
+        }));
+        if decoded.is_err() {
+            // The hook has written the panic. Listening stops: the listening thread ends the capture, closes the queue
+            // and counts what still waits in it. Whisper that gave up before keeps its reason.
+            let mut failed = failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if failed.is_none() { *failed = Some("Поток распознавания неожиданно завершился".into()); }
+            drop(failed);
+            this.stop_capture();
+        }
+        if undecoded.phrases > 0 {
+            journal::write(journal::Part::Listening, "не расшифровано", &[("фраз", undecoded.phrases.to_string()), ("звук", journal::sound(undecoded.sound))]);
+        }
+        end
+    }).expect("failed to spawn thread")
+}
+
+/// A decoded phrase goes to the window and the room, then to the journal without its text. A failed save leaves
+/// the phrase on screen and in memory and warns; the next save that works takes the warning back.
+/// `unsaved`: why the last save failed, while no save has worked since.
+fn show_phrase(this: &Backend, app: &tauri::AppHandle, heard: early::Heard, waited: Duration, whisper: Duration, unsaved: &mut Option<String>) {
+    let early::Heard { phrase, result, early_text } = heard;
+    let letters = result.text.trim().chars().count();
+    let (mut shown_after, mut saving) = (None, None);
+    if letters > 0 {
+        let source = match phrase.source { audio::AudioSource::Microphone => "microphone", audio::AudioSource::System => "system" };
+        let text = if phrase.unreliable { format!("{UNRELIABLE_MARK} {}", result.text) } else { result.text };
+        let mut room = this.session.lock().unwrap();
+        let mut writing = None;
+        // The window learns about the phrase before the disk does. The room stays locked from
+        // the one to the other, so translation and compression cannot come in between.
+        // `emit` only hands the state to the window. It must never wait for the main thread
+        // here: a command of the window may be waiting for this very lock.
+        let saved = room.add_speech_shown(source, &text, &result.language, phrase.speech_end, |room| {
+            this.sync_room(room);
+            let after = phrase.speech_end.elapsed();
+            this.view.lock().unwrap().audio_status = format!("Последняя фраза появилась через {:.2} с", after.as_secs_f64());
+            this.emit(app);
+            shown_after = Some(after);
+            writing = Some(Instant::now());
+        });
+        let written = writing.map(|from: Instant| from.elapsed());
+        let saved = this.sync_saved_room(&room, saved);
+        let room_id = room_id_of(&room);
+        drop(room);
+        match saved {
+            // An echo of the other source: nothing new, nothing written.
+            Ok(false) => {}
+            Ok(true) => {
+                saving = written;
+                if let Some(reason) = unsaved.take() { save_recovered(this, app, &reason, room_id); }
+                this.turns.wake();
+            }
+            Err(error) => {
+                journal::write(journal::Part::Room, "сохранение не удалось", &[("комната", room_id), ("причина", error.clone())]);
+                this.warn_listening(app, unsaved_warning(&error));
+                *unsaved = Some(error);
+                // The phrase is in memory all the same, and translation has learned of it.
+                this.turns.wake();
+            }
+        }
+    }
+    journal::phrase(&journal::PhraseLine { source: phrase.source, sound: early::length(&phrase), waited, whisper, early_text,
+        shown_after, letters, saving });
+    // How often the pause after a phrase is quiet enough for an early copy, and what that saves.
+    // The text of the phrase is never written here.
+    audio::audio_diagnostic(serde_json::json!({"pid": std::process::id(), "phrase": {
+        "source": phrase.source, "seconds": phrase.samples.len() as f64 / audio::SAMPLE_RATE as f64,
+        "early_copy": phrase.early.is_some(), "early_text": early_text,
+        "shown_after_ms": shown_after.map(|after: Duration| after.as_secs_f64() * 1000.0)}}));
+}
+
+/// The id of the open room, as the journal names a room.
+fn room_id_of(session: &RoomSession) -> String { session.room.as_ref().map(|room| room.id.clone()).unwrap_or_default() }
+
+/// The warning of a save that failed while listening goes on. The next save that works takes back this very text.
+fn unsaved_warning(reason: &str) -> String {
+    format!("Не удалось сохранить комнату: {reason}. Запись продолжается, сохраню вместе со следующей фразой.")
+}
+
+/// A save worked after `reason` had made one fail: its warning goes, and the journal says so.
+fn save_recovered(this: &Backend, app: &tauri::AppHandle, reason: &str, room: String) {
+    this.view.lock().unwrap().withdraw_listening_warning(&unsaved_warning(reason));
+    this.emit(app);
+    journal::write(journal::Part::Room, "сохранение восстановлено", &[("комната", room)]);
+}
+
+/// One more save once listening ends, after the last save failed for `reason`. None: saved now. Some: why it failed again.
+fn save_again(this: &Backend, app: &tauri::AppHandle, reason: String) -> Option<String> {
+    let (saved, room) = {
+        let mut session = this.session.lock().unwrap();
+        let saved = session.save();
+        (this.sync_saved_room(&session, saved), room_id_of(&session))
+    };
+    match saved {
+        Ok(()) => { save_recovered(this, app, &reason, room); None }
+        Err(error) => {
+            journal::write(journal::Part::Room, "сохранение не удалось", &[("комната", room), ("причина", error.clone())]);
+            Some(error)
+        }
+    }
+}
+
+/// Waits for the recogniser to decode what is left. Once the window is to close, no longer than `CLOSE_WAIT`:
+/// then what still waits is dropped, and only the phrase on its way is finished.
+fn wait_for_decoder(this: &Backend, queue: &early::WorkQueue, decoder: std::thread::JoinHandle<DecoderEnd>) -> Result<DecoderEnd, String> {
+    let mut closing_since = None;
+    while !decoder.is_finished() {
+        if this.close_requested.load(Ordering::Acquire) {
+            let since: Instant = *closing_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= listening::CLOSE_WAIT {
+                let left = queue.drain();
+                journal::write(journal::Part::Listening, "не расшифровано при закрытии", &[("фраз", left.phrases.to_string()), ("звук", journal::sound(left.sound))]);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    decoder.join().map_err(|_| "Поток распознавания неожиданно завершился".to_string())
+}
+
+/// The end of listening: the status, the red bar and the journal; Whisper prepared anew if it gave up
+/// and the app is not closing; the window closed if it waited for this.
+fn end_listening(this: &Arc<Backend>, app: &tauri::AppHandle, error: Option<String>, end: DecoderEnd) {
+    *this.capture_stop.lock().unwrap() = None;
+    *this.capture_cancel.lock().unwrap() = None;
+    {
+        // No new background compression; the one on its way finishes and saves.
+        let mut session = this.session.lock().unwrap();
+        session.compactor.set_listening(false);
+        this.sync_room(&session);
+    }
+    let reason = if error.is_some() { "ошибка" } else if this.closes() { "закрытие" } else { "кнопка" };
+    let mut details = vec![("причина", reason.to_owned())];
+    if let Some(error) = &error { details.push(("ошибка", error.clone())); }
+    let (status, bar) = listening::end_of_listening(error, end.unsaved);
+    this.view.lock().unwrap().listening_ended(status, bar);
+    this.emit(app);
+    journal::write(journal::Part::Listening, "окончено", &details);
+    // Whisper is prepared anew in the background, as at the start of the app, only when the app is not closing:
+    // no Whisper starts after a close.
+    if end.whisper_gave_up && !this.closes() { this.prepare_audio(app.clone()); }
+    if this.close_requested.load(Ordering::Acquire) {
+        if let Some(window) = app.get_webview_window("main") { let _ = window.close(); }
+    }
+}
+
+/// A flag as the journal writes it.
+fn yes_no(value: bool) -> String { if value { "да" } else { "нет" }.to_owned() }
 
 /// Reads the device list again, for systems and moments where no notification arrives.
 #[tauri::command]
@@ -893,19 +1222,19 @@ async fn refresh_devices(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>
 #[tauri::command]
 fn stop_listening(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) {
     backend.stop_capture();
-    { let mut view = backend.view.lock().unwrap();
-      if view.listening { view.audio_status = "Сохраняю последнюю фразу…".into(); } }
-    backend.emit(&app);
+    // The line under the button says what is left: the queue is decoded to the end.
+    backend.change_issues(&app, |issues| issues.stopping = true);
 }
 
 #[tauri::command]
-fn request_answer(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
-    begin_generation(app, backend.inner().clone(), false)
+fn request_answer(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>, detailed: Option<bool>) -> Result<(), String> {
+    begin_generation(app, backend.inner().clone(), false, detailed.unwrap_or(false))
 }
 
 #[tauri::command]
 fn summarize_room(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
-    begin_generation(app, backend.inner().clone(), true)
+    // A summary keeps its thinking and has no line about brevity.
+    begin_generation(app, backend.inner().clone(), true, true)
 }
 
 /// Why the card of the chosen service cannot take an answer or a summary now, or None.
@@ -919,8 +1248,15 @@ fn not_ready(provider: ProviderId, card: &ProviderState) -> Option<&'static str>
     }
 }
 
-fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool) -> Result<(), String> {
-    let (provider, cancel, budget) = {
+/// What goes after the task on the first line of a request: an answer's line of its kind and the note about screenshots.
+/// A summary is requested as detailed but keeps its own task with nothing after it.
+fn task_note(summary: bool, detailed: bool, screenshots: &str) -> String {
+    if summary { String::new() } else { context::answer_note(detailed, screenshots) }
+}
+
+/// `detailed`: Claude thinks and no line asks for brevity. A fast answer is the opposite; a summary is always detailed.
+fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, detailed: bool) -> Result<(), String> {
+    let (provider, cancel, budget, chosen_model) = {
         let mut view = this.view.lock().unwrap();
         let provider = provider_id(&view.settings.provider)?;
         if view.busy || this.close_requested.load(Ordering::Acquire) || this.closing.load(Ordering::Acquire) { return Err("Дождись окончания запроса".into()); }
@@ -933,10 +1269,10 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool) ->
         let budget = providers::input_budget(selected.models.iter().find(|m| m.id == model).and_then(|m| m.context_window));
         let cancel = Arc::new(AtomicBool::new(false));
         *this.answer_cancel.lock().unwrap() = cancel.clone();
-        view.busy = true; view.summary_busy = summary; view.error = None;
+        view.busy = true; view.summary_busy = summary; view.clear_error_for_request();
         view.context_status = if summary { "Подвожу итог комнаты…" } else { "Собираю реплики для ответа…" }.into();
-        if !summary { view.answer = AnswerState { model: Some(model), streaming: true, ..Default::default() }; }
-        (provider, cancel, budget)
+        if !summary { view.answer = AnswerState { model: Some(model.clone()), streaming: true, ..Default::default() }; }
+        (provider, cancel, budget, model)
     };
     this.emit(&app);
     tauri::async_runtime::spawn(async move {
@@ -951,10 +1287,14 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool) ->
             if !text.is_empty() && view.answer.first_token_ms.is_none() { view.answer.first_token_ms = Some(started.elapsed().as_secs_f64() * 1000.0); }
             view.answer.text.push_str(&text); drop(view); stream_this.emit(&stream_app);
         });
+        // What the journal line of this request counts: sizes only, never the text.
+        let (mut request_bytes, mut picture_count, mut letters) = (0usize, 0usize, 0usize);
         let result: Result<(), String> = async {
             let (room, store) = { let session = this.session.lock().unwrap(); (session.room.clone().ok_or("Комната не открыта")?, session.store.clone()) };
             // An answer shows the model the screenshots it has not seen; a summary works with the text.
             let (images, note, seen) = if summary { (Vec::new(), String::new(), false) } else { screenshots_for(&store, &room, provider) };
+            // The budget counts the whole note.
+            let note = task_note(summary, detailed, &note);
             let budget = budget.saturating_sub(images.len() * screenshot::BUDGET_PER_PICTURE + note.len() + 1);
             let (prompt, through) = prepare_context(&this, &app, provider, &cancel, budget, summary, room).await?;
             let prompt = context::with_task_note(&prompt, &note);
@@ -962,7 +1302,9 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool) ->
             // Explicit room history is authoritative; CLI hidden history must not leak between tasks.
             this.clients().reset_context(provider).await?;
             check_generation(&this, &cancel)?;
-            let answer = this.clients().answer(provider, &prompt, &images, on_delta, cancel.clone()).await?;
+            (request_bytes, picture_count) = (prompt.len(), images.len());
+            let answer = this.clients().answer(provider, &prompt, &images, on_delta, cancel.clone(), detailed).await?;
+            letters = answer.text.chars().count();
             check_generation(&this, &cancel)?;
             let mut session = this.session.lock().unwrap();
             check_generation(&this, &cancel)?;
@@ -989,6 +1331,19 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool) ->
         drop(turn);
         // The successful save is the commit point; a later click cannot turn it into a cancellation.
         let cancelled = result.as_ref().err().is_some_and(|error| error == "Запрос отменён");
+        {
+            let first = if summary { None } else { this.view.lock().unwrap().answer.first_token_ms };
+            let mut details = vec![("сервис", service_name(provider).to_string()), ("модель", chosen_model)];
+            if !summary { details.push(("режим", if detailed { "подробный" } else { "быстрый" }.to_string())); }
+            details.extend([
+                ("запрос", format!("{request_bytes}Б")), ("снимков", picture_count.to_string()),
+                ("первые_слова", first.map_or("нет".to_string(), |ms| journal::seconds(Duration::from_secs_f64(ms / 1000.0)))),
+                ("всего", journal::seconds(started.elapsed())), ("знаков", letters.to_string()),
+                ("исход", if cancelled { "отменён" } else if result.is_err() { "ошибка" } else { "готов" }.to_string()),
+            ]);
+            if let (false, Err(error)) = (cancelled, &result) { details.push(("ошибка", error.clone())); }
+            journal::write(journal::Part::Answer, if summary { "итог" } else { "ответ" }, &details);
+        }
         let previous = if result.is_err() && !summary {
             Some(this.session.lock().unwrap().room.as_ref().map(|r| r.answer.clone()).unwrap_or_default())
         } else { None };
@@ -1345,6 +1700,14 @@ fn cancel_login_wait(state: &mut ProviderState, cancel: Option<&AtomicBool>) {
 }
 
 #[tauri::command]
+fn open_journal_folder(app: tauri::AppHandle) -> Result<(), String> {
+    let folder = journal::folder().ok_or("Не удалось открыть папку журнала: журнал не включён")?;
+    fs::create_dir_all(&folder).map_err(|error| format!("Не удалось открыть папку журнала: {error}"))?;
+    app.opener().open_path(folder.to_string_lossy().into_owned(), None::<&str>)
+        .map_err(|error| format!("Не удалось открыть папку журнала: {error}"))
+}
+
+#[tauri::command]
 fn connect_provider(provider: ProviderId, app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
     if provider == ProviderId::Chatgpt { return connect_chatgpt(app, backend); }
     let this = backend.inner().clone();
@@ -1587,6 +1950,7 @@ fn show_main_window(app: &tauri::AppHandle) -> Result<(), String> {
 fn install_hotkeys(app: &tauri::AppHandle, backend: &Arc<Backend>) {
     #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_some() && std::env::var("GDK_BACKEND").as_deref() != Ok("x11") {
+        journal::write(journal::Part::Keys, "нет глобальных сочетаний", &[("причина", "Wayland".into())]);
         backend.view.lock().unwrap().hotkey_error = Some("В Wayland открой настройки или создай комнату кнопкой в окне. Глобальные сочетания доступны в X11.".into());
         return;
     }
@@ -1595,6 +1959,9 @@ fn install_hotkeys(app: &tauri::AppHandle, backend: &Arc<Backend>) {
         let Some(action) = hotkeys::action(shortcut, event.state()) else { return; };
         if listener.closing.load(Ordering::Acquire) || listener.close_requested.load(Ordering::Acquire) { return; }
         match action {
+            hotkeys::HotkeyAction::ShowWindow => {
+                if let Err(error) = show_main_window(app) { listener.fail(app, error); }
+            }
             hotkeys::HotkeyAction::Screenshot => {
                 // The picture is taken before the window comes forward, so it shows what the user sees.
                 let this = listener.clone(); let handle = app.clone();
@@ -1617,12 +1984,14 @@ fn install_hotkeys(app: &tauri::AppHandle, backend: &Arc<Backend>) {
         }
     }).build();
     if let Err(error) = app.plugin(plugin) {
+        journal::write(journal::Part::Keys, "недоступны", &[("причина", error.to_string())]);
         backend.view.lock().unwrap().hotkey_error = Some(format!("Горячие клавиши недоступны: {error}"));
         return;
     }
     let mut failures = Vec::new();
     for (shortcut, _, label) in hotkeys::bindings() {
         if let Err(error) = app.global_shortcut().register(shortcut) {
+            journal::write(journal::Part::Keys, "не зарегистрировано", &[("сочетание", label.to_string()), ("причина", error.to_string())]);
             failures.push(format!("{label}: не удалось зарегистрировать сочетание, возможно, оно занято другим приложением. {error}"));
         }
     }
@@ -1643,16 +2012,14 @@ pub fn run() {
             let tauri::WindowEvent::CloseRequested { api, .. } = event else { return; };
             let backend = window.state::<Arc<Backend>>();
             let drain_capture = {
-                let mut view = backend.view.lock().unwrap();
+                let view = backend.view.lock().unwrap();
                 backend.close_requested.store(true, Ordering::Release);
-                if view.listening {
-                    api.prevent_close();
-                    view.audio_status = "Сохраняю последнюю фразу перед закрытием…".into(); true
-                } else { false }
+                if view.listening { api.prevent_close(); true } else { false }
             };
             if drain_capture {
+                // Listening closes the window once the queue is decoded, or `CLOSE_WAIT` has passed.
                 backend.stop_capture();
-                backend.emit(window.app_handle());
+                backend.change_issues(window.app_handle(), |issues| issues.stopping = true);
                 return;
             }
             let result = {
@@ -1671,11 +2038,18 @@ pub fn run() {
             pin_room, add_message, load_more_history, export_room, read_screenshot, search_rooms, recover_room, trash_room, restore_room,
             connect_chatgpt, connect_provider, cancel_provider_login, confirm_budget, confirm_claude_subscription, open_provider_usage,
             refresh_models, select_model, update_settings, update_window_appearance, open_usage_settings,
-            set_room_language, set_room_translation, set_room_prep, continue_translation, translate_missed, select_translation_model])
+            set_room_language, set_room_translation, set_room_prep, continue_translation, translate_missed, select_translation_model,
+            open_journal_folder])
         .setup(|app| {
             let workspace = workspace_path();
             let config_dir = app.path().app_config_dir()?;
             fs::create_dir_all(&config_dir)?;
+            journal::init(config_dir.join("logs"));
+            journal::catch_panics();
+            journal::write(journal::Part::App, "запуск", &[
+                ("версия", env!("CARGO_PKG_VERSION").to_string()),
+                ("система", format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)),
+            ]);
             let settings_file = config_dir.join("settings.json");
             let mut settings = fs::read(&settings_file).ok().and_then(|bytes| Settings::load(&bytes))
                 .unwrap_or_else(|| Settings::defaults(&workspace));
@@ -1781,6 +2155,7 @@ pub fn run() {
         .expect("Не удалось запустить While We Talk");
     app.run(|app, event| {
         if let tauri::RunEvent::Exit = event {
+            journal::write(journal::Part::App, "закрытие", &[]);
             if let Some(shortcuts) = app.try_state::<tauri_plugin_global_shortcut::GlobalShortcut<tauri::Wry>>() { let _ = shortcuts.unregister_all(); }
             app.state::<Arc<Backend>>().shutdown();
         }
@@ -2188,6 +2563,13 @@ mod turn_tests {
 mod screenshot_request_tests {
     use super::*;
     use base64::Engine;
+    /// A summary is requested as detailed, but the line of a detailed answer is not for it.
+    #[test]
+    fn a_summary_carries_no_line_of_an_answer_after_its_task() {
+        assert_eq!(task_note(true, true, ""), "");
+        assert_eq!(task_note(false, true, ""), context::DEEPER_ANSWER);
+        assert_eq!(task_note(false, false, ""), context::BRIEF_ANSWER);
+    }
     #[test]
     fn an_answer_shows_the_latest_unseen_screenshots_only_to_a_service_that_sees_pictures() {
         let directory = std::env::temp_dir().join(format!("sobesednik-shots-{:032x}", rand::random::<u128>()));
