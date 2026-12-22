@@ -191,6 +191,13 @@ fn validate_room(room:&Room) -> Result<(),String> {
 
 #[derive(Debug)]
 pub struct RoomStore { root:PathBuf, access:Mutex<()>, _process_lock:File }
+/// A closed store frees its lock at once. The lock belongs to the open file, and a child process that is
+/// starting holds a copy of every open file until it runs its own program: closing the file alone would
+/// leave the store locked until then.
+#[cfg(not(windows))]
+impl Drop for RoomStore {
+    fn drop(&mut self) { let _ = self._process_lock.unlock(); }
+}
 impl RoomStore {
     fn trash_directory(&self,create:bool)->Result<Option<PathBuf>,String> {
         let path=self.root.join("trash");
@@ -982,6 +989,16 @@ mod tests {
     fn exclusive_store_lock_is_released_on_drop() {
         let dir=TestDirectory::new();let first=RoomStore::open(dir.0.clone()).unwrap();
         assert!(RoomStore::open(dir.0.clone()).is_err());drop(first);assert!(RoomStore::open(dir.0.clone()).is_ok());
+    }
+    /// A child process holds a copy of every open file from its start until it runs its own program.
+    /// A store closed at that moment still opens again at once: the tests that reopen a store stand on it.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_closed_store_reopens_while_a_copy_of_its_lock_file_stays_open() {
+        let dir=TestDirectory::new();let first=RoomStore::open(dir.0.clone()).unwrap();
+        let copy=first._process_lock.try_clone().unwrap();
+        assert!(RoomStore::open(dir.0.clone()).is_err());drop(first);assert!(RoomStore::open(dir.0.clone()).is_ok());
+        drop(copy);
     }
     #[test]
     fn create_is_unique_and_pinned_rooms_sort_first() {
