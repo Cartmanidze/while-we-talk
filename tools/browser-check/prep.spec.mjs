@@ -25,11 +25,12 @@ const panel = page => page.getByRole('tabpanel', { name: prepName });
 const openPrep = page => page.getByRole('tab', { name: prepName }).click();
 const field = (page, name) => panel(page).getByRole('textbox', { name, exact: true });
 const button = (page, name) => panel(page).getByRole('button', { name, exact: true });
-const prep = { goal: 'Тренирую собеседование', context: 'Резюме: пять лет на Rust', answerStyle: 'Коротко, от первого лица' };
+const prep = { goal: 'Тренирую собеседование', context: 'Резюме: пять лет на Rust', answerStyle: 'Коротко, от первого лица', terms: 'Kubernetes, Иванов' };
 async function fillPrep(page, value = prep) {
   await field(page, 'Цель').fill(value.goal);
   await field(page, 'Контекст').fill(value.context);
   await field(page, 'Как отвечать').fill(value.answerStyle);
+  await field(page, 'Имена и термины').fill(value.terms);
 }
 async function savePrep(page) {
   await openPrep(page); await fillPrep(page); await button(page, 'Сохранить').click();
@@ -125,6 +126,7 @@ test('a new room takes the saved preparation and language but not translation', 
   await expect(field(page, 'Цель')).toHaveValue(prep.goal);
   await expect(field(page, 'Контекст')).toHaveValue(prep.context);
   await expect(field(page, 'Как отвечать')).toHaveValue(prep.answerStyle);
+  await expect(field(page, 'Имена и термины')).toHaveValue(prep.terms);
   await expect(language(page)).toHaveValue('en');
   await expect(translate).not.toBeChecked();
 });
@@ -157,6 +159,24 @@ test('too long a field cannot be saved', async ({ page }) => {
   await field(page, 'Цель').fill('я'.repeat(500));
   await expect(button(page, 'Сохранить')).toBeEnabled();
   await expect(panel(page).getByText('Сократи текст, чтобы сохранить', { exact: true })).toHaveCount(0);
+});
+
+test('a room with nothing but terms can be saved and copied', async ({ page }) => {
+  await openPrep(page);
+  await expect(panel(page).getByText('Слова для распознавания речи, через запятую или с новой строки. Чем короче список, тем лучше.', { exact: true })).toBeVisible();
+  await field(page, 'Имена и термины').fill('Kafka\nRedis');
+  await button(page, 'Сохранить').click();
+  await expect.poll(async () => (await calls(page, 'set_room_prep')).map(call => call.prep)).toEqual([{ goal: '', context: '', answerStyle: '', terms: 'Kafka\nRedis' }]);
+  await expect(button(page, 'Новая комната с такой же подготовкой')).toBeEnabled();
+});
+
+test('too long a list of terms cannot be saved', async ({ page }) => {
+  await openPrep(page);
+  await field(page, 'Имена и термины').fill('я'.repeat(401));
+  await expect(button(page, 'Сохранить')).toBeDisabled();
+  await expect(panel(page).getByText('401 из 400', { exact: true })).toHaveClass(/error-text/);
+  await field(page, 'Имена и термины').fill('я'.repeat(400));
+  await expect(button(page, 'Сохранить')).toBeEnabled();
 });
 
 test('invisible characters from a pasted resume are saved as spaces', async ({ page }) => {

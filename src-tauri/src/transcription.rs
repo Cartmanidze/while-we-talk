@@ -348,6 +348,14 @@ mod tests {
         assert!(header.len() < 4096, "{} bytes", header.len());
     }
     #[test]
+    fn the_terms_of_a_room_and_of_the_settings_together_fit_the_worker_header_limit() {
+        // The longest of each, in letters of four bytes. The lane and the length of the output sound add up to 30 bytes.
+        let hint = crate::core::recognition_hint(&"🙂".repeat(400), &"😀".repeat(400));
+        assert_eq!(hint.chars().count(), 802);
+        let header = transcribe_header(320000, &hint, SpeechLanguage::RuEn).to_string();
+        assert!(header.len() < 4096 - 64, "{} bytes", header.len());
+    }
+    #[test]
     fn a_result_without_a_known_language_is_refused() {
         let result = |language: &str| Transcription { text: "Hello".into(), seconds: 0.5, language: language.into() };
         for language in ["de", ""] {

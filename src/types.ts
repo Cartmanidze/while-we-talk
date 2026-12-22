@@ -88,8 +88,8 @@ export interface RoomRecoveryInfo {
   backupError: string | null;
   available: boolean;
 }
-/** What the user tells the model about a room: its goal, what to know and how to answer. */
-export interface RoomPrep { goal: string; context: string; answerStyle: string }
+/** What the user tells a model about a room (its goal, what to know, how to answer) and the terms speech recognition should expect in it. */
+export interface RoomPrep { goal: string; context: string; answerStyle: string; terms: string }
 export interface AppState {
   menuRequestId: number;
   hotkeyError: string | null;
@@ -157,7 +157,7 @@ export const emptyState: AppState = {
   rooms: [], trashRooms: [], deletionNotice: null, activeRoomId: null, focusEntryId: null, roomRecoveries: [], recoveryNotice: null,
   roomTitle: '', roomSummary: '', summaryStale: false,
   roomLanguage: 'ru', roomTranslate: false, translation: { working: false, stopped: null, missed: 0, missedRunning: false },
-  roomPrep: { goal: '', context: '', answerStyle: '' },
+  roomPrep: { goal: '', context: '', answerStyle: '', terms: '' },
   summaryBusy: false, historyTotal: 0, historyLimit: 200, contextStatus: '', compaction: null,
   listening: false, listeningNotice: null, audioReady: false, audioStatus: 'Готовлю распознавание речи…', busy: false,
   providers: { chatgpt: emptyProvider(), antigravity: emptyProvider(), claude: emptyProvider() },

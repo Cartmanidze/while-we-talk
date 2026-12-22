@@ -145,6 +145,19 @@ class InventedTextTests(unittest.TestCase):
             self.assertEqual(clean_text([invented]), '', invented)
         self.assertEqual(clean_text(['в Киеве.', 'Редактор субтитров О.Голубкина', 'Корректор В.Сухиашвили']), 'в Киеве.')
 
+    def test_subtitle_credits_in_any_verb_form_are_dropped(self):
+        # «Субтитры подогнали Симон.» came out of a run on noise alone.
+        for invented in ('Субтитры подогнали Симон.', 'Субтитры сделала DimaTorzok', 'Субтитры создавали DimaTorzok'):
+            self.assertEqual(clean_text([invented]), '', invented)
+        for spoken in ('Субтитры подогнали, осталось проверить.', 'Субтитры добавили вчера.'):
+            self.assertEqual(clean_text([spoken]), spoken)
+
+    def test_a_text_without_a_letter_or_a_digit_is_empty(self):
+        # On noise a model once returned a single full stop.
+        for nothing in ('.', '...', '— ?!', '♪'):
+            self.assertEqual(clean_text([nothing]), '', nothing)
+        self.assertEqual(clean_text(['— 100.']), '— 100.')
+
     def test_real_sentences_that_resemble_stock_phrases_are_kept(self):
         for spoken in ('Корректор уже посмотрел.', 'Субтитры сделал, осталось озвучить.', 'Субтитры добавил Петя.'):
             self.assertEqual(clean_text([spoken]), spoken)
@@ -279,6 +292,14 @@ class RecordingModel(PromptParts):
         # Language chances as faster-whisper reports them: (code, probability) pairs, the likeliest first.
         self.probabilities = list(probabilities)
         self.detections = 0
+        # How many times the worker asked for the language of a sound on its own, and how.
+        self.checks = 0
+        self.check_options = None
+
+    def detect_language(self, audio=None, vad_filter=False, **options):
+        self.checks += 1
+        self.check_options = dict(options, vad_filter=vad_filter)
+        return (self.probabilities[0][0] if self.probabilities else 'ru'), 0.0, self.probabilities
 
     def transcribe(self, audio, **options):
         self.audio = audio
@@ -486,6 +507,81 @@ class DecodingTests(unittest.TestCase):
             worker.transcribe(speech_like())
             self.assertEqual(len(worker.model.calls), 1)
 
+    def scripted(self, worker, texts):
+        """Makes the model return `texts` one pass after another. Returns the list the passes are recorded in."""
+        calls, queue = [], list(texts)
+
+        def decode(audio, **options):
+            calls.append(dict(options, short_window=worker.model.short_window))
+            return iter([Segment(queue.pop(0))]), Info('ru', [])
+
+        worker.model.transcribe = decode
+        return calls
+
+    def test_a_text_cut_at_a_comma_is_decoded_again_with_timestamps(self):
+        # Ten seconds of sound and two words that stop at a comma: `small` without timestamps did that.
+        worker = self.worker([])
+        calls = self.scripted(worker, ['Он сказал,', 'Он сказал, что придёт завтра.'])
+        self.assertEqual(worker.transcribe(speech_like(10))['text'], 'Он сказал, что придёт завтра.')
+        self.assertEqual([call['without_timestamps'] for call in calls], [True, False])
+        # 182 tokens for ten seconds, asked for twice less the start of the request: 4 tokens, then 3.
+        self.assertEqual([call['max_new_tokens'] for call in calls], [360, 361])
+
+    def test_the_longer_of_the_two_texts_is_kept(self):
+        worker = self.worker([])
+        calls = self.scripted(worker, ['Он сказал,', 'Он,'])
+        self.assertEqual(worker.transcribe(speech_like(10))['text'], 'Он сказал,')
+        self.assertEqual(len(calls), 2)
+
+    def test_a_text_is_short_below_1_4_words_for_a_second_of_sound(self):
+        # Five seconds: seven words are speech of that length, six are not.
+        for words, passes in (('раз, два, три, четыре, пять, шесть, семь,', 1), ('раз, два, три, четыре, пять, шесть,', 2)):
+            worker = self.worker([])
+            calls = self.scripted(worker, [words, words])
+            self.assertEqual(worker.transcribe(speech_like(5))['text'], words)
+            self.assertEqual(len(calls), passes, words)
+
+    def test_a_text_that_ends_a_sentence_is_not_decoded_again(self):
+        worker = self.worker([])
+        calls = self.scripted(worker, ['Он сказал.'])
+        self.assertEqual(worker.transcribe(speech_like(10))['text'], 'Он сказал.')
+        self.assertEqual(len(calls), 1)
+
+    def test_a_pass_with_timestamps_is_final(self):
+        for device, model in [('cpu', 'small'), ('cuda', 'custom')]:
+            worker = self.worker([], device=device)
+            worker.model_name = model
+            calls = self.scripted(worker, ['Он сказал,'])
+            self.assertEqual(worker.transcribe(speech_like(10))['text'], 'Он сказал,')
+            self.assertEqual(len(calls), 1, f'{model} on {device}')
+
+    def test_fast_turbo_decodes_a_cut_text_again_with_the_full_window(self):
+        worker = self.worker([])
+        worker.model_name = 'large-v3-turbo-fast'
+        calls = self.scripted(worker, ['Он сказал,', 'Он сказал, что придёт завтра.'])
+        self.assertEqual(worker.transcribe(speech_like(10))['text'], 'Он сказал, что придёт завтра.')
+        self.assertEqual([(call['short_window'], call['without_timestamps']) for call in calls], [(True, True), (False, False)])
+
+    def test_a_text_that_turbo_checked_for_repeats_is_not_decoded_a_third_time(self):
+        # The pass that settled the repeated words was the full one with timestamps: its comma is final.
+        worker = self.worker([])
+        worker.model_name = 'large-v3-turbo-fast'
+        calls = self.scripted(worker, ['Он сказал, он сказал,', 'Он сказал,', 'Он сказал, что придёт завтра.'])
+        self.assertEqual(worker.transcribe(speech_like(10))['text'], 'Он сказал,')
+        self.assertEqual(len(calls), 2)
+
+    def test_of_two_texts_with_as_many_words_the_first_stays(self):
+        worker = self.worker([])
+        calls = self.scripted(worker, ['Он сказал,', 'Он говорил.'])
+        self.assertEqual(worker.transcribe(speech_like(10))['text'], 'Он сказал,')
+        self.assertEqual(len(calls), 2)
+
+    def test_a_second_cut_text_is_not_decoded_a_third_time(self):
+        worker = self.worker([])
+        calls = self.scripted(worker, ['Он сказал,', 'Он сказал, что придёт,'])
+        self.assertEqual(worker.transcribe(speech_like(10))['text'], 'Он сказал, что придёт,')
+        self.assertEqual(len(calls), 2)
+
 
 class LimitTests(unittest.TestCase):
     def worker(self, probabilities=()):
@@ -592,6 +688,69 @@ class LanguageTests(unittest.TestCase):
         lines = finished.stdout.splitlines()
         self.assertEqual(len(lines), 2, finished.stderr.decode(errors='replace'))
         self.assertEqual(json.loads(lines[1]), {'type': 'error', 'message': 'invalid_language'})
+
+
+class StockPhraseTests(unittest.TestCase):
+    """Texts Whisper writes over melodies and chimes. One stays when the sound is likely to be Russian or English speech."""
+
+    def heard(self, text, room, probabilities):
+        worker = WhisperInference(None, 'auto')
+        worker.device = 'cuda'
+        worker.model, worker.model_name = RecordingModel([f' {text} '], probabilities), 'small'
+        return worker.transcribe(speech_like(), '', room)['text'], worker.model
+
+    def test_a_stock_phrase_over_sound_unlike_speech_is_dropped(self):
+        for invented in ('Thank you.', 'Thanks.', 'you', 'Bye.', 'Bye-bye.', "We'll be right back.",
+                         "We'll see you next time.", 'See you next time.', 'All right.', 'Amen.', 'uh', 'Oh.',
+                         'Okay.', "What's up?", "What's", 'Hello, everyone.'):
+            text, model = self.heard(invented, 'en', [('en', 0.33), ('cy', 0.3), ('ru', 0.05)])
+            self.assertEqual(text, '', invented)
+            self.assertEqual(model.checks, 1, invented)
+            # The language is asked of the same speech the text came from.
+            self.assertIs(model.check_options['vad_filter'], True)
+
+    def test_a_stock_phrase_said_aloud_stays(self):
+        self.assertEqual(self.heard('Thank you.', 'en', [('en', 0.8), ('ru', 0.1)])[0], 'Thank you.')
+        # The boundary itself is on the side of speech.
+        self.assertEqual(self.heard('Thank you.', 'en', [('en', 0.7)])[0], 'Thank you.')
+        self.assertEqual(self.heard('Thank you.', 'en', [('en', 0.69)])[0], '')
+
+    def test_russian_and_english_count_together_in_every_room(self):
+        # The people who use the app speak both: an accent moves the likelihood from one to the other.
+        self.assertEqual(self.heard('Thank you.', 'en', [('en', 0.45), ('ru', 0.3)])[0], 'Thank you.')
+        self.assertEqual(self.heard('Okay.', 'en', [('ru', 0.6), ('en', 0.2)])[0], 'Okay.')
+        # English said aloud in a Russian room is speech too.
+        self.assertEqual(self.heard('Thank you.', 'ru', [('en', 0.9), ('ru', 0.02)])[0], 'Thank you.')
+        self.assertEqual(self.heard('Ух!', 'ru', [('ru', 0.8)])[0], 'Ух!')
+        # A sound that is neither is no speech in any room.
+        for invented in ('ДИНАМИЧНАЯ МУЗЫКА', 'М-м-м', 'Ух!'):
+            self.assertEqual(self.heard(invented, 'ru', [('ja', 0.5), ('ru', 0.3)])[0], '', invented)
+        self.assertEqual(self.heard('you', 'en', [('cy', 0.6), ('en', 0.05)])[0], '')
+        self.assertEqual(self.heard('you', 'ru', [('cy', 0.6), ('en', 0.05)])[0], '')
+
+    def test_a_mixed_room_adds_both_languages_and_checks_nothing_twice(self):
+        # The pass that decoded the phrase has already weighed the languages.
+        dropped, model = self.heard('Thank you.', 'ru+en', [('en', 0.4), ('ru', 0.2)])
+        self.assertEqual((dropped, model.checks), ('', 0))
+        kept, model = self.heard('Thank you.', 'ru+en', [('en', 0.5), ('ru', 0.25)])
+        self.assertEqual((kept, model.checks), ('Thank you.', 0))
+
+    def test_a_mixed_room_without_language_chances_checks_the_language_itself(self):
+        worker = WhisperInference(None, 'auto')
+        worker.device = 'cuda'
+        worker.model, worker.model_name = RecordingModel([], [('en', 0.3)]), 'small'
+        worker.model.transcribe = lambda audio, **options: (iter([Segment(' Thank you. ')]), Info('en', None))
+        self.assertEqual(worker.transcribe(speech_like(), '', 'ru+en')['text'], '')
+        self.assertEqual(worker.model.checks, 1)
+
+    def test_a_stock_phrase_inside_real_speech_is_never_touched(self):
+        for spoken, room in (('Thank you, see you tomorrow.', 'en'), ('Классная музыка играет.', 'ru')):
+            text, model = self.heard(spoken, room, [('en', 0.1)])
+            self.assertEqual((text, model.checks), (spoken, 0))
+
+    def test_ordinary_text_costs_no_language_check(self):
+        text, model = self.heard('Сделали SSR.', 'ru', [('ru', 0.1)])
+        self.assertEqual((text, model.checks), ('Сделали SSR.', 0))
 
 
 class FakeNetwork:

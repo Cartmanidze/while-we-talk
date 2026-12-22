@@ -1040,8 +1040,9 @@ fn spawn_decoder(this: Arc<Backend>, app: tauri::AppHandle, queue: Arc<early::Wo
                         queue.abort();
                         break;
                     }
-                    let hint = this.view.lock().unwrap().settings.whisper_hint.clone();
-                    let language = this.session.lock().unwrap().room.as_ref().map(|room| room.language).unwrap_or_default();
+                    // Read anew for every phrase: the terms and the language may change while the capture runs.
+                    let global = this.view.lock().unwrap().settings.whisper_hint.clone();
+                    let (hint, language) = this.session.lock().unwrap().recognition(&global);
                     let (waited, length) = match &job {
                         early::Job::Phrase(p) => (taken.saturating_duration_since(p.ready_at), Some(early::length(p))),
                         early::Job::Early(_) => (Duration::ZERO, None),

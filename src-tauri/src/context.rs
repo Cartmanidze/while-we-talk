@@ -778,7 +778,7 @@ mod tests {
         assert!(plan.accept_summary(chunk.id, "again").is_err());
     }
 
-    fn prep() -> RoomPrep { RoomPrep { goal: "Тренирую собеседование на Rust".into(), context: "Резюме: пять лет на Rust".into(), answer_style: "От первого лица, коротко".into() } }
+    fn prep() -> RoomPrep { RoomPrep { goal: "Тренирую собеседование на Rust".into(), context: "Резюме: пять лет на Rust".into(), answer_style: "От первого лица, коротко".into(), ..Default::default() } }
 
     #[test]
     fn an_empty_preparation_leaves_only_the_new_language_rule() {
@@ -787,8 +787,12 @@ mod tests {
         assert!(plain.starts_with("Задача: пойми по последним репликам") && plain.contains("Пиши по-русски, если указания комнаты не требуют другого языка."));
         assert!(!plain.contains("ответь по-русски"));
         for absent in ["Подготовка комнаты", "Цель комнаты", "Как отвечать", "КОНТЕКСТ КОМНАТЫ"] { assert!(!plain.contains(absent), "{absent}"); }
-        let spaces = RoomPrep { goal: " ".into(), context: "\n".into(), answer_style: "\t".into() };
+        let spaces = RoomPrep { goal: " ".into(), context: "\n".into(), answer_style: "\t".into(), ..Default::default() };
         assert_eq!(answer_prompt(&entries, "", 0, 5000, &spaces).unwrap(), plain);
+        // The terms of a room are for the recogniser: no request to a model carries them.
+        let terms = RoomPrep { terms: "ТЕРМИН-МЕТКА".into(), ..Default::default() };
+        assert_eq!(answer_prompt(&entries, "", 0, 5000, &terms).unwrap(), plain);
+        assert_eq!(summary_prompt(&entries, "", 0, 5000, &terms).unwrap(), summary_prompt(&entries, "", 0, 5000, &RoomPrep::default()).unwrap());
         assert_eq!(summary_prompt(&entries, "", 0, 5000, &spaces).unwrap(), summary_prompt(&entries, "", 0, 5000, &RoomPrep::default()).unwrap());
     }
     #[test]
@@ -1337,14 +1341,14 @@ mod stress_tests {
         // The id and the translation of an entry reach neither the compression nor the answer.
         let entries: Vec<_> = (0..200).map(|i| TranscriptEntry { id: format!("ID-МЕТКА-{i}"), translation: Some("ПЕРЕВОД-МЕТКА".into()),
             ..entry(i, format!("{i}: {}", "строка🙂".repeat(50))) }).collect();
-        let prep = RoomPrep { goal: "ЦЕЛЬ-МЕТКА".into(), context: "КОНТЕКСТ-МЕТКА".into(), answer_style: "СТИЛЬ-МЕТКА".into() };
+        let prep = RoomPrep { goal: "ЦЕЛЬ-МЕТКА".into(), context: "КОНТЕКСТ-МЕТКА".into(), answer_style: "СТИЛЬ-МЕТКА".into(), terms: "ТЕРМИН-МЕТКА".into() };
         let calls = Cell::new(0);
         let result = prepare_with(entries, MemoryCheckpoint { memory: String::new(), through: 0 }, 8192, false, &prep,
             |chunk| { calls.set(calls.get() + 1); assert!(!chunk.prompt.contains("МЕТКА")); ready(Ok(receipt_summary(&chunk))) },
             |_| Ok(()), || false).await.unwrap();
         assert!(calls.get() > 0 && result.prompt.len() <= 8192);
         for mark in ["ЦЕЛЬ-МЕТКА", "КОНТЕКСТ-МЕТКА", "СТИЛЬ-МЕТКА"] { assert!(result.prompt.contains(mark), "{mark}"); }
-        assert!(!result.prompt.contains("ID-МЕТКА") && !result.prompt.contains("ПЕРЕВОД-МЕТКА"));
+        assert!(!result.prompt.contains("ID-МЕТКА") && !result.prompt.contains("ПЕРЕВОД-МЕТКА") && !result.prompt.contains("ТЕРМИН-МЕТКА"));
     }
     #[tokio::test]
     async fn a_compression_alone_stops_at_its_target_and_rebuilds_an_oversized_memory() {

@@ -194,15 +194,18 @@ pub enum SpeechLanguage {
 impl SpeechLanguage {
     pub fn code(self) -> &'static str { match self { Self::Ru => "ru", Self::En => "en", Self::RuEn => "ru+en" } }
 }
-/// What the user tells the model about a room: why it exists, what to know and how to answer.
+/// What the user tells the app about a room. A model reads why the room exists, what to know and how to answer.
+/// The recogniser gets the names and terms to expect: no model reads those.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct RoomPrep { pub goal: String, pub context: String, pub answer_style: String }
+pub struct RoomPrep { pub goal: String, pub context: String, pub answer_style: String, pub terms: String }
 pub const MAX_PREP_GOAL_CHARS: usize = 500;
 pub const MAX_PREP_CONTEXT_CHARS: usize = 8000;
 pub const MAX_PREP_STYLE_CHARS: usize = 2000;
+/// The same as for the terms in the settings.
+pub const MAX_PREP_TERMS_CHARS: usize = 400;
 impl RoomPrep {
-    /// All three fields hold nothing but spaces.
+    /// The three fields a model reads hold nothing but spaces. The terms go to the recogniser and do not count.
     pub fn is_empty(&self) -> bool {
         [&self.goal, &self.context, &self.answer_style].into_iter().all(|text| text.trim().is_empty())
     }
@@ -211,12 +214,31 @@ impl RoomPrep {
         if self.goal.chars().count() > MAX_PREP_GOAL_CHARS { return Err("Цель должна быть не длиннее 500 знаков".into()); }
         if self.context.chars().count() > MAX_PREP_CONTEXT_CHARS { return Err("Контекст должен быть не длиннее 8 000 знаков".into()); }
         if self.answer_style.chars().count() > MAX_PREP_STYLE_CHARS { return Err("Указания «Как отвечать» должны быть не длиннее 2 000 знаков".into()); }
+        if self.terms.chars().count() > MAX_PREP_TERMS_CHARS { return Err("Имена и термины должны быть не длиннее 400 знаков".into()); }
         let has_control = |text: &String| text.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'));
-        if [&self.goal, &self.context, &self.answer_style].into_iter().any(has_control) {
+        if [&self.goal, &self.context, &self.answer_style, &self.terms].into_iter().any(has_control) {
             return Err("Подготовка не должна содержать управляющие символы".into());
         }
         Ok(())
     }
+}
+/// What the recogniser is told to expect in a phrase: the terms of the room, then the terms from the settings.
+/// Whisper reads only the beginning of a long list, so the room comes first. Items are split at commas and line
+/// breaks, cleared of control characters and joined with ", ". An item that repeats an earlier one, whatever the
+/// case of its letters, is left out. Each list is read up to its limit: a room file is not checked when it is
+/// read, and the request to the recogniser must fit one line of its worker.
+pub fn recognition_hint(room: &str, global: &str) -> String {
+    let (mut items, mut seen): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    for (list, limit) in [(room, MAX_PREP_TERMS_CHARS), (global, MAX_HINT_CHARS)] {
+        let list: String = list.chars().take(limit).collect();
+        for item in list.split([',', '\n', '\r']) {
+            let item: String = item.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+            let item = item.split_whitespace().collect::<Vec<_>>().join(" ");
+            let key = item.to_lowercase();
+            if !item.is_empty() && !seen.contains(&key) { seen.push(key); items.push(item); }
+        }
+    }
+    items.join(", ")
 }
 /// Starts a phrase whose sound may have lost words.
 pub const UNRELIABLE_MARK: &str = "[Возможен пропуск речи]";
@@ -715,11 +737,11 @@ mod tests {
     #[test]
     fn the_window_state_starts_with_an_empty_preparation() {
         let state = serde_json::to_value(AppState::new(Settings::defaults(Path::new("C:/test")))).unwrap();
-        assert_eq!(state["roomPrep"], serde_json::json!({"goal":"","context":"","answerStyle":""}));
+        assert_eq!(state["roomPrep"], serde_json::json!({"goal":"","context":"","answerStyle":"","terms":""}));
     }
     #[test]
     fn preparation_limits_count_letters_and_refuse_control_characters() {
-        let prep = |goal: &str, context: &str, style: &str| RoomPrep { goal: goal.into(), context: context.into(), answer_style: style.into() };
+        let prep = |goal: &str, context: &str, style: &str| RoomPrep { goal: goal.into(), context: context.into(), answer_style: style.into(), ..Default::default() };
         assert!(prep(&"🙂".repeat(500), &"я".repeat(8000), &"a".repeat(2000)).validate().is_ok());
         assert!(prep("Цель\nвторая строка\tи табуляция\r\n", "", "").validate().is_ok());
         assert_eq!(prep(&"я".repeat(501), "", "").validate().unwrap_err(), "Цель должна быть не длиннее 500 знаков");
@@ -734,13 +756,47 @@ mod tests {
     #[test]
     fn a_preparation_of_spaces_is_empty() {
         assert!(RoomPrep::default().is_empty());
-        assert!(RoomPrep { goal: "  ".into(), context: "\n\t".into(), answer_style: String::new() }.is_empty());
+        assert!(RoomPrep { goal: "  ".into(), context: "\n\t".into(), ..Default::default() }.is_empty());
         assert!(!RoomPrep { answer_style: "Коротко".into(), ..Default::default() }.is_empty());
     }
     #[test]
     fn the_preparation_reads_and_writes_the_window_names() {
         let prep: RoomPrep = serde_json::from_str(r#"{"goal":"Цель","answerStyle":"Коротко"}"#).unwrap();
-        assert_eq!(prep, RoomPrep { goal: "Цель".into(), context: String::new(), answer_style: "Коротко".into() });
-        assert_eq!(serde_json::to_value(&prep).unwrap(), serde_json::json!({"goal":"Цель","context":"","answerStyle":"Коротко"}));
+        assert_eq!(prep, RoomPrep { goal: "Цель".into(), answer_style: "Коротко".into(), ..Default::default() });
+        assert_eq!(serde_json::to_value(&prep).unwrap(), serde_json::json!({"goal":"Цель","context":"","answerStyle":"Коротко","terms":""}));
+    }
+    #[test]
+    fn the_terms_of_a_room_are_limited_and_checked_like_the_rest_of_its_preparation() {
+        let terms = |text: &str| RoomPrep { terms: text.into(), ..Default::default() };
+        assert!(terms(&"🙂".repeat(400)).validate().is_ok());
+        assert!(terms("Kafka, Redis\nИванов\tПетров").validate().is_ok());
+        assert_eq!(terms(&"я".repeat(401)).validate().unwrap_err(), "Имена и термины должны быть не длиннее 400 знаков");
+        assert_eq!(terms("a\u{7}b").validate().unwrap_err(), "Подготовка не должна содержать управляющие символы");
+    }
+    #[test]
+    fn a_room_saved_before_the_terms_existed_opens_with_none() {
+        let prep: RoomPrep = serde_json::from_str(r#"{"goal":"Цель","context":"","answerStyle":""}"#).unwrap();
+        assert_eq!(prep.terms, "");
+        assert_eq!(serde_json::to_value(RoomPrep { terms: "Kafka".into(), ..Default::default() }).unwrap()["terms"], "Kafka");
+    }
+    #[test]
+    fn the_terms_are_for_the_recogniser_and_leave_the_preparation_empty_for_the_model() {
+        assert!(RoomPrep { terms: "Kafka".into(), ..Default::default() }.is_empty());
+    }
+    #[test]
+    fn the_recogniser_hears_the_terms_of_the_room_first_and_each_term_once() {
+        assert_eq!(recognition_hint("Kafka, Redis\nИванов", "SSR, redis, спринт"), "Kafka, Redis, Иванов, SSR, спринт");
+        assert_eq!(recognition_hint("", " SSR, метатеги "), "SSR, метатеги");
+        assert_eq!(recognition_hint("Kafka", ""), "Kafka");
+        assert_eq!(recognition_hint(" ,\n, \r\n", " , "), "");
+        assert_eq!(recognition_hint("Entity\u{7}Framework,\tgRPC", ""), "Entity Framework, gRPC");
+        assert_eq!(recognition_hint("Разговор про SSR и метатеги", ""), "Разговор про SSR и метатеги");
+    }
+    #[test]
+    fn a_list_longer_than_its_limit_is_cut_before_it_reaches_the_recogniser() {
+        // A room file is not checked when it is read. Edited by hand, it must not grow the request to the
+        // recogniser past what its worker accepts: 400 letters of each list, a comma and a space between them.
+        let hint = recognition_hint(&"я".repeat(5000), &"ё".repeat(5000));
+        assert_eq!((hint.chars().count(), hint.chars().filter(|c| *c == 'я').count(), hint.chars().filter(|c| *c == 'ё').count()), (802, 400, 400));
     }
 }

@@ -1,4 +1,4 @@
-use crate::{core::{AnswerState, Conversation, RoomPrep, SpeechLanguage}, rooms::{Room, RoomRecoveryResult, RoomStore}};
+use crate::{core::{recognition_hint, AnswerState, Conversation, RoomPrep, SpeechLanguage}, rooms::{Room, RoomRecoveryResult, RoomStore}};
 use crate::{providers::ProviderId, translation::{Batch, Outcome, TranslationView, Translator}};
 use crate::{compaction::{Compactor, Job}, context::MemoryCheckpoint};
 use std::{sync::Arc, time::{Duration, Instant}};
@@ -135,6 +135,12 @@ impl RoomSession {
     pub fn set_language(&mut self, room_id: &str, language: SpeechLanguage) -> Result<(), String> {
         self.open_room(room_id)?.language = language;
         self.save()
+    }
+    /// What the recogniser gets with every phrase: the terms to expect (those of the open room, then
+    /// `global_hint` from the settings) and the speech language of the room.
+    pub fn recognition(&self, global_hint: &str) -> (String, SpeechLanguage) {
+        let (terms, language) = self.room.as_ref().map_or(("", SpeechLanguage::default()), |room| (room.prep.terms.as_str(), room.language));
+        (recognition_hint(terms, global_hint), language)
     }
     /// The preparation of the open room `room_id`. The next answer or summary reads it.
     pub fn set_prep(&mut self, room_id: &str, prep: RoomPrep) -> Result<(), String> {
@@ -673,7 +679,7 @@ mod tests {
         let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
         let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());session.create().unwrap();
         let id=session.room.as_ref().unwrap().id.clone();
-        let prep=RoomPrep{goal:"Собеседование".into(),context:"Резюме".into(),answer_style:"Коротко".into()};
+        let prep=RoomPrep{goal:"Собеседование".into(),context:"Резюме".into(),answer_style:"Коротко".into(),terms:"Kafka, Иванов".into()};
         session.set_prep(&id,prep.clone()).unwrap();
         assert!(session.set_prep("0123456789abcdef0123456789abcdef",RoomPrep::default()).unwrap_err().contains("Комната уже сменилась"));
         assert!(session.set_prep(&id,RoomPrep{goal:"я".repeat(501),..prep.clone()}).is_err());
@@ -687,7 +693,7 @@ mod tests {
         let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
         let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());session.create().unwrap();
         let id=session.room.as_ref().unwrap().id.clone();
-        let prep=RoomPrep{goal:"Собеседование".into(),context:"Резюме".into(),answer_style:"По-английски".into()};
+        let prep=RoomPrep{goal:"Собеседование".into(),context:"Резюме".into(),answer_style:"По-английски".into(),terms:"Kafka, Иванов".into()};
         session.add_utterance("user","Первый вопрос",Instant::now()).unwrap();
         session.set_language(&id,SpeechLanguage::En).unwrap();session.set_translate(&id,true).unwrap();
         session.set_prep(&id,prep.clone()).unwrap();session.set_summary("Итог".into(),1).unwrap();
@@ -700,6 +706,19 @@ mod tests {
         assert!(session.conversation.entries().is_empty());
         let original=session.store.load(&id).unwrap();
         assert_eq!((original.entries.len(),original.translate,original.prep),(1,true,prep));
+        drop(session);cleanup(path);
+    }
+    #[test]
+    fn every_phrase_is_decoded_with_the_terms_and_the_language_of_the_open_room() {
+        let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
+        let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());
+        // Without a room only the terms from the settings are left.
+        assert_eq!(session.recognition(" SSR, метатеги "),("SSR, метатеги".to_string(),SpeechLanguage::default()));
+        session.create().unwrap();
+        let id=session.room.as_ref().unwrap().id.clone();
+        session.set_prep(&id,RoomPrep{terms:"Kafka\nRedis".into(),..Default::default()}).unwrap();
+        session.set_language(&id,SpeechLanguage::En).unwrap();
+        assert_eq!(session.recognition("SSR, kafka"),("Kafka, Redis, SSR".to_string(),SpeechLanguage::En));
         drop(session);cleanup(path);
     }
 }

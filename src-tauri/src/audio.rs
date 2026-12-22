@@ -86,6 +86,25 @@ const FAINT_LEAD: Duration = Duration::from_millis(200);
 const LEVEL_FRAMES: usize = SAMPLE_RATE as usize * 120 / 1000;
 // Once a phrase contains a clear voice, keep its original pause and early-copy timing.
 const CLEAR_VOICE: f32 = VOICE_THRESHOLD * 4.0;
+// Quiet speech does not always rise: a word can fade for a second without one sharp syllable. While a phrase is
+// open, a quiet sound keeps it going if it stands this many times above the background of its source…
+const HOLD_FLOOR_RISE: f32 = 3.0;
+/// …and is at least this part of the mean loudness of the voiced blocks of the phrase.
+const HOLD_VOICE_PART: f32 = 0.33;
+/// The sound that held a phrase counts as its voice only if the phrase ends this much quieter than that sound
+/// was. A fan that switched on never comes down, and never becomes a phrase.
+const HELD_END_PART: f32 = 0.5;
+/// The background of a source is its quietest stretch of this length…
+const FLOOR_CHUNK_FRAMES: usize = SAMPLE_RATE as usize / 10;
+/// …among the last this many: three seconds.
+const FLOOR_CHUNKS: usize = 30;
+/// Mean power up to this is digital silence. A source that plays nothing tells nothing about its noise.
+const DIGITAL_SILENCE_POWER: f32 = 1e-10;
+/// A microphone that heard this much clear voice in one phrase…
+const CONFIDENT_FRAMES: usize = SAMPLE_RATE as usize / 5;
+/// …weighs quiet sounds by the usual rules this long after its last clear block: next to a clear voice they are
+/// rustle, keys and what is left of an echo. The sound of the computer has many voices and keeps no such memory.
+const CONFIDENT_FOR: Duration = Duration::from_secs(120);
 const QUIET_BOUNDARY_THRESHOLD: f32 = 0.0001; // -80 dBFS, well below the speech gate.
 /// An early copy is taken after this long without a voice, all of it flat silence…
 const EARLY_SILENCE: Duration = Duration::from_millis(250);
@@ -115,10 +134,39 @@ fn closing_pause(frames: usize) -> Duration {
     Duration::from_millis(match frames / SAMPLE_RATE as usize { 0..=4 => 650, 5..=9 => 400, 10..=14 => 250, _ => 180 })
 }
 
+#[derive(Clone, Copy)]
 struct AudioBlock {
     frames: usize,
     level: f32,
     voiced: bool,
+    /// Not a voice by itself, but it kept the phrase going.
+    held: bool,
+}
+
+/// The background of a stream: its quietest 100 ms among the last three seconds that hold any signal.
+#[derive(Default)]
+struct Floor {
+    /// Mean power of each finished chunk, the oldest first.
+    chunks: VecDeque<f32>,
+    /// The chunk being filled.
+    energy: f32,
+    frames: usize,
+}
+impl Floor {
+    fn push(&mut self, level: f32, frames: usize) {
+        self.energy += level * level * frames as f32;
+        self.frames += frames;
+        if self.frames < FLOOR_CHUNK_FRAMES { return; }
+        self.chunks.push_back(self.energy / self.frames as f32);
+        (self.energy, self.frames) = (0.0, 0);
+        if self.chunks.len() > FLOOR_CHUNKS { self.chunks.pop_front(); }
+    }
+    /// None before the first chunk: nothing is known yet. Zero when all that came was digital silence.
+    fn level(&self) -> Option<f32> {
+        if self.chunks.is_empty() { return None; }
+        let quietest = self.chunks.iter().copied().filter(|power| *power > DIGITAL_SILENCE_POWER).reduce(f32::min);
+        Some(quietest.map_or(0.0, f32::sqrt))
+    }
 }
 
 // Keep a bounded, per-capture reference. A microphone phrase can finish before the
@@ -215,6 +263,23 @@ struct Segmenter {
     early: Option<u64>,
     /// When the last block of the phrase ended.
     heard_until: Option<Instant>,
+    /// The background of this source. It outlives phrases and starts anew after a gap in the stream.
+    floor: Floor,
+    /// Loudness of the voiced blocks of the phrase, summed frame by frame: their mean is the voice of the phrase.
+    voiced_level: f32,
+    /// The blocks that only held the phrase: their frames and their loudness, summed the same way.
+    held_frames: usize,
+    held_level: f32,
+    /// Voiced frames with no pause between them long enough to close a short phrase: the run that goes on now,
+    /// where its last block ended, and the longest run of the phrase. Without the hold each run would have been
+    /// a phrase of its own.
+    run_frames: usize,
+    run_end: Option<Instant>,
+    best_run: usize,
+    /// Frames of clear voice in the phrase.
+    clear_frames: usize,
+    /// Until when this source keeps the usual rules for quiet sounds. Only a microphone follows it.
+    confident_until: Option<Instant>,
 }
 impl Segmenter {
     fn new(source: AudioSource) -> Self {
@@ -223,7 +288,9 @@ impl Segmenter {
                playback: Playback::default(), track_id: TRACK_IDS.fetch_add(1, Ordering::Relaxed),
                recent_level: None, clear_voice: false, faint_start: None,
                started: None, last_voice: None, voiced_frames: 0, unreliable: false,
-               early_copies: false, background: None, flat_frames: 0, early: None, heard_until: None }
+               early_copies: false, background: None, flat_frames: 0, early: None, heard_until: None,
+               floor: Floor::default(), voiced_level: 0.0, held_frames: 0, held_level: 0.0,
+               run_frames: 0, run_end: None, best_run: 0, clear_frames: 0, confident_until: None }
     }
     fn playback_for(&self, frames: usize, end: Instant) -> Vec<f32> {
         if self.source == AudioSource::Microphone { self.playback.reference(end, frames) } else { Vec::new() }
@@ -242,12 +309,21 @@ impl Segmenter {
             if self.samples.is_empty() && self.pre_end.is_some_and(|end| now.saturating_duration_since(end) > Duration::from_millis(100)) {
                 self.pre.clear();
                 self.recent_level = None;
+                self.floor = Floor::default();
             }
+            // The background as it was before this block: a block is not weighed against itself.
+            let floor = self.floor.level();
+            self.floor.push(level, block.len());
             let recent = self.recent_level.get_or_insert(level);
             let heard = |threshold: f32, rise: f32| level >= VOICE_THRESHOLD
                 || (!self.clear_voice && level >= threshold && level > rise * *recent);
-            let voiced = heard(QUIET_VOICE_THRESHOLD, QUIET_RISE);
+            let confident = self.source == AudioSource::Microphone && self.confident_until.is_some_and(|until| now < until);
             let usual = heard(USUAL_VOICE_THRESHOLD, USUAL_RISE);
+            let voiced = if confident { usual } else { heard(QUIET_VOICE_THRESHOLD, QUIET_RISE) };
+            // Speech that goes on without a rise. A phrase with a clear voice ends as it always did.
+            let voice = if self.voiced_frames > 0 { self.voiced_level / self.voiced_frames as f32 } else { 0.0 };
+            let held = !voiced && !confident && !self.clear_voice && !self.samples.is_empty() && voice > 0.0
+                && floor.is_some_and(|floor| level >= QUIET_VOICE_THRESHOLD.max(HOLD_FLOOR_RISE * floor).max(HOLD_VOICE_PART * voice));
             *recent += (level - *recent) * (block.len() as f32 / LEVEL_FRAMES as f32);
             if usual {
                 if self.faint_start.take().is_some_and(|faint| now.saturating_duration_since(faint) <= FAINT_LEAD) { self.begin_anew(); }
@@ -270,19 +346,32 @@ impl Segmenter {
                 // That sound enters in short blocks: the background is its quietest stretch.
                 for start in (0..self.samples.len()).step_by(PRE_BLOCK_FRAMES) {
                     let end = (start + PRE_BLOCK_FRAMES).min(self.samples.len());
-                    self.blocks.push(AudioBlock { frames: end - start, level: rms(&self.samples[start..end]), voiced: false });
+                    self.blocks.push(AudioBlock { frames: end - start, level: rms(&self.samples[start..end]), voiced: false, held: false });
                     self.weigh(false);
                 }
                 self.pre_end = None;
             }
             let take = block.len().min(MAX_FRAMES - self.samples.len());
             self.samples.extend_from_slice(&block[..take]);
-            self.blocks.push(AudioBlock { frames: take, level, voiced });
+            self.blocks.push(AudioBlock { frames: take, level, voiced, held });
             let ended = now + frames_duration(take);
             self.heard_until = Some(ended);
-            if voiced { self.voiced_frames += take; self.last_voice = Some(ended); }
+            if voiced {
+                self.voiced_frames += take;
+                self.voiced_level += level * take as f32;
+                self.last_voice = Some(ended);
+                self.extend_run(now, ended, take);
+            } else if held {
+                self.held_frames += take;
+                self.held_level += level * take as f32;
+                self.last_voice = Some(ended);
+            }
+            if level >= CLEAR_VOICE {
+                self.clear_frames += take;
+                if self.clear_frames >= CONFIDENT_FRAMES { self.confident_until = Some(ended + CONFIDENT_FOR); }
+            }
             // Before the phrase may close: the block that closes it can still cancel the early copy.
-            self.weigh(voiced);
+            self.weigh(voiced || held);
             offset += take;
             if self.samples.len() == MAX_FRAMES {
                 output.push(self.split_at_quietest(ended));
@@ -298,7 +387,34 @@ impl Segmenter {
         self.pre.extend(&self.samples[kept..]);
         self.samples.clear();
         self.blocks.clear();
-        self.voiced_frames = 0;
+        self.reset_counts();
+    }
+    /// The counts of a phrase start anew: for a new phrase, and for the remainder of a split one.
+    fn reset_counts(&mut self) {
+        (self.voiced_frames, self.voiced_level, self.held_frames, self.held_level, self.clear_frames) = (0, 0.0, 0, 0.0, 0);
+        (self.run_frames, self.run_end, self.best_run) = (0, None, 0);
+    }
+    /// Takes a voiced block from `start` to `end` into the runs of the phrase. A pause that closes a short phrase
+    /// ends a run.
+    fn extend_run(&mut self, start: Instant, end: Instant, frames: usize) {
+        if self.run_end.is_some_and(|last| start.saturating_duration_since(last) >= closing_pause(0)) { self.run_frames = 0; }
+        self.run_frames += frames;
+        self.run_end = Some(end);
+        self.best_run = self.best_run.max(self.run_frames);
+    }
+    /// The frames that count towards the 200 ms a phrase needs. Without held sound: the voiced ones. With it: the
+    /// voiced and the held ones once the sound has come down: the last 200 ms before `now` are no louder than
+    /// HELD_END_PART of the held sound, and time without packets is silence. Held sound that never came down was
+    /// no speech: the phrase is worth its longest run of voiced frames, as if nothing had held it.
+    fn counted(&self, now: Instant) -> usize {
+        if self.held_frames == 0 { return self.voiced_frames; }
+        let window = SAMPLE_RATE as usize / 5;
+        let idle = self.heard_until.map_or(0, |heard| (now.saturating_duration_since(heard).as_secs_f64() * SAMPLE_RATE as f64) as usize);
+        let end = if idle >= window { 0.0 } else {
+            let (frames, level) = self.tail_level(window - idle);
+            if idle == 0 { level } else { (level * level * frames as f32 / (frames + idle) as f32).sqrt() }
+        };
+        if end <= HELD_END_PART * self.held_level / self.held_frames as f32 { self.voiced_frames + self.held_frames } else { self.best_run }
     }
     fn expire(&mut self, now: Instant) -> Option<AudioSegment> {
         let pause = closing_pause(self.samples.len());
@@ -345,7 +461,7 @@ impl Segmenter {
         let closes_at = last_voice + closing_pause(self.samples.len());
         if closes_at.saturating_duration_since(now) < EARLY_HEAD_START || self.samples.len() >= EARLY_MAX_FRAMES { return None; }
         // A sound that `flush` would drop, or a phrase quieter than the voice gate, never gets to use a copy.
-        if self.samples.len() < SAMPLE_RATE as usize * 2 / 5 || self.voiced_frames < SAMPLE_RATE as usize / 5 { return None; }
+        if self.samples.len() < SAMPLE_RATE as usize * 2 / 5 || self.counted(now) < SAMPLE_RATE as usize / 5 { return None; }
         if rms(&self.samples) < VOICE_THRESHOLD { return None; }
         let id = EARLY_IDS.fetch_add(1, Ordering::Relaxed) + 1;
         self.early = Some(id);
@@ -387,7 +503,7 @@ impl Segmenter {
         self.blocks = tail_blocks;
         self.clear_voice = false;
         self.started = Some(tail_started);
-        self.voiced_frames = 0;
+        self.reset_counts();
         // The remainder starts in the middle of speech: it has no background to compare a pause with.
         self.early = None;
         self.flat_frames = 0;
@@ -395,10 +511,14 @@ impl Segmenter {
         // The closing pause of a silent remainder is counted from the split.
         self.last_voice = Some(tail_started);
         let mut frames = 0;
-        for block in &self.blocks {
-            frames += block.frames;
-            self.clear_voice |= block.level >= CLEAR_VOICE;
-            if block.voiced { self.voiced_frames += block.frames; self.last_voice = Some(tail_started + frames_duration(frames)); }
+        for index in 0..self.blocks.len() {
+            let AudioBlock { frames: length, level, voiced, held } = self.blocks[index];
+            let (from, to) = (tail_started + frames_duration(frames), tail_started + frames_duration(frames + length));
+            frames += length;
+            if level >= CLEAR_VOICE { self.clear_voice = true; self.clear_frames += length; }
+            if voiced { self.voiced_frames += length; self.voiced_level += level * length as f32; self.extend_run(from, to, length); }
+            if held { self.held_frames += length; self.held_level += level * length as f32; }
+            if voiced || held { self.last_voice = Some(to); }
         }
         head
     }
@@ -408,21 +528,26 @@ impl Segmenter {
         self.pre.clear();
         self.pre_end = None;
         self.recent_level = None;
+        self.floor = Floor::default();
         self.unreliable = true;
         previous
     }
     fn flush(&mut self, ready_at: Instant) -> Option<AudioSegment> {
+        // While the blocks are still there to tell whether the held sound has come down.
+        let voiced = self.counted(ready_at);
         let samples = std::mem::take(&mut self.samples);
         self.blocks.clear();
         self.clear_voice = false;
         self.faint_start = None;
         let started = self.started.take();
         let speech_end = self.last_voice.take();
-        let voiced = std::mem::take(&mut self.voiced_frames);
+        self.reset_counts();
         let early = self.early.take();
         self.flat_frames = 0;
         self.background = None;
         let end = self.heard_until.take().unwrap_or(ready_at);
+        // Packets may stop right here: what comes after a gap is then weighed anew, as after any other gap.
+        if !samples.is_empty() { self.pre_end = Some(end); }
         if samples.len() >= SAMPLE_RATE as usize * 2 / 5 && voiced >= SAMPLE_RATE as usize / 5 {
             let unreliable = std::mem::take(&mut self.unreliable);
             // On speech as quiet as the voice gate the text of a copy strays from the text of the phrase.
@@ -1592,6 +1717,15 @@ mod tests {
             copies.extend(s.early_copy(at + Duration::from_millis(packet_ms)));
         }
     }
+    /// Feeds stretches of (level, ms) in 10 ms packets from `t`. Returns the phrases and the moment after the last packet.
+    fn play(s: &mut Segmenter, t: Instant, stretches: &[(f32, u64)]) -> (Vec<AudioSegment>, Instant) {
+        let (mut phrases, mut copies, mut at) = (vec![], vec![], t);
+        for &(level, ms) in stretches {
+            live(s, level, ms, 10, at, &mut phrases, &mut copies);
+            at += Duration::from_millis(ms);
+        }
+        (phrases, at)
+    }
     /// A splitter that takes early copies, after `before_ms` of silence and a second of voice.
     fn spoken(before_ms: u64, t: Instant, phrases: &mut Vec<AudioSegment>, copies: &mut Vec<EarlyCopy>) -> Segmenter {
         let mut s = Segmenter::new(AudioSource::System);
@@ -1820,5 +1954,244 @@ mod tests {
         let phrases = split_phrases_with_copies(&recording);
         assert_eq!(phrases.len(), 1);
         assert_eq!((phrases[0].0.len(), phrases[0].1.as_ref().map(Vec::len)), (29_600, Some(23_840)));
+    }
+    #[test]
+    fn quiet_speech_without_sharp_syllables_stays_one_phrase() {
+        // Only the first 130 ms rise above the recent level: 0.9.0 closed the phrase inside the words and dropped it.
+        for packet in [10, 20] {
+            let mut s = Segmenter::new(AudioSource::System);
+            let (mut phrases, mut copies, t) = (vec![], vec![], Instant::now());
+            let mut at = t;
+            for (level, ms) in [(0.0001, 1000), (0.002, 300), (0.001, 900), (0.0001, 800)] {
+                live(&mut s, level, ms, packet, at, &mut phrases, &mut copies);
+                at += Duration::from_millis(ms);
+            }
+            assert_eq!(phrases.len(), 1, "{packet} ms packets");
+            assert_eq!(phrases[0].speech_end, t + Duration::from_millis(2200));
+            assert_eq!(phrases[0].samples.iter().filter(|v| **v > 0.0005).count(), 19_200);
+        }
+    }
+    #[test]
+    fn a_quiet_word_reaches_the_recogniser() {
+        // 120 ms of the word rise above the recent level: too little for a phrase in 0.9.0.
+        let (mut s, t) = (Segmenter::new(AudioSource::System), Instant::now());
+        let (phrases, _) = play(&mut s, t, &[(0.0001, 1000), (0.0008, 400), (0.0001, 800)]);
+        assert_eq!(phrases.len(), 1);
+        assert_eq!(phrases[0].speech_end, t + Duration::from_millis(1400));
+        assert_eq!(phrases[0].samples.iter().filter(|v| **v == 0.0008).count(), 6400);
+    }
+    #[test]
+    fn a_sound_holds_the_phrase_only_from_a_third_of_its_voice() {
+        // (level after the voice, when the speech of the phrase ends)
+        for (after, end_ms) in [(0.001, 1500), (0.002, 3500)] {
+            let (mut s, t) = (Segmenter::new(AudioSource::System), Instant::now());
+            let (phrases, _) = play(&mut s, t, &[(0.0001, 1000), (0.004, 500), (after, 2000), (0.0001, 800)]);
+            assert_eq!(phrases.len(), 1, "{after}");
+            assert_eq!(phrases[0].speech_end, t + Duration::from_millis(end_ms), "{after}");
+        }
+    }
+    #[test]
+    fn in_a_noisy_room_the_sound_must_stand_three_times_above_the_noise() {
+        // The same sound after the same voice, above a third of that voice. It holds the phrase when it stands
+        // three levels above the room: 4.7 times is enough, 2.8 times is not.
+        for (room, end_ms) in [(0.0005, 1500), (0.0003, 2500), (0.0001, 2500)] {
+            let (mut s, t) = (Segmenter::new(AudioSource::Microphone), Instant::now());
+            let (phrases, _) = play(&mut s, t, &[(room, 1000), (0.004, 500), (0.0014, 1000), (room, 800)]);
+            assert_eq!((phrases.len(), phrases[0].speech_end), (1, t + Duration::from_millis(end_ms)), "room {room}");
+        }
+    }
+    #[test]
+    fn steady_noise_that_never_comes_down_is_not_a_phrase() {
+        // A fan switches on. Its sound holds the phrase until it is the background itself, but it never counts as voice.
+        let (mut s, t) = (Segmenter::new(AudioSource::Microphone), Instant::now());
+        let (phrases, at) = play(&mut s, t, &[(0.0001, 1000), (0.0006, 3700)]);
+        // Three seconds on, the fan is all the background there is: 650 ms later the phrase is closed and dropped.
+        assert!(phrases.is_empty() && s.buffered_frames() <= 3200);
+        let (phrases, at) = play(&mut s, at, &[(0.0006, 4300)]);
+        assert!(phrases.is_empty() && s.flush(at).is_none());
+    }
+    #[test]
+    fn rises_in_a_noise_that_never_comes_down_count_as_they_did_without_the_hold() {
+        // A noise switches on and stays; three times it swells for 50 ms. The hold keeps one phrase open through
+        // all of it. Far apart, the swells are no more of a phrase than they were in 0.9.0, where a pause closed
+        // each one; close together they were one phrase there too.
+        for (between_ms, noise_phrases) in [(850, 0), (300, 1)] {
+            let (mut s, t) = (Segmenter::new(AudioSource::Microphone), Instant::now());
+            // A phrase of real speech first: its half second of voice must not vouch for the noise after it.
+            let (phrases, at) = play(&mut s, t, &[(0.0001, 1000), (0.004, 500), (0.0001, 1000)]);
+            assert_eq!(phrases.len(), 1);
+            let mut stretches = vec![(0.0001, 1000)];
+            for _ in 0..3 { stretches.extend([(0.0006, between_ms), (0.001, 50)]); }
+            stretches.push((0.0006, 3000));
+            let (mut phrases, at) = play(&mut s, at, &stretches);
+            phrases.extend(s.flush(at));
+            assert_eq!(phrases.len(), noise_phrases, "{between_ms} ms between the swells");
+        }
+    }
+    #[test]
+    fn a_phrase_that_the_held_sound_completes_gets_an_early_copy() {
+        // 190 ms of voice are too few for a phrase. The 600 ms that held it and then stopped make it one, for a copy too.
+        let mut s = Segmenter::new(AudioSource::System);
+        s.early_copies = true;
+        let (mut phrases, mut copies, t) = (vec![], vec![], Instant::now());
+        let mut at = t;
+        for (level, ms) in [(0.0001, 1000), (0.008, 190), (0.0029, 600), (0.0001, 900)] {
+            live(&mut s, level, ms, 10, at, &mut phrases, &mut copies);
+            at += Duration::from_millis(ms);
+        }
+        assert_eq!((phrases.len(), copies.len()), (1, 1));
+        assert_eq!(phrases[0].early, Some(copies[0].id));
+    }
+    #[test]
+    fn digital_silence_is_not_the_background() {
+        // A recording starts after silence and brings its own noise. Were silence the background, that noise
+        // (above a third of the voice) would hold the phrase.
+        let (mut s, t) = (Segmenter::new(AudioSource::System), Instant::now());
+        let (phrases, _) = play(&mut s, t, &[(0.0, 1000), (0.0013, 400), (0.0035, 500), (0.0013, 2000)]);
+        assert_eq!((phrases.len(), phrases[0].speech_end), (1, t + Duration::from_millis(1900)));
+    }
+    #[test]
+    fn after_a_clear_voice_nothing_holds_the_phrase() {
+        // (a 20 ms peak of clear voice inside the word, when the speech of the phrase ends)
+        for (peak, end_ms) in [(true, 1500), (false, 2500)] {
+            let (mut s, t) = (Segmenter::new(AudioSource::System), Instant::now());
+            let word = if peak { vec![(0.004, 480), (0.02, 20)] } else { vec![(0.004, 500)] };
+            let stretches = [vec![(0.0001, 1000)], word, vec![(0.002, 1000), (0.0001, 800)]].concat();
+            let (phrases, _) = play(&mut s, t, &stretches);
+            assert_eq!((phrases.len(), phrases[0].speech_end), (1, t + Duration::from_millis(end_ms)), "peak {peak}");
+        }
+    }
+    #[test]
+    fn a_quiet_word_before_a_silence_without_packets_reaches_the_recogniser() {
+        let (mut s, t) = (Segmenter::new(AudioSource::System), Instant::now());
+        let (phrases, end) = play(&mut s, t, &[(0.0001, 1000), (0.0008, 400)]);
+        assert!(phrases.is_empty() && s.expire(end + Duration::from_millis(640)).is_none());
+        assert_eq!(s.expire(end + Duration::from_millis(650)).unwrap().samples.len(), 9600);
+    }
+    #[test]
+    fn stopping_after_a_quiet_word_keeps_it_and_starts_the_count_anew() {
+        let (mut s, t) = (Segmenter::new(AudioSource::System), Instant::now());
+        let (_, at) = play(&mut s, t, &[(0.0001, 1000), (0.0008, 400), (0.0001, 300)]);
+        assert!(s.flush(at).is_some());
+        assert_eq!((s.voiced_frames, s.held_frames), (0, 0));
+        assert_eq!((s.voiced_level, s.held_level), (0.0, 0.0));
+    }
+    #[test]
+    fn a_forced_split_counts_the_held_sound_of_the_remainder() {
+        // Quiet speech with breaths of 150 ms, too short to close a phrase, for more than 20 s.
+        let (mut s, t) = (Segmenter::new(AudioSource::System), Instant::now());
+        let mut stretches = vec![(0.0001, 1000), (0.004, 300)];
+        for _ in 0..38 { stretches.extend([(0.002, 400), (0.0001, 150)]); }
+        stretches.push((0.0001, 800));
+        let (mut phrases, mut copies, mut at, mut checked) = (vec![], vec![], t, false);
+        for (level, ms) in stretches {
+            for _ in 0..ms / 10 {
+                live(&mut s, level, 10, 10, at, &mut phrases, &mut copies);
+                at += Duration::from_millis(10);
+                if phrases.len() == 1 && !checked {
+                    checked = true;
+                    // The split came 250 ms into a quiet stretch: 100 ms of it rose above the breath before it,
+                    // 150 ms only held the phrase. The voice at 0.004 went away with the first phrase.
+                    assert_eq!((at, s.voiced_frames, s.held_frames), (t + Duration::from_millis(20_800), 1600, 2400));
+                    assert_eq!((s.run_frames, s.best_run), (1600, 1600));
+                    assert!((s.voiced_level / 1600.0 - 0.002).abs() < 1e-6 && (s.held_level / 2400.0 - 0.002).abs() < 1e-6);
+                    // The pause of the remainder is counted from its last block, though that block only held.
+                    assert_eq!(s.last_voice, Some(at));
+                }
+            }
+        }
+        assert!(checked);
+        // From 200 ms before the voice to 650 ms after the last quiet stretch: no sample is dropped.
+        assert_eq!((phrases.len(), phrases.iter().map(|p| p.samples.len()).sum::<usize>()), (2, 350_400));
+    }
+    #[test]
+    fn a_forced_split_counts_the_clear_voice_of_the_remainder() {
+        let (mut s, t) = (Segmenter::new(AudioSource::Microphone), Instant::now());
+        let (phrases, _) = play(&mut s, t, &[(0.05, 20_000)]);
+        assert_eq!(phrases.len(), 1);
+        // Featureless sound is split 100 ms before its end. Every frame of those 100 ms is a clear voice.
+        assert_eq!((s.samples.len(), s.voiced_frames, s.clear_frames), (1600, 1600, 1600));
+    }
+    /// A second of the room, a quiet word and the room again, from `at`. Returns how many phrases that made.
+    fn quiet_word(s: &mut Segmenter, at: Instant) -> usize {
+        play(s, at, &[(0.0001, 1000), (0.0008, 400), (0.0001, 800)]).0.len()
+    }
+    #[test]
+    fn after_a_clear_voice_the_microphone_keeps_the_usual_rules_and_the_computer_sound_does_not() {
+        for (source, quiet_phrases) in [(AudioSource::Microphone, 0), (AudioSource::System, 1)] {
+            let (mut s, t) = (Segmenter::new(source), Instant::now());
+            let (phrases, at) = play(&mut s, t, &[(0.0001, 1000), (0.05, 600), (0.0001, 1000)]);
+            assert_eq!(phrases.len(), 1, "{source:?}");
+            assert_eq!(quiet_word(&mut s, at), quiet_phrases, "{source:?}");
+        }
+    }
+    #[test]
+    fn a_microphone_that_heard_a_clear_voice_wants_louder_syllables() {
+        // Three syllables at 0.0004. The sensitive rules hear them; the usual ones start at 0.0006.
+        for (source, faint_phrases) in [(AudioSource::Microphone, 0), (AudioSource::System, 1)] {
+            let (mut s, t) = (Segmenter::new(source), Instant::now());
+            let (_, at) = play(&mut s, t, &[(0.0001, 1000), (0.05, 600), (0.0001, 1000)]);
+            let faint = [(0.0001, 400), (0.0004, 100), (0.0001, 200), (0.0004, 100), (0.0001, 200), (0.0004, 100), (0.0001, 800)];
+            assert_eq!(play(&mut s, at, &faint).0.len(), faint_phrases, "{source:?}");
+        }
+    }
+    #[test]
+    fn the_microphone_is_sensitive_again_two_minutes_after_the_last_clear_voice() {
+        // (seconds between the end of the loud phrase and the room before the quiet word, phrases of the quiet word)
+        for (later, quiet_phrases) in [(100, 0), (125, 1)] {
+            let (mut s, t) = (Segmenter::new(AudioSource::Microphone), Instant::now());
+            let (_, at) = play(&mut s, t, &[(0.0001, 1000), (0.05, 600), (0.0001, 1000)]);
+            assert_eq!(quiet_word(&mut s, at + Duration::from_secs(later)), quiet_phrases, "{later} s later");
+        }
+        // A second loud phrase starts the two minutes anew.
+        let (mut s, t) = (Segmenter::new(AudioSource::Microphone), Instant::now());
+        let (_, at) = play(&mut s, t, &[(0.0001, 1000), (0.05, 600), (0.0001, 1000)]);
+        let (_, at) = play(&mut s, at + Duration::from_secs(100), &[(0.0001, 1000), (0.05, 600), (0.0001, 1000)]);
+        assert_eq!(quiet_word(&mut s, at + Duration::from_secs(60)), 0);
+    }
+    #[test]
+    fn loud_clicks_do_not_switch_the_microphone_to_the_usual_rules() {
+        // A fifth of a second of clear voice in one phrase does. One click is shorter, and two clicks are two phrases.
+        for clicks in [1, 2] {
+            let (mut s, t) = (Segmenter::new(AudioSource::Microphone), Instant::now());
+            let (mut phrases, mut at) = play(&mut s, t, &[(0.0001, 1000)]);
+            for _ in 0..clicks {
+                let (heard, end) = play(&mut s, at, &[(0.05, 150), (0.0001, 1000)]);
+                phrases.extend(heard);
+                at = end;
+            }
+            assert!(phrases.is_empty(), "{clicks} clicks");
+            assert_eq!(quiet_word(&mut s, at), 1, "{clicks} clicks");
+        }
+    }
+    #[test]
+    fn the_stream_starts_anew_after_a_gap_that_followed_a_phrase() {
+        // A video is paused in the middle of loud sound: the packets stop and the pause closes the phrase. Two
+        // seconds later the sound returns with a quiet word. It is weighed against the room around it, not
+        // against the loud sound before the gap.
+        let (mut s, t) = (Segmenter::new(AudioSource::System), Instant::now());
+        let (mut phrases, at) = play(&mut s, t, &[(0.05, 3500)]);
+        // The capture loop asks after every poll whether the pause has closed the phrase.
+        for poll in 1..=200 { phrases.extend(s.expire(at + Duration::from_millis(poll * 10))); }
+        assert_eq!(phrases.len(), 1);
+        let (phrases, _) = play(&mut s, at + Duration::from_secs(2), &[(0.0001, 100), (0.0008, 400), (0.0, 800)]);
+        assert_eq!(phrases.len(), 1);
+        assert_eq!(phrases[0].speech_end, at + Duration::from_millis(2500));
+    }
+    #[test]
+    fn the_background_is_measured_anew_after_a_gap_or_a_break_in_the_stream() {
+        // Before it the source was almost silent. After it: a noisy room, a voice and a sound above a third of
+        // the voice but under three levels of that room. Weighed against the old background the sound would
+        // hold the phrase for a second more.
+        for lost_packets in [false, true] {
+            let (mut s, t) = (Segmenter::new(AudioSource::System), Instant::now());
+            let (phrases, at) = play(&mut s, t, &[(0.00002, 3500)]);
+            assert!(phrases.is_empty());
+            // Either nothing comes for two seconds, or Windows reports that packets were lost.
+            let back = if lost_packets { assert!(s.discontinuity(at).is_none()); at } else { at + Duration::from_secs(2) };
+            let (phrases, _) = play(&mut s, back, &[(0.0005, 1000), (0.004, 500), (0.0014, 1000), (0.0005, 800)]);
+            assert_eq!(phrases.len(), 1, "lost packets: {lost_packets}");
+            assert_eq!(phrases[0].speech_end, back + Duration::from_millis(1500), "lost packets: {lost_packets}");
+        }
     }
 }

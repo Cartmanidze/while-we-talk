@@ -836,7 +836,7 @@ mod tests {
     #[test]
     fn a_room_made_with_a_preparation_keeps_it_and_the_language_in_its_file() {
         let dir = TestDirectory::new();
-        let prep = RoomPrep { goal: "Собеседование".into(), context: "Резюме: пять лет на Rust".into(), answer_style: "Коротко".into() };
+        let prep = RoomPrep { goal: "Собеседование".into(), context: "Резюме: пять лет на Rust".into(), answer_style: "Коротко".into(), terms: "Kafka, Иванов".into() };
         let id = {
             let store = RoomStore::open(dir.0.clone()).unwrap();
             let room = store.create_with(prep.clone(), SpeechLanguage::En).unwrap();

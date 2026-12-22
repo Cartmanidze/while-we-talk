@@ -37,11 +37,24 @@ INVENTED = [re.compile(pattern) for pattern in (
     r'( и (подписывайтесь на (наш |мой )?канал|ставьте лайк\w*))*',
     r'(ставьте|поставьте) лайк\w*( и подписывайтесь на (наш |мой )?канал)?',
     # Subtitle credits. The invented author is a nickname; a sentence about a real person stays.
-    r'субтитры (сделал|делал|создал|создавал|подготовил|подогнал|добавил) (\w*[a-z]\w*|симон)',
+    r'субтитры (сделал|делал|создал|создавал|подготовил|подогнал|добавил)[аи]? (\w*[a-z]\w*|симон)',
     r'редактор субтитров( \w+){1,3}( корректор( \w+){1,3})?',
     r'спасибо за просмотр',
     r'thanks? (you )?for watching',
 )]
+
+# Whole texts Whisper writes over melodies, chimes and breath when nobody speaks: each of them came out of a run
+# on noise alone (22 December 2026), the forms next to them are the same phrases as a model varies them.
+# Unlike INVENTED, people do say these: one is dropped only when it is the whole text and the sound is unlike
+# speech in Russian or English. Matched against plain_words of the text.
+STOCK = re.compile(
+    r'thank you( very much| so much)?|thanks|you|bye( bye)?|goodbye'
+    r'|((we|i) ?ll |(we|i) will )?(be right back|see you next time)'
+    r'|all right|alright|amen|uh|oh|okay|ok|what ?s( up)?|hello everyone'
+    r'|(\w+ )?музыка|м( м)+|[уао]х')
+# How likely the sound must be Russian or English for such a text to stay. Over noise a model spreads the
+# likelihood across many languages; over speech, even faint or in noise, it gathers on one or two.
+STOCK_LANGUAGE_CHANCE = 0.7
 
 # Keep initials in subtitle credits with their surnames.
 SENTENCE_BREAK = re.compile(r'(?<=[.!?…])(?<!\b[A-ZА-ЯЁ]\.)\s+')
@@ -73,10 +86,20 @@ LONGEST_REPEATED_GROUP = 4
 TOKENS_BASE = 32
 TOKENS_PER_SECOND = 15
 
+# Asked for the text alone, without timestamp tokens, a model sometimes ends a long phrase at a comma inside
+# a sentence: two of 560 recordings with `small` on 22 December 2026. With timestamps both came out whole.
+# A text that stops at a comma with fewer words than this for each second of its sound is decoded again.
+CUT_SHORT_WORDS_PER_SECOND = 1.4
+
 
 def allowed_tokens(samples):
     """How many tokens one pass may write for a phrase of `samples`."""
     return TOKENS_BASE + int(TOKENS_PER_SECOND * samples / 16000)
+
+
+def cut_short(text, samples):
+    """A text that stops at a comma and is short for `samples` of sound."""
+    return text.endswith(',') and len(text.split()) < CUT_SHORT_WORDS_PER_SECOND * samples / 16000
 
 
 def read_audio(stream, count, limit=320000):
@@ -146,6 +169,17 @@ def is_invented(text):
     return len(letters) >= 4 and len(set(letters)) == 1
 
 
+def is_stock(text):
+    return bool(STOCK.fullmatch(plain_words(text)))
+
+
+def speech_chance(chances):
+    """How likely the sound is Russian or English speech. `chances`: {code: probability}.
+    The two count together in every room: the app is used with both, and an accent moves the likelihood from one
+    to the other. A real "Thank you" with a Russian accent must stay in an English room."""
+    return chances.get('ru', 0.0) + chances.get('en', 0.0)
+
+
 def clean_text(parts):
     # Without timestamp tokens several sentences can arrive as one segment.
     kept = [sentence for part in parts for sentence in SENTENCE_BREAK.split(part.strip()) if sentence]
@@ -158,7 +192,9 @@ def clean_text(parts):
             del kept[-2:]
         else:
             break
-    return trim_repeats(' '.join(kept))
+    text = trim_repeats(' '.join(kept))
+    # On noise a model can return punctuation alone.
+    return text if re.search(r'[^\W_]', text) else ''
 
 
 def trim_repeats(text):
@@ -404,25 +440,37 @@ class WhisperInference:
         allowed, start = allowed_tokens(samples), self.prompt_tokens(hint, without_timestamps)
         return min(max(allowed, 2 * allowed - start), self.model.max_length - start)
 
-    def decode(self, audio, hint, language, short_window, wide_search=False):
+    def skips_timestamps(self, short_window):
+        """Whether a pass over such a window is asked for the text alone."""
+        return short_window if self.model_name == FAST_TURBO else self.without_timestamps
+
+    def decode(self, audio, hint, language, short_window, wide_search=False, timestamps=False):
         # A retry must not reuse the short encoding, even for an identical ru+en window.
         self.model._first_window = None
         self.model.short_window = short_window
-        no_times = short_window if self.model_name == FAST_TURBO else self.without_timestamps
+        no_times = not timestamps and self.skips_timestamps(short_window)
         options = dict(beam_size=5 if self.device == 'cuda' else 1, vad_filter=True, condition_on_previous_text=False,
                        without_timestamps=no_times, temperature=(0.0, 0.2, 0.4), hotwords=hint.strip() or None,
                        max_new_tokens=self.token_limit(len(audio), hint, no_times))
         if short_window:
             options.update(beam_size=8 if wide_search else 5, repetition_penalty=1.05)
+        # How likely each language is for this sound: known only where the pass itself chose the language.
+        chances = None
         if language == 'ru+en':
             segments, info = self.model.transcribe(audio, language=None, **options)
             language = info.language
+            if info.all_language_probs is not None:
+                chances = dict(info.all_language_probs)
             if language not in ('ru', 'en'):
                 language = pick_language(info.all_language_probs or ())
                 segments, _ = self.model.transcribe(audio, language=language, **options)
         else:
             segments, _ = self.model.transcribe(audio, language=language, **options)
-        return clean_text(segment.text for segment in segments), language
+        return clean_text(segment.text for segment in segments), language, chances
+
+    def language_chances(self, audio):
+        """How likely each language is for the speech in `audio`: {'en': 0.9, …}. One more pass of the encoder."""
+        return dict(self.model.detect_language(audio, vad_filter=True)[2])
 
     def transcribe(self, data, hint='', language='ru', playback=b''):
         self.warmup()
@@ -449,14 +497,26 @@ class WhisperInference:
                     audio = audio * gain
             short = self.device == 'cuda' and self.model_name == FAST_TURBO and not repeated_audio(audio)
             wide = len(audio) >= WIDE_SEARCH_SECONDS * 16000 and level >= WIDE_SEARCH_RMS
-            text, detected = self.decode(audio, hint, language, short, wide)
+            room = language
+            text, detected, chances = self.decode(audio, hint, room, short, wide)
             if short and repeated_words(text):
                 # Only the full window decides whether the speaker really repeated these words.
-                text, detected = self.decode(audio, hint, language, False)
+                text, detected, chances = self.decode(audio, hint, room, False)
+            elif self.skips_timestamps(short) and cut_short(text, len(audio)):
+                # With timestamps the model reads such a phrase to its end. The longer text is the phrase.
+                again = self.decode(audio, hint, room, False, timestamps=True)
+                if len(again[0].split()) > len(text.split()):
+                    text, detected, chances = again
             language = detected
             # On unclear sound a model can repeat the words it was primed with.
             if hint.strip() and plain_words(text) == plain_words(hint):
                 text = ''
+            if is_stock(text):
+                # A one-language room never asked which language this is. Stock texts are rare: ask now.
+                if chances is None:
+                    chances = self.language_chances(audio)
+                if speech_chance(chances) < STOCK_LANGUAGE_CHANCE:
+                    text = ''
         return {'type': 'result', 'text': text, 'seconds': time.perf_counter() - started, 'language': language}
 
 

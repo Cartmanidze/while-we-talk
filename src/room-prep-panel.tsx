@@ -7,9 +7,13 @@ const prepFields: { field: PrepField; id: string; label: string; rows: number; p
   { field: 'goal', id: 'prep-goal', label: 'Цель', rows: 2, placeholder: 'Например: тренирую собеседование на Rust-разработчика' },
   { field: 'context', id: 'prep-context', label: 'Контекст', rows: 10, note: 'Резюме, задача, участники — всё, что модели нужно знать.' },
   { field: 'answerStyle', id: 'prep-style', label: 'Как отвечать', rows: 3, placeholder: 'Например: от первого лица, коротко, чтобы сразу сказать вслух' },
+  { field: 'terms', id: 'prep-terms', label: 'Имена и термины', rows: 3, placeholder: 'Например: Kubernetes, Kafka, Иванов', note: 'Слова для распознавания речи, через запятую или с новой строки. Чем короче список, тем лучше.' },
 ];
 
-/** What the model reads before every answer in the room. Unsaved edits wait in their room like the draft of a note. */
+/**
+ * What the model reads before every answer in the room, and the terms speech recognition expects in it.
+ * Unsaved edits wait in their room like the draft of a note.
+ */
 export function RoomPrepPanel({ roomId, saved, locked, saving, creating, createLocked, createBlockedReason, onSave, onCreateLike }: {
   roomId: string; saved: RoomPrep; locked: boolean; saving: boolean; creating: boolean; createLocked: boolean; createBlockedReason: string;
   onSave: (prep: RoomPrep) => Promise<boolean>; onCreateLike: () => Promise<boolean>;
@@ -27,7 +31,7 @@ export function RoomPrepPanel({ roomId, saved, locked, saving, creating, createL
   return <section className="conversation-panel prep-panel" aria-labelledby="prep-title">
     <div className="panel-heading"><h2 id="prep-title">Подготовка комнаты</h2></div>
     <div className="prep-scroll">
-      <p className="field-note">Модель читает подготовку перед каждым ответом в этой комнате. Итог учитывает цель и контекст.</p>
+      <p className="field-note">Модель читает цель, контекст и «Как отвечать» перед каждым ответом в этой комнате. Итог учитывает цель и контекст. Имена и термины нужны распознаванию речи.</p>
       {prepFields.map(({ field, id, label, rows, placeholder, note }) => {
         const count = letterCount(prep[field]);
         return <div className="prep-field" key={field}>

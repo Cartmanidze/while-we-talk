@@ -33,7 +33,7 @@ export function SettingsDialog({ linux, open, settings, audioStatus, locked, loc
         <p className="field-note">«auto» берёт лучшую из скачанных моделей. Можно указать название или папку с моделью.{audioStatus ? ` Сейчас: ${audioStatus}.` : ''}</p>
         <label className="input-label" htmlFor="whisper-hint">Имена и термины</label>
         <textarea id="whisper-hint" className="path-input hint-input" rows={3} maxLength={400} value={draft.whisperHint ?? ''} disabled={locked || saving} onChange={event => setDraft({ ...draft, whisperHint: event.target.value })} />
-        <p className="field-note">Слова, которые модель путает: имена, названия, термины. Например: SSR, метатеги, спринт.</p>
+        <p className="field-note">Слова, которые модель путает: имена, названия, термины. Например: SSR, метатеги, спринт. Список действует во всех комнатах; слова одного разговора удобнее записать в подготовке комнаты.</p>
       </>}
       {settings.pythonPath !== undefined && <><label className="input-label" htmlFor="python-path">Python для Whisper</label><input id="python-path" className="path-input" value={draft.pythonPath ?? ''} disabled={locked || saving} onChange={event => setDraft({ ...draft, pythonPath: event.target.value })} spellCheck={false} /></>}
       {!linux && settings.cudaLibPath !== undefined && <><label className="input-label" htmlFor="cuda-path">Папка с библиотеками NVIDIA</label><input id="cuda-path" className="path-input" value={draft.cudaLibPath ?? ''} disabled={locked || saving} onChange={event => setDraft({ ...draft, cudaLibPath: event.target.value })} spellCheck={false} /></>}
