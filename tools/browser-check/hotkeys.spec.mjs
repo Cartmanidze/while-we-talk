@@ -9,6 +9,12 @@ async function createRoom(page) {
   await expect(page.getByRole('textbox', { name: 'Вопрос или заметка' })).toBeVisible();
 }
 const controls = page => page.getByRole('dialog', { name: 'Настройки', exact: true });
+// The settings keep one button for the hotkeys: the list itself is a dialog of its own, opened over them.
+const hotkeys = page => page.getByRole('dialog', { name: 'Горячие клавиши', exact: true });
+async function openHotkeysFromSettings(page) {
+  await controls(page).getByRole('button', { name: 'Горячие клавиши', exact: true }).click();
+  await expect(hotkeys(page)).toBeVisible();
+}
 const inspect = page => page.evaluate(() => window.__SOBESEDNIK_TEST__.inspect());
 
 test('a menu request pending before the initial state opens settings without other actions', async ({ page }) => {
@@ -21,10 +27,12 @@ test('a menu request pending before the initial state opens settings without oth
   expect(data.calls).toEqual([]);
 });
 
-test('the settings name the keys for a screenshot', async ({ page }) => {
+test('the hotkey list opened from settings names the keys for a screenshot', async ({ page }) => {
   await load(page); await createRoom(page);
   await page.getByRole('button', { name: 'Настройки', exact: true }).click();
-  await expect(controls(page).getByRole('group', { name: 'Горячие клавиши' })).toContainText('Ctrl+Alt+S Снимок экрана');
+  await openHotkeysFromSettings(page);
+  // The keys and their action are two cells of one row: the text is read the way the row looks.
+  await expect(hotkeys(page)).toContainText('Ctrl+Alt+S Снимок экрана', { useInnerText: true });
 });
 
 test('each menu request opens once, while a later request reopens the closed menu', async ({ page }) => {
@@ -120,11 +128,15 @@ test('DOM keyboard events do not duplicate the operating system hotkeys', async 
   expect(data.rooms).toHaveLength(0); expect(data.calls).toEqual([]);
 });
 
-test('shortcut hints and a registration failure remain visible in settings', async ({ page }) => {
+test('shortcut hints and a registration failure remain visible in settings and the hotkey list', async ({ page }) => {
   await load(page, '?menuRequestId=7&hotkeyError=' + encodeURIComponent('Ctrl+Alt+M уже занято другим приложением.'));
   await expect(controls(page)).toBeVisible();
   await expect(controls(page).getByRole('alert')).toContainText('уже занято');
-  await expect(controls(page)).toContainText('Работают, пока приложение запущено.');
+  await openHotkeysFromSettings(page);
+  await expect(hotkeys(page).getByRole('alert')).toContainText('уже занято');
+  await expect(hotkeys(page)).toContainText('Сочетания с Ctrl+Alt работают, пока приложение запущено.');
+  await hotkeys(page).getByRole('button', { name: 'Закрыть горячие клавиши', exact: true }).click();
+  await expect(hotkeys(page)).not.toBeVisible();
   await controls(page).getByRole('button', { name: 'Закрыть настройки', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Настройки', exact: true })).toHaveAttribute('aria-keyshortcuts', 'Control+Alt+M');
   await expect(page.getByRole('button', { name: 'Новая комната', exact: true })).toHaveAttribute('aria-keyshortcuts', 'Control+Alt+N');
