@@ -76,6 +76,7 @@ pub(super) fn capture_device(
     source: AudioSource,
     id: &str,
     early_copies: bool,
+    playback: Playback,
     tx: &Sender<AudioEvent>,
     ready: &mpsc::Sender<Result<(), String>>,
     stop: &AtomicBool,
@@ -108,6 +109,7 @@ pub(super) fn capture_device(
         let mut buf = [0u8; 2560 + 3];
         let mut carry = 0;
         let mut splitter = Segmenter::new(source);
+        splitter.playback = playback;
         splitter.early_copies = early_copies;
         let mut last_level = Instant::now();
         let mut opened = false;

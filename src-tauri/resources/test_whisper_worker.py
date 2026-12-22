@@ -19,6 +19,54 @@ WORKER = Path(__file__).resolve().with_name('whisper_worker.py')
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_out_of_order_results_keep_their_audio_language_and_reference(self):
+        import threading
+        import whisper_worker
+        ready = threading.Event()
+        mic, system, reference = (struct.pack('<f', value) for value in (0.25, 0.5, 0.125))
+        def line(**info):
+            return (json.dumps(info) + '\n').encode()
+        requests = (line(command='warmup', parallel=True)
+                    + line(command='transcribe', lane=1, language='en', samples=1, playback=1) + mic + reference
+                    + line(command='transcribe', lane=0, language='ru', samples=1) + system
+                    + line(command='shutdown'))
+
+        class Engine:
+            device = 'cuda'
+            model = types.SimpleNamespace(model=types.SimpleNamespace(num_workers=2))
+
+            def warmup(self, parallel):
+                return {'type': 'warmup'}
+
+            def second_channel(self):
+                return Engine()
+
+            def transcribe(self, audio, hint, language, playback):
+                if audio == mic:
+                    if not ready.wait(2):
+                        raise TimeoutError('the second channel never started')
+                    self_test.assertEqual(playback, reference)
+                else:
+                    self_test.assertEqual((audio, playback), (system, b''))
+                return {'type': 'result', 'language': language}
+
+        class Output(io.StringIO):
+            def write(self, data):
+                result = super().write(data)
+                if '"lane": 0' in data:
+                    ready.set()
+                return result
+
+        self_test = self
+        stdout = Output()
+        with mock.patch.object(sys, 'stdin', types.SimpleNamespace(buffer=io.BytesIO(requests))), \
+                mock.patch.object(sys, 'stdout', stdout), mock.patch.object(sys, 'argv', [str(WORKER)]), \
+                mock.patch.object(whisper_worker, 'WhisperInference', return_value=Engine()):
+            whisper_worker.main()
+        replies = [json.loads(row) for row in stdout.getvalue().splitlines()]
+        self.assertTrue(replies[1]['parallel'])
+        self.assertEqual([(r['lane'], r['language']) for r in replies[2:]], [(0, 'ru'), (1, 'en')])
+
     def test_pcm_is_read_exactly_without_eating_next_command(self):
         data = struct.pack('<ff', 0.25, -0.5)
         stream = io.BytesIO(data + b'next\n')
@@ -41,6 +89,42 @@ class ProtocolTests(unittest.TestCase):
             read_audio(io.BytesIO(struct.pack('<3f', 0.1, math.inf, 0.2)), 3)
         data = speech_like(20.0)
         self.assertEqual(read_audio(io.BytesIO(data), 320000), data)
+
+
+class EchoTests(unittest.TestCase):
+    def setUp(self):
+        import numpy as np
+        self.rng = np.random.default_rng(42)
+        self.output = self.rng.normal(0, .04, 64000).astype('<f4')
+        self.mic = self.rng.normal(0, .0016, 48000).astype('<f4')
+
+    def test_same_loudness_or_same_text_is_not_evidence_of_echo(self):
+        import whisper_worker
+        import numpy as np
+        voice = np.tile(np.linspace(.1, .6, 160, dtype='f4'), 300)
+        mic = self.mic * voice
+        output = self.output.copy()
+        output[-len(mic):] *= voice
+        self.assertIs(whisper_worker.remove_echo(mic, output), mic)
+
+    def test_delayed_echo_including_reflections_is_removed_but_quiet_speech_survives(self):
+        import whisper_worker
+        import numpy as np
+        echo = sum(self.output[i:i + len(self.mic)] * gain
+                   for i, gain in [(11000, .15), (10728, .081), (10312, .0495), (9816, .027)])
+        echo = np.convolve(echo, np.ones(4)/4, 'same').astype('f4')
+        clean = whisper_worker.remove_echo(echo + self.mic, self.output)
+        self.assertLess(float(np.linalg.norm(clean - self.mic)), .12 * np.linalg.norm(self.mic))
+
+    def test_an_inverted_copy_is_silence_and_a_partial_match_keeps_the_other_voice(self):
+        import whisper_worker
+        import numpy as np
+        echo = -.2 * self.output[16000:]
+        self.assertLess(float(np.max(np.abs(whisper_worker.remove_echo(echo, self.output)))), .0001)
+        mixed = echo.copy()
+        mixed[-5000:] += self.mic[-5000:]
+        clean = whisper_worker.remove_echo(mixed, self.output)
+        self.assertLess(np.linalg.norm(clean[-5000:] - self.mic[-5000:]), .1 * np.linalg.norm(self.mic[-5000:]))
 
 
 class InventedTextTests(unittest.TestCase):
@@ -80,6 +164,12 @@ class InventedTextTests(unittest.TestCase):
         self.assertEqual(clean_text([' Мы должны были закончить SSR. ', ' Продолжение следует... ']),
                          'Мы должны были закончить SSR.')
 
+    def test_without_timestamps_the_invented_tail_can_share_a_segment_with_speech(self):
+        self.assertEqual(clean_text(['Проверим отчёт. Продолжение следует...']), 'Проверим отчёт.')
+        self.assertEqual(clean_text(['Are we done? Thanks for watching!']), 'Are we done?')
+        self.assertEqual(clean_text(['Готово. Редактор субтитров Н. Новикова Корректор А. Кулаков']), 'Готово.')
+        self.assertEqual(clean_text(['Да. Продолжение следует. Уже завтра.']), 'Да. Продолжение следует. Уже завтра.')
+
     def test_parts_are_joined_with_single_spaces(self):
         self.assertEqual(clean_text([' Первый пункт сделан. ', '', ' Второй нет.']), 'Первый пункт сделан. Второй нет.')
 
@@ -99,6 +189,20 @@ class DeviceTests(unittest.TestCase):
 
 
 class ModelChoiceTests(unittest.TestCase):
+    def test_portable_turbo_is_first_only_on_cuda_and_manual_choices_stay_explicit(self):
+        import whisper_worker
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(whisper_worker, '__file__', str(Path(root) / WORKER.name)):
+            self.assertEqual(candidate_models('auto', 'cuda')[0], 'large-v3-turbo')
+            model = Path(root) / 'large-v3-turbo'
+            model.mkdir()
+            (model / 'model.bin').touch()
+            self.assertEqual(candidate_models('auto', 'cuda')[:2], ['large-v3-turbo-fast', 'large-v3-turbo'])
+            self.assertEqual(candidate_models('auto', 'cpu')[0], 'small')
+            self.assertEqual(candidate_models('large-v3-turbo', 'cuda'), ['large-v3-turbo'])
+            self.assertEqual(candidate_models('small', 'cuda'), ['small'])
+            for name in ('large-v3-turbo-fast', 'large-v3-turbo'):
+                self.assertEqual(whisper_worker.model_location(name), str(model))
+
     def test_automatic_choice_prefers_the_most_accurate_model_on_a_graphics_card(self):
         self.assertEqual(candidate_models('auto', 'cuda'), ['large-v3-turbo', 'large-v3', 'medium', 'small'])
         self.assertEqual(candidate_models(' AUTO ', 'cuda'), candidate_models('auto', 'cuda'))
@@ -177,6 +281,7 @@ class RecordingModel(PromptParts):
         self.detections = 0
 
     def transcribe(self, audio, **options):
+        self.audio = audio
         self.calls.append(options)
         language = options['language']
         if language is None:
@@ -230,14 +335,156 @@ class DecodingTests(unittest.TestCase):
         cpu.transcribe(speech_like(), '')
         self.assertEqual((gpu.model.calls[0]['beam_size'], cpu.model.calls[0]['beam_size']), (5, 1))
 
+    def test_small_on_cuda_skips_timestamp_tokens_and_counts_the_extra_prompt_token(self):
+        worker = self.worker([' Текст. '])
+        for seconds, hint, expected in [(2, '', 120), (20, 'я' * 400, 220)]:
+            worker.transcribe(speech_like(seconds), hint)
+            call = worker.model.calls[-1]
+            self.assertTrue(call.get('without_timestamps'))
+            self.assertEqual(call['max_new_tokens'], expected)
+
+    def test_processor_and_custom_models_keep_their_decoding_mode(self):
+        for device, model in [('cpu', 'small'), ('cuda', 'custom')]:
+            worker = self.worker([' Текст. '], device=device)
+            worker.model_name = model
+            worker.transcribe(speech_like(2))
+            self.assertFalse(worker.model.calls[0].get('without_timestamps'))
+            self.assertEqual(worker.model.calls[0]['max_new_tokens'], 121)
+
     def test_silence_and_fragments_never_reach_the_model(self):
         worker = self.worker([' Продолжение следует... '])
         self.assertEqual(worker.transcribe(struct.pack('<16000f', *([0.0] * 16000)), '')['text'], '')
         self.assertEqual(worker.transcribe(speech_like(0.2), '')['text'], '')
         self.assertEqual(worker.model.calls, [])
 
+    def test_quiet_speech_is_lifted_before_voice_detection_in_one_call(self):
+        import numpy as np
+        worker = self.worker([' Слышу. '])
+        audio = np.frombuffer(speech_like(), dtype='<f4') * 0.01
+        result = worker.transcribe(audio.tobytes())
+        self.assertEqual(result['text'], 'Слышу.')
+        self.assertEqual(len(worker.model.calls), 1)
+        self.assertTrue(worker.model.calls[0]['vad_filter'])
+        np.testing.assert_allclose(worker.model.audio, audio * 25, rtol=1e-5)
+
+    def test_gain_respects_peaks_and_leaves_normal_speech_alone(self):
+        import numpy as np
+        worker = self.worker([' Текст. '])
+        voice = np.frombuffer(speech_like(), dtype='<f4')
+        worker.transcribe(voice.tobytes())
+        np.testing.assert_array_equal(worker.model.audio, voice)
+        quiet = voice * 0.01
+        quiet[0] = -0.5
+        worker.transcribe(quiet.tobytes())
+        self.assertLessEqual(np.abs(worker.model.audio).max(), 1)
+        self.assertGreater(worker.model.audio[2], quiet[2])
+
+    def test_sparse_faint_clicks_are_not_amplified_into_speech(self):
+        import numpy as np
+        worker = self.worker([' Текст. '])
+        samples = np.arange(3200)
+        click = np.exp(-samples / 135) * np.sin(2 * np.pi * 600 * samples / 16000) * 0.0016
+        data = np.tile(click, 60).astype('<f4').tobytes()
+        self.assertEqual(worker.transcribe(data)['text'], '')
+        self.assertEqual(worker.model.calls, [])
+
+    def test_a_very_quiet_phrase_is_heard_with_or_without_other_sound_from_the_computer(self):
+        import numpy as np
+        rng = np.random.default_rng(3)
+        voice = rng.normal(0, 0.00024, 48000).astype('<f4')
+        output = rng.normal(0, 0.04, 60000).astype('<f4')
+        for playback in (b'', output.tobytes()):
+            worker = self.worker([' Слышу. '])
+            self.assertEqual(worker.transcribe(voice.tobytes(), playback=playback)['text'], 'Слышу.')
+            np.testing.assert_allclose(worker.model.audio, voice * 50, rtol=1e-5)
+
+    def test_what_is_left_of_an_echo_is_not_taken_for_a_quiet_voice(self):
+        import numpy as np
+        rng = np.random.default_rng(3)
+        output = rng.normal(0, 0.04, 60000).astype('<f4')
+        # The same loudness as the quiet voice above, but here it is the residue of a louder echo.
+        residue = rng.normal(0, 0.00024, 48000).astype('<f4')
+        worker = self.worker([' Продолжение разговора. '])
+        result = worker.transcribe((0.15 * output[5000:53000] + residue).tobytes(), playback=output.tobytes())
+        self.assertEqual(result['text'], '')
+        self.assertEqual(worker.model.calls, [])
+
+    def test_fast_turbo_searches_wide_only_in_long_speech_of_ordinary_loudness(self):
+        import numpy as np
+        for seconds, loudness, beam in [(5, 0.1, 8), (5, 0.0031, 8), (5, 0.0029, 5), (4.9, 0.1, 5)]:
+            worker = self.worker([' Текст. '])
+            worker.model_name = 'large-v3-turbo-fast'
+            audio = np.frombuffer(speech_like(seconds), dtype='<f4') * (loudness / 0.1)
+            worker.transcribe(audio.astype('<f4').tobytes())
+            call = worker.model.calls[0]
+            self.assertEqual((call['beam_size'], call['repetition_penalty']), (beam, 1.05), f'{seconds} s at {loudness}')
+
     def test_the_loaded_model_is_reported(self):
         self.assertEqual(self.worker([]).warmup()['model'], 'small')
+
+    def test_turbo_checks_a_duplicated_sentence_once_with_full_context_and_the_same_hint(self):
+        worker = self.worker([])
+        worker.model_name = 'large-v3-turbo-fast'
+        model = worker.model
+        calls = []
+
+        def decode(audio, **options):
+            calls.append((model.short_window, options))
+            text = 'Что такое кэш? Что такое кэш!' if model.short_window else 'Что такое кэш?'
+            return iter([Segment(text)]), Info('ru', [])
+
+        model.transcribe = decode
+        result = worker.transcribe(speech_like(6), 'SSR', 'ru+en')
+        self.assertEqual(result['text'], 'Что такое кэш?')
+        self.assertEqual([short for short, _ in calls], [True, False])
+        self.assertEqual([options['hotwords'] for _, options in calls], ['SSR', 'SSR'])
+        self.assertEqual([options['beam_size'] for _, options in calls], [8, 5])
+        self.assertEqual([options.get('repetition_penalty', 1.0) for _, options in calls], [1.05, 1.0])
+        self.assertEqual([options['without_timestamps'] for _, options in calls], [True, False])
+        self.assertEqual([options['max_new_tokens'] for _, options in calls], [235, 236])
+
+    def test_an_actual_repetition_confirmed_by_turbo_is_kept_and_never_retried_twice(self):
+        worker = self.worker(['Can you hear me? Can you hear me?'])
+        worker.model_name = 'large-v3-turbo-fast'
+        result = worker.transcribe(speech_like(3), '', 'en')
+        self.assertEqual(result['text'], 'Can you hear me? Can you hear me?')
+        self.assertEqual(len(worker.model.calls), 2)
+
+    def test_turbo_checks_a_doubled_single_word_reply_but_not_ordinary_emphasis(self):
+        worker = self.worker(['Готово! Готово.'])
+        worker.model_name = 'large-v3-turbo-fast'
+        worker.transcribe(speech_like())
+        self.assertEqual(len(worker.model.calls), 2)
+        worker.model.texts = ['Очень, очень хорошо.']
+        self.assertEqual(worker.transcribe(speech_like())['text'], 'Очень, очень хорошо.')
+        self.assertEqual(len(worker.model.calls), 3)
+
+    def test_turbo_reserves_space_for_the_hint_in_both_modes(self):
+        worker = self.worker(['Two sentences. Two sentences.'])
+        worker.model_name = 'large-v3-turbo-fast'
+        worker.transcribe(speech_like(20), 'я' * 400, 'en')
+        self.assertEqual(worker.prompt_tokens('я' * 400), 228)
+        self.assertEqual([call['max_new_tokens'] for call in worker.model.calls], [220, 221])
+
+    def test_two_matching_bursts_of_speech_go_straight_to_full_context(self):
+        import numpy as np
+        voice = np.random.default_rng(42).standard_normal(16000).astype('<f4')
+        voice *= np.linspace(0.01, 0.1, len(voice))
+        pair = np.concatenate((voice, np.zeros(4000, dtype='<f4'), voice * 0.7))
+        worker = self.worker(['Я не знаю. Я не знаю.'])
+        worker.model_name = 'large-v3-turbo-fast'
+        worker.transcribe(pair.tobytes())
+        self.assertEqual(len(worker.model.calls), 1)
+        self.assertFalse(worker.model.calls[0]['without_timestamps'])
+        worker.transcribe(voice.tobytes())
+        self.assertTrue(worker.model.calls[1]['without_timestamps'])
+
+    def test_standard_models_do_not_do_a_second_pass_for_repetitions(self):
+        for model in ('large-v3-turbo', 'small', 'custom'):
+            worker = self.worker(['Так и есть. Так и есть.'])
+            worker.model_name = model
+            worker.transcribe(speech_like())
+            self.assertEqual(len(worker.model.calls), 1)
 
 
 class LimitTests(unittest.TestCase):
@@ -407,6 +654,39 @@ class PairModelTests(unittest.TestCase):
         self.assertEqual((result['text'], result['language']), ('en, окно 1.', 'en'))
         self.assertEqual(len(worker.model.encoded), 1)
 
+    def test_two_channels_share_the_network_but_not_language_or_short_window_state(self):
+        worker = self.worker([('ru', 0.9)])
+        other = worker.second_channel()
+        self.assertIs(other.model.model, worker.model.model)
+        other.model.short_window = True
+        other.model._first_window = ('other', 'audio')
+        self.assertFalse(worker.model.short_window)
+        self.assertIsNone(worker.model._first_window)
+
+    def test_turbo_uses_the_same_short_window_for_language_and_text_and_never_trims_speech(self):
+        import numpy as np
+        worker = self.worker([('ru', 0.9)])
+        worker.device = 'cuda'
+        worker.model_name = 'large-v3-turbo-fast'
+        worker.transcribe(speech_like(2), '', 'ru+en')
+        self.assertEqual(len(worker.model.encoded), 1)
+        self.assertEqual(worker.model.encoded[0].shape[-1], 1400)
+        features = np.zeros((128, 3000), dtype='f4')
+        features[-1, 2680] = 0.4
+        worker.model.short_window = True
+        worker.model.encode(features)
+        np.testing.assert_array_equal(worker.model.encoded[-1][:, :2681], features[:, :2681])
+        worker.decode(np.frombuffer(speech_like(2), dtype='<f4'), '', 'ru+en', False)
+        self.assertEqual(len(worker.model.encoded), 3)
+        self.assertEqual(worker.model.encoded[-1].shape[-1], 3000)
+
+    def test_when_vad_removes_all_audio_there_is_no_language_to_detect(self):
+        import numpy as np
+        worker = self.worker([('en', 0.9), ('ru', 0.1)])
+        # Empty audio still has the feature extractor's final padding frame.
+        worker.model.detect_language(features=np.zeros((80, 1), dtype=np.float32))
+        self.assertEqual(worker.model.encoded, [])
+
     def test_the_choice_stays_between_russian_and_english(self):
         worker = self.worker([('uk', 0.7), ('ru', 0.2), ('en', 0.1)])
         result = worker.transcribe(speech_like(), '', 'ru+en')
@@ -483,8 +763,8 @@ class RealModelTests(unittest.TestCase):
         """Decodes `phrase` with the end-of-text token forbidden: no recording makes the model loop on demand,
         and this way it writes until something stops it, as it does in a real loop. Returns the tokens every
         pass wrote and the seconds the phrase took.
-        On the graphics card a process that decoded this way ends with an error code when Python shuts down,
-        after the results are printed (CTranslate2 4.7.1): the line with OK is the verdict, not the exit code."""
+        On Windows with CUDA use CTranslate2 4.7.2 or newer. Version 4.7.1 can crash during cleanup
+        after printing the test results (OpenNMT/CTranslate2#1912)."""
         model = self.worker.model
         end_of_text = model.hf_tokenizer.token_to_id('<|endoftext|>')
         real, network = model.transcribe, model.model
@@ -521,7 +801,8 @@ class RealModelTests(unittest.TestCase):
             self.assertLessEqual(set(written), {allowed, allowed + 1}, hint[:12])
 
     def test_the_longest_hint_and_the_longest_phrase_fit_the_window(self):
-        self.assertEqual(self.worker.prompt_tokens(LONGEST_HINT), 227)
+        extra_token = int(self.worker.device == 'cuda' and self.worker.model_name in ('small', 'large-v3-turbo-fast'))
+        self.assertEqual(self.worker.prompt_tokens(LONGEST_HINT), 227 + extra_token)
         phrase = (self.speech * (20 * 64000 // len(self.speech) + 1))[:20 * 64000]
         self.assertIsInstance(self.worker.transcribe(phrase, LONGEST_HINT, 'ru')['text'], str)
 

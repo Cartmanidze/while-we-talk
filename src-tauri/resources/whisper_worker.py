@@ -1,10 +1,13 @@
 """Local inference. Rust owns devices, phrase boundaries, context and providers."""
 import argparse
+import copy
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
 
 # "auto" loads the first of these that is already on this computer.
@@ -14,6 +17,16 @@ AUTO_MODELS = {
     # Without a graphics card the larger models transcribe slower than people speak.
     'cpu': ('small', 'medium', 'large-v3-turbo', 'large-v3'),
 }
+TURBO = 'large-v3-turbo'
+FAST_TURBO = 'large-v3-turbo-fast'
+# Shorter windows made Turbo repeat sentences. Keep at least 14 seconds in
+# total and at least 11 seconds of padding when the normal window allows it.
+TURBO_MIN_SECONDS = 14
+TURBO_PAD_SECONDS = 11
+# In long speech of ordinary loudness fast Turbo weighs 8 versions of the text, elsewhere 5. Weighing 8 everywhere
+# saved 4 errors of 297 and took 8 % longer (21 December 2026, 240 recordings).
+WIDE_SEARCH_SECONDS = 5
+WIDE_SEARCH_RMS = 0.003
 
 # Stock phrases Whisper produces for noise, breath and music: they come from the subtitles
 # it was trained on. A phrase is dropped only when it is the whole text or ends it, never
@@ -30,8 +43,21 @@ INVENTED = [re.compile(pattern) for pattern in (
     r'thanks? (you )?for watching',
 )]
 
+# Keep initials in subtitle credits with their surnames.
+SENTENCE_BREAK = re.compile(r'(?<=[.!?…])(?<!\b[A-ZА-ЯЁ]\.)\s+')
+
 # Speech languages a room can choose. In "ru+en" each phrase is decoded in the more likely of the two.
 LANGUAGES = ('ru', 'en', 'ru+en')
+
+# RMS of the whole phrase including the pause. Rust lets in syllables from 0.0003, and the
+# pauses between them bring the mean of such a phrase lower. Quieter than this even a train
+# of faint clicks can be mistaken for speech after gain.
+MIN_PHRASE_RMS = 0.00018
+# What is left after echo removal is more likely a residue of the echo than a quiet voice.
+ECHO_RESIDUE_RMS = 0.0003
+QUIET_RMS = 0.01
+TARGET_RMS = 0.025
+MAX_GAIN = 50.0
 
 # A word or a group of up to four words said this many times in a row is a decoding loop, not speech.
 # On the English lesson of 5 December people repeated a word up to five times ("Да, да, да, да, да",
@@ -53,8 +79,8 @@ def allowed_tokens(samples):
     return TOKENS_BASE + int(TOKENS_PER_SECOND * samples / 16000)
 
 
-def read_audio(stream, count):
-    if type(count) is not int or not 0 <= count <= 320000:
+def read_audio(stream, count, limit=320000):
+    if type(count) is not int or not 0 <= count <= limit:
         raise ValueError('invalid_sample_count')
     remaining = count * 4
     chunks = []
@@ -72,6 +98,41 @@ def read_audio(stream, count):
     return data
 
 
+def remove_echo(mic, playback):
+    """Subtract only an acoustically matched copy of the output, including early reflections.
+    The reference covers the mic phrase plus a short range of possible device delays."""
+    import numpy as np
+    n = len(mic)
+    if n < 6400 or len(playback) < n or not np.any(playback):
+        return mic
+    # Only complete overlaps are considered. No circular wrap at the end of the FFT.
+    size = 1 << (len(playback) - 1).bit_length()
+    spectrum = np.fft.rfft(playback, size)
+    remaining = mic
+    taps = set()
+    for reflection in range(4):
+        corr = np.fft.irfft(spectrum * np.fft.rfft(remaining, size).conj(), size)[:len(playback) - n + 1]
+        lag = int(np.argmax(np.abs(corr)))
+        strength = np.linalg.norm(playback[lag:lag + n]) * np.linalg.norm(remaining)
+        if not strength or abs(corr[lag]) < (0.32 if reflection == 0 else 0.12) * strength:
+            break
+        # A small band of neighbouring lags accounts for filtering and fractional delays.
+        if lag in taps:
+            break
+        taps.update(range(max(0, lag - 3), min(len(corr), lag + 4)))
+        bank = np.stack([playback[i:i + n] for i in sorted(taps)])
+        gram = bank @ bank.T
+        gram.flat[::len(bank) + 1] += max(float(gram.trace()) / len(bank) * 1e-5, 1e-10)
+        weights = np.linalg.solve(gram, bank @ mic)
+        remaining = mic - weights @ bank
+        if np.max(np.abs(remaining)) < ECHO_RESIDUE_RMS:
+            break
+    # If independent speech dominates, keep it bit for bit.
+    if not taps or not np.isfinite(remaining).all() or np.linalg.norm(remaining) > .72 * np.linalg.norm(mic):
+        return mic
+    return remaining
+
+
 def plain_words(text):
     return ' '.join(re.sub(r'[^\w\s]', ' ', text.lower().replace('ё', 'е')).split())
 
@@ -86,7 +147,8 @@ def is_invented(text):
 
 
 def clean_text(parts):
-    kept = [part for part in (part.strip() for part in parts) if part]
+    # Without timestamp tokens several sentences can arrive as one segment.
+    kept = [sentence for part in parts for sentence in SENTENCE_BREAK.split(part.strip()) if sentence]
     # Invented phrases come at the end of what the model returns. A credit may span two parts:
     # "Редактор субтитров …" followed by "Корректор …".
     while kept:
@@ -123,6 +185,41 @@ def trim_repeats(text):
     return re.sub(r'([^\W\d_])\1{5,}', r'\1\1\1', ' '.join(kept))
 
 
+def repeated_words(text):
+    """A reason to check the audio again, never a reason to delete words."""
+    words = plain_words(text).split()
+    if len(words) == 2:
+        return words[0] == words[1]
+    for i, word in enumerate(words):
+        if words[i:i + 3] == [word] * 3:
+            return True
+        for size in range(2, (len(words) - i) // 2 + 1):
+            if words[i + size] == word and words[i:i + size] == words[i + size:i + 2 * size]:
+                return True
+    return False
+
+
+def repeated_audio(audio):
+    """Two similar bursts separated by a pause may be a deliberately repeated question.
+    Compare their 10 ms loudness contours before a short window can lose the second one."""
+    import numpy as np
+    blocks = audio[:len(audio) // 160 * 160].reshape(-1, 160)
+    levels = np.sqrt(np.mean(blocks ** 2, axis=1))
+    active = np.flatnonzero(levels > 0.035 * levels.max())
+    if len(active) < 2:
+        return False
+    split = np.argmax(np.diff(active))
+    left, right = active[split:split + 2]
+    if right - left < 10:
+        return False
+    first, second = levels[active[0]:left + 1], levels[right:active[-1] + 1]
+    if min(len(first), len(second)) < max(25, 0.8 * max(len(first), len(second))):
+        return False
+    first, second = first - first.mean(), second - second.mean()
+    scale = np.linalg.norm(first) * np.linalg.norm(second)
+    return scale > 0 and np.correlate(first, second, 'full').max() > 0.8 * scale
+
+
 def pick_language(probabilities):
     """'en' only when English is more likely than Russian. Pairs (code, probability) as detect_language gives them."""
     chances = dict(probabilities)
@@ -139,16 +236,32 @@ def pair_language_model(base):
     class PairLanguageModel(base):
         # The window the decoder reads first, and what the encoder made of it.
         _first_window = None
+        short_window = False
+
+        def encode_window(self, features):
+            # faster-whisper pads the mel spectrogram with zeros to 30 seconds.
+            # Inspect all frequency bins and remove only the end of that padding.
+            if self.short_window and features.ndim == 2 and features.shape[-1] == 3000:
+                used = np.flatnonzero(np.any(features, axis=0))
+                if len(used):
+                    seconds = int(used[-1]) // 100 + 1
+                    frames = 100 * max(TURBO_MIN_SECONDS, seconds + TURBO_PAD_SECONDS)
+                    features = np.ascontiguousarray(features[:, :frames])
+            return super().encode(features)
 
         def detect_language(self, audio=None, features=None, vad_filter=False, vad_parameters=None,
                             language_detection_segments=1, language_detection_threshold=0.5):
+            if features is not None and features.shape[-1] <= 1:
+                # VAD found no speech. The decoder skips this empty window too.
+                self._first_window = None
+                return 'ru', 0.0, []
             if features is None:
                 _, _, chances = super().detect_language(audio, features, vad_filter, vad_parameters,
                                                         language_detection_segments, language_detection_threshold)
             else:
                 # Cut as faster-whisper's decoder cuts it: the frames without the last one, padded to 30 seconds.
                 window = pad_or_trim(features[..., :max(features.shape[-1] - 1, 0)])
-                encoded = super().encode(window)
+                encoded = self.encode_window(window)
                 self._first_window = (window, encoded)
                 chances = [(token[2:-2], chance) for token, chance in self.model.detect_language(encoded)[0]]
             language = pick_language(chances)
@@ -157,16 +270,23 @@ def pair_language_model(base):
         def encode(self, features):
             # The same frames give the same encoding: any other sound is encoded anew.
             remembered = self._first_window
+            self._first_window = None
             if remembered is not None and np.array_equal(remembered[0], features):
                 return remembered[1]
-            return super().encode(features)
+            return self.encode_window(features)
 
     return PairLanguageModel
 
 
 def candidate_models(choice, device):
     choice = (choice or 'auto').strip()
-    return list(AUTO_MODELS[device]) if choice.lower() == 'auto' else [choice]
+    if choice.lower() != 'auto':
+        return [choice]
+    names = list(AUTO_MODELS[device])
+    # A portable trial can carry its own Turbo weights without changing the user's cache.
+    if device == 'cuda' and (Path(__file__).with_name(TURBO) / 'model.bin').is_file():
+        names.insert(0, FAST_TURBO)
+    return names
 
 
 def pick_model(candidates, load):
@@ -183,6 +303,9 @@ def pick_model(candidates, load):
 
 def model_location(name):
     """A model name, a folder, or "owner/repository::folder" for a model kept in a subfolder of a downloaded repository."""
+    if name in (TURBO, FAST_TURBO):
+        portable = Path(__file__).with_name(TURBO)
+        return str(portable) if (portable / 'model.bin').is_file() else TURBO
     if '::' in name:
         from huggingface_hub import snapshot_download
         repository, folder = name.split('::', 1)
@@ -208,7 +331,17 @@ class WhisperInference:
         os.environ['HF_HUB_OFFLINE'] = '1'
         os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
 
-    def warmup(self):
+    def second_channel(self):
+        # CTranslate2 owns the parallel workers and shares the weights. Keep mutable
+        # faster-whisper state (in particular language detection) private to each call lane.
+        other = copy.copy(self)
+        other.model = copy.copy(self.model)
+        if hasattr(self.model, 'feature_extractor'):
+            other.model.feature_extractor = copy.copy(self.model.feature_extractor)
+        other.model._first_window = None
+        return other
+
+    def warmup(self, parallel=False):
         if self.model is not None:
             return {'type': 'warmup', 'load_seconds': 0.0, 'warmup_seconds': 0.0, 'model': self.model_name}
         started = time.perf_counter()
@@ -217,11 +350,13 @@ class WhisperInference:
         loaded = started
         PairLanguageModel = pair_language_model(WhisperModel)
 
-        def load(name):
+        def load_one(name, workers):
             nonlocal loaded
+            compute = 'float16' if self.device == 'cuda' else 'int8'
+            if self.device == 'cuda' and name == FAST_TURBO:
+                compute = 'int8_float16'
             model = PairLanguageModel(model_location(name), device=self.device,
-                                 compute_type='float16' if self.device == 'cuda' else 'int8',
-                                 cpu_threads=8, local_files_only=True)
+                                      compute_type=compute, cpu_threads=8, num_workers=workers, local_files_only=True)
             loaded = time.perf_counter()
             # The first pass is part of loading: a model that does not fit in memory fails here,
             # and the next candidate gets its chance.
@@ -230,18 +365,35 @@ class WhisperInference:
             list(segments)
             return model
 
+        def load(name):
+            if parallel and self.device == 'cuda':
+                try:
+                    return load_one(name, 2)
+                except Exception:
+                    # Preserve the selected model even when two workers do not fit.
+                    pass
+            return load_one(name, 1)
+
         self.model_name, self.model = pick_model(candidate_models(self.choice, self.device), load)
         return {'type': 'warmup', 'load_seconds': loaded - started, 'warmup_seconds': time.perf_counter() - loaded,
                 'model': self.model_name}
 
-    def prompt_tokens(self, hint):
+    @property
+    def without_timestamps(self):
+        # Rust already timestamps the whole phrase.
+        return self.device == 'cuda' and self.model_name in ('small', FAST_TURBO)
+
+    def prompt_tokens(self, hint, without_timestamps=None):
         """How many tokens a request to the model starts with. faster-whisper builds that start itself, so the
         count stays right when the library changes it. The language does not change the length."""
         from faster_whisper.tokenizer import Tokenizer
         tokenizer = Tokenizer(self.model.hf_tokenizer, self.model.model.is_multilingual, task='transcribe', language='en')
-        return len(self.model.get_prompt(tokenizer, [], hotwords=hint.strip() or None))
+        if without_timestamps is None:
+            without_timestamps = self.without_timestamps
+        return len(self.model.get_prompt(tokenizer, [], without_timestamps=without_timestamps,
+                                         hotwords=hint.strip() or None))
 
-    def token_limit(self, samples, hint):
+    def token_limit(self, samples, hint, without_timestamps=None):
         """What to ask faster-whisper for (`max_new_tokens`), so that one pass may write `allowed_tokens`.
         CTranslate2 ends a pass at half of the start of the request and the tokens asked for, counted together,
         and one token past what was asked: asked for X after a start of P tokens, a pass writes
@@ -249,35 +401,59 @@ class WhisperInference:
         So after a short start twice the tokens are asked for, less the start. Never less than the tokens
         themselves: a library that counts differently must not cut speech. Never more than the model's window
         has left after the start: asked for more, faster-whisper raises an error."""
-        allowed, start = allowed_tokens(samples), self.prompt_tokens(hint)
+        allowed, start = allowed_tokens(samples), self.prompt_tokens(hint, without_timestamps)
         return min(max(allowed, 2 * allowed - start), self.model.max_length - start)
 
-    def transcribe(self, data, hint='', language='ru'):
+    def decode(self, audio, hint, language, short_window, wide_search=False):
+        # A retry must not reuse the short encoding, even for an identical ru+en window.
+        self.model._first_window = None
+        self.model.short_window = short_window
+        no_times = short_window if self.model_name == FAST_TURBO else self.without_timestamps
+        options = dict(beam_size=5 if self.device == 'cuda' else 1, vad_filter=True, condition_on_previous_text=False,
+                       without_timestamps=no_times, temperature=(0.0, 0.2, 0.4), hotwords=hint.strip() or None,
+                       max_new_tokens=self.token_limit(len(audio), hint, no_times))
+        if short_window:
+            options.update(beam_size=8 if wide_search else 5, repetition_penalty=1.05)
+        if language == 'ru+en':
+            segments, info = self.model.transcribe(audio, language=None, **options)
+            language = info.language
+            if language not in ('ru', 'en'):
+                language = pick_language(info.all_language_probs or ())
+                segments, _ = self.model.transcribe(audio, language=language, **options)
+        else:
+            segments, _ = self.model.transcribe(audio, language=language, **options)
+        return clean_text(segment.text for segment in segments), language
+
+    def transcribe(self, data, hint='', language='ru', playback=b''):
         self.warmup()
         import numpy as np
         started = time.perf_counter()
         audio = np.frombuffer(data, dtype='<f4')
-        if len(audio) < 6400 or float(np.sqrt(np.mean(audio ** 2))) < 0.002:
+        quietest = MIN_PHRASE_RMS
+        if playback:
+            voice = remove_echo(audio, np.frombuffer(playback, dtype='<f4'))
+            # Without an echo the phrase comes back as it was.
+            if voice is not audio:
+                audio, quietest = voice, ECHO_RESIDUE_RMS
+        level = float(np.sqrt(np.mean(audio ** 2))) if len(audio) >= 6400 else 0.0
+        if level < quietest:
             text = ''
             language = 'en' if language == 'en' else 'ru'
         else:
-            # Each phrase is decoded on its own: text carried between phrases lets one invented
-            # phrase repeat for minutes. The wide search is used only where it is fast.
-            options = dict(beam_size=5 if self.device == 'cuda' else 1, vad_filter=True, condition_on_previous_text=False,
-                           temperature=(0.0, 0.2, 0.4), hotwords=hint.strip() or None,
-                           max_new_tokens=self.token_limit(len(audio), hint))
-            if language == 'ru+en':
-                # Forced to the wrong language Whisper translates the phrase, so each one is decoded
-                # in the language it is more likely spoken in. The loaded model tells it in the same pass.
-                segments, info = self.model.transcribe(audio, language=None, **options)
-                language = info.language
-                if language not in ('ru', 'en'):
-                    # A model without that choice named another language.
-                    language = pick_language(info.all_language_probs or ())
-                    segments, _ = self.model.transcribe(audio, language=language, **options)
-            else:
-                segments, _ = self.model.transcribe(audio, language=language, **options)
-            text = clean_text(segment.text for segment in segments)
+            # Rust already checked for voice bursts. A pause can bring the mean level of a
+            # quiet phrase below the old cutoff. Lift it before Silero VAD and Whisper,
+            # leaving headroom for peaks and bounding the gain on near-silent input.
+            if level < QUIET_RMS:
+                gain = min(TARGET_RMS / level, 0.95 / float(np.max(np.abs(audio))), MAX_GAIN)
+                if gain > 1:
+                    audio = audio * gain
+            short = self.device == 'cuda' and self.model_name == FAST_TURBO and not repeated_audio(audio)
+            wide = len(audio) >= WIDE_SEARCH_SECONDS * 16000 and level >= WIDE_SEARCH_RMS
+            text, detected = self.decode(audio, hint, language, short, wide)
+            if short and repeated_words(text):
+                # Only the full window decides whether the speaker really repeated these words.
+                text, detected = self.decode(audio, hint, language, False)
+            language = detected
             # On unclear sound a model can repeat the words it was primed with.
             if hint.strip() and plain_words(text) == plain_words(hint):
                 text = ''
@@ -290,11 +466,26 @@ def main():
     parser.add_argument('--model', default='auto')
     options = parser.parse_args()
     worker = WhisperInference(options.cuda_lib_dir, options.model)
+    channels = [worker]
+    output = threading.Lock()
 
     def emit(value):
-        print(json.dumps(value, ensure_ascii=False, allow_nan=False), flush=True)
+        with output:
+            print(json.dumps(value, ensure_ascii=False, allow_nan=False), flush=True)
+
+    def run(lane, data, hint, language, playback):
+        try:
+            result = channels[lane].transcribe(data, hint, language, playback)
+            emit(dict(result, lane=lane))
+        except Exception as error:
+            emit({'type': 'error', 'lane': lane, 'message': str(error)[:600]})
 
     emit({'type': 'ready', 'engine': 'faster-whisper', 'device': worker.device, 'model': options.model})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        serve(worker, channels, emit, run, pool)
+
+
+def serve(worker, channels, emit, run, pool):
     while True:
         header = sys.stdin.buffer.readline(4097)
         if not header:
@@ -307,15 +498,28 @@ def main():
             if command == 'shutdown':
                 return
             if command == 'warmup':
-                emit(worker.warmup())
+                warmed = worker.warmup(request.get('parallel') is True)
+                if len(channels) == 1 and worker.model.model.num_workers > 1:
+                    channels.append(worker.second_channel())
+                emit(dict(warmed, parallel=len(channels) == 2))
             elif command == 'transcribe':
+                lane = request.get('lane', 0)
+                if type(lane) is not int or not 0 <= lane < len(channels):
+                    raise ValueError('invalid_lane')
                 hint = request.get('hint', '')
                 if not isinstance(hint, str):
                     raise ValueError('invalid_hint')
                 language = request.get('language', 'ru')
                 if not isinstance(language, str) or language not in LANGUAGES:
                     raise ValueError('invalid_language')
-                emit(worker.transcribe(read_audio(sys.stdin.buffer, request.get('samples')), hint, language))
+                data = read_audio(sys.stdin.buffer, request.get('samples'))
+                playback = read_audio(sys.stdin.buffer, request.get('playback', 0), 332000)
+                # The host allows just one outstanding request per lane. A slow
+                # microphone must not block reading or replying to a system phrase.
+                if len(channels) > 1:
+                    pool.submit(run, lane, data, hint, language, playback)
+                else:
+                    emit(worker.transcribe(data, hint, language, playback))
             else:
                 raise ValueError('unknown_command')
         except Exception as error:

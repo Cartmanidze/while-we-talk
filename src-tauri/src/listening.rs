@@ -1,6 +1,6 @@
 //! What listening does when Whisper fails: start it anew, decode the phrase once more, skip it, or give up.
 //! No threads and no window here: `start_listening` supplies both, the tests a fake Whisper.
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use crate::audio::AudioSource;
 use crate::core::SpeechLanguage;
@@ -37,7 +37,9 @@ pub const START_PAUSES: [Duration; 2] = [Duration::from_secs(2), Duration::from_
 
 /// What the recogniser needs of Whisper. `lib.rs` gives the worker of `Backend`, tests a fake.
 pub trait Whisper {
-    fn transcribe(&mut self, samples: &[f32], hint: &str, language: SpeechLanguage) -> Result<Transcription, String>;
+    fn transcribe(&mut self, source: AudioSource, samples: &[f32], playback: &[f32], hint: &str, language: SpeechLanguage) -> Result<Transcription, String>;
+    /// A concurrent failure may already have been recovered by the other lane.
+    fn recovered(&self) -> bool { false }
     /// Whether the worker that runs now runs on the graphics card.
     fn on_graphics_card(&self) -> bool;
     /// Closes the broken worker and starts a new one with the settings `prepare_audio` uses. Err: why it did not start.
@@ -64,32 +66,37 @@ pub enum Outcome {
 pub struct Decoder<W: Whisper> {
     whisper: W,
     texts: EarlyTexts,
-    restarts: RestartLimit,
+    restarts: Arc<Mutex<RestartLimit>>,
     queue: Arc<WorkQueue>,
 }
 
 impl<W: Whisper> Decoder<W> {
     pub fn new(whisper: W, queue: Arc<WorkQueue>) -> Self {
-        Decoder { whisper, texts: EarlyTexts::default(), restarts: RestartLimit::new(WHISPER_RESTARTS, WHISPER_WINDOW), queue }
+        Decoder { whisper, texts: EarlyTexts::default(),
+            restarts: Arc::new(Mutex::new(RestartLimit::new(WHISPER_RESTARTS, WHISPER_WINDOW))), queue }
+    }
+
+    pub fn partner(&self, whisper: W) -> Self {
+        Decoder { whisper, texts: EarlyTexts::default(), restarts: self.restarts.clone(), queue: self.queue.clone() }
     }
 
     /// Decodes one job. After a failure Whisper starts anew and a phrase is decoded once more; a second failure skips it.
     /// Whisper that does not start, or fails again and again, stops listening.
-    pub fn decode(&mut self, job: Job, hint: &str, language: SpeechLanguage) -> Outcome {
+    pub fn decode(&mut self, mut job: Job, hint: &str, language: SpeechLanguage) -> Outcome {
         // The fields one by one: the closure below takes Whisper and its restarts while `early::decode` holds the texts.
         let Self { whisper, texts, restarts, queue } = self;
         // The job goes to `early::decode` whole, so a phrase leaves its source and length here first.
-        let phrase = match &job {
-            Job::Phrase(phrase) => Some((phrase.source, early::length(phrase))),
+        let (source, playback, phrase) = match &mut job {
+            Job::Phrase(phrase) => (phrase.source, std::mem::take(&mut phrase.playback), Some((phrase.source, early::length(phrase)))),
             // On the processor a copy would only hold up the phrases.
             Job::Early(_) if !whisper.on_graphics_card() => return Outcome::Nothing,
-            Job::Early(_) => None,
+            Job::Early(copy) => (copy.source, std::mem::take(&mut copy.playback), None),
         };
         let kind = if phrase.is_some() { "фраза" } else { "копия" };
         // Set where the closure gives up: Stop, or Skipped after the second failure on the phrase.
         let mut gave_up: Option<Outcome> = None;
         let decoded = early::decode(job, hint, language, texts, |samples| {
-            let failure = match whisper.transcribe(samples, hint, language) { Ok(result) => return Ok(result), Err(failure) => failure };
+            let failure = match whisper.transcribe(source, samples, &playback, hint, language) { Ok(result) => return Ok(result), Err(failure) => failure };
             // A failure leaves the worker dead: a new one comes first, whatever becomes of this job.
             if let Err(message) = recover_whisper(whisper, restarts, kind, &failure) {
                 gave_up = Some(Outcome::Stop(message));
@@ -97,7 +104,7 @@ impl<W: Whisper> Decoder<W> {
             }
             // A copy is not decoded again: its phrase comes anyway.
             let Some((source, sound)) = phrase else { return Err(failure) };
-            let failure = match whisper.transcribe(samples, hint, language) { Ok(result) => return Ok(result), Err(failure) => failure };
+            let failure = match whisper.transcribe(source, samples, &playback, hint, language) { Ok(result) => return Ok(result), Err(failure) => failure };
             gave_up = Some(match recover_whisper(whisper, restarts, kind, &failure) {
                 Err(message) => Outcome::Stop(message),
                 Ok(()) => {
@@ -126,7 +133,9 @@ impl<W: Whisper> Decoder<W> {
 }
 
 /// Whisper failed on a job of `kind`: a new Whisper, within the limit of restarts. Err: the message listening stops with.
-fn recover_whisper(whisper: &mut impl Whisper, restarts: &mut RestartLimit, kind: &str, failure: &str) -> Result<(), String> {
+fn recover_whisper(whisper: &mut impl Whisper, restarts: &Mutex<RestartLimit>, kind: &str, failure: &str) -> Result<(), String> {
+    let mut restarts = restarts.lock().unwrap();
+    if whisper.recovered() { return Ok(()); }
     journal::write(Part::Whisper, "сбой", &[("задание", kind.to_owned()), ("причина", failure.to_owned())]);
     let started = if restarts.allow(Instant::now()) {
         start_whisper(whisper).map_err(|error| format!("Whisper не запускается: {error}. Слушание остановлено."))
@@ -288,7 +297,7 @@ mod tests {
     struct Fake { replies: VecDeque<Result<&'static str, &'static str>>, starts: VecDeque<Result<(), &'static str>>,
                   processor: bool, closing: bool, calls: usize, restarts: usize, pauses: Vec<Duration> }
     impl Whisper for Fake {
-        fn transcribe(&mut self, _: &[f32], _: &str, _: SpeechLanguage) -> Result<Transcription, String> {
+        fn transcribe(&mut self, _: AudioSource, _: &[f32], _: &[f32], _: &str, _: SpeechLanguage) -> Result<Transcription, String> {
             self.calls += 1;
             let reply = self.replies.pop_front().expect("an unexpected call of Whisper");
             reply.map(|text| Transcription { text: text.into(), seconds: 0.1, language: "ru".into() }).map_err(String::from)
@@ -299,10 +308,10 @@ mod tests {
     }
     fn phrase(source: AudioSource, unreliable: bool) -> AudioSegment {
         let now = Instant::now();
-        AudioSegment { source, samples: vec![0.1; 6400], sample_rate: crate::audio::SAMPLE_RATE, started_at: now,
+        AudioSegment { source, playback: vec![], samples: vec![0.1; 6400], sample_rate: crate::audio::SAMPLE_RATE, started_at: now,
                        speech_end: now, ready_at: now, unreliable, early: None }
     }
-    fn copy() -> EarlyCopy { EarlyCopy { id: 1, source: AudioSource::System, samples: vec![0.1; 3200], closes_at: Instant::now() + Duration::from_secs(1) } }
+    fn copy() -> EarlyCopy { EarlyCopy { id: 1, source: AudioSource::System, playback: vec![], samples: vec![0.1; 3200], closes_at: Instant::now() + Duration::from_secs(1) } }
     fn decoder(fake: Fake) -> (Decoder<Fake>, Arc<WorkQueue>) { let queue = Arc::new(WorkQueue::default()); (Decoder::new(fake, queue.clone()), queue) }
     fn decode(decoder: &mut Decoder<Fake>, job: Job) -> Outcome { decoder.decode(job, "", SpeechLanguage::Ru) }
     /// Closes the queue and tells, for each phrase that waited, its source and whether it has the mark.
@@ -349,6 +358,23 @@ mod tests {
         }
         assert_eq!(decoder.whisper().pauses, [Duration::from_secs(2), Duration::from_secs(5)]);
     }
+    #[test]
+    fn both_sources_share_the_same_restart_budget() {
+        let failing = || Fake { replies: [Err("lost")].into(), starts: [Ok(())].into(), ..Fake::default() };
+        let (mut output, _) = decoder(failing());
+        let mut mic = output.partner(failing());
+        for i in 0..4 {
+            let (lane, source) = if i % 2 == 0 { (&mut output, AudioSource::System) }
+                                 else { (&mut mic, AudioSource::Microphone) };
+            if i >= 2 { lane.whisper.replies.push_back(Err("lost")); }
+            if i == 2 { lane.whisper.starts.push_back(Ok(())); }
+            let job = Job::Early(EarlyCopy { source, ..copy() });
+            let outcome = decode(lane, job);
+            assert_eq!(matches!(outcome, Outcome::Stop(_)), i == 3);
+        }
+        assert_eq!(output.whisper.restarts + mic.whisper.restarts, 3);
+    }
+
     #[test]
     fn the_fourth_whisper_failure_in_ten_minutes_stops_listening() {
         let replies = [Err("сбой"), Ok("1"), Err("сбой"), Ok("2"), Err("сбой"), Ok("3"), Err("опять")];

@@ -45,6 +45,8 @@ pub enum Endpoint {
 pub struct AudioSegment {
     pub source: AudioSource,
     pub samples: Vec<f32>,
+    /// Contemporaneous output for echo removal. Empty for system and single-source audio.
+    pub playback: Vec<f32>,
     pub sample_rate: u32,
     pub started_at: Instant,
     pub speech_end: Instant,
@@ -62,6 +64,7 @@ pub struct EarlyCopy {
     pub id: u64,
     pub source: AudioSource,
     pub samples: Vec<f32>,
+    pub playback: Vec<f32>,
     /// When the pause closes the phrase if nothing else is heard.
     pub closes_at: Instant,
 }
@@ -70,6 +73,19 @@ pub struct EarlyCopy {
 pub const MAX_FRAMES: usize = SAMPLE_RATE as usize * 20;
 const PRE_FRAMES: usize = SAMPLE_RATE as usize / 5;
 const VOICE_THRESHOLD: f32 = 0.003;
+// In quiet speech count syllables rising above the recent level. A steady fan or
+// a change of noise floor alone must not supply the 200 ms required for a phrase.
+const QUIET_VOICE_THRESHOLD: f32 = 0.0003;
+const QUIET_RISE: f32 = 1.45;
+/// A louder syllable begins a phrase the usual way: with PRE_FRAMES of sound before it…
+const USUAL_VOICE_THRESHOLD: f32 = 0.0006;
+const USUAL_RISE: f32 = 1.55;
+/// …even if a fainter sound had begun the phrase this long before it, or less. A breath in front of ordinary
+/// speech changes what Whisper writes.
+const FAINT_LEAD: Duration = Duration::from_millis(200);
+const LEVEL_FRAMES: usize = SAMPLE_RATE as usize * 120 / 1000;
+// Once a phrase contains a clear voice, keep its original pause and early-copy timing.
+const CLEAR_VOICE: f32 = VOICE_THRESHOLD * 4.0;
 const QUIET_BOUNDARY_THRESHOLD: f32 = 0.0001; // -80 dBFS, well below the speech gate.
 /// An early copy is taken after this long without a voice, all of it flat silence…
 const EARLY_SILENCE: Duration = Duration::from_millis(250);
@@ -99,13 +115,91 @@ fn closing_pause(frames: usize) -> Duration {
     Duration::from_millis(match frames / SAMPLE_RATE as usize { 0..=4 => 650, 5..=9 => 400, 10..=14 => 250, _ => 180 })
 }
 
+struct AudioBlock {
+    frames: usize,
+    level: f32,
+    voiced: bool,
+}
+
+// Keep a bounded, per-capture reference. A microphone phrase can finish before the
+// matching system phrase, so use packets, not transcripts or completed segments.
+#[derive(Clone, Default)]
+struct Playback(Option<Arc<Mutex<Vec<OutputTrack>>>>);
+
+struct OutputTrack {
+    id: u64,
+    end: Instant,
+    pcm: VecDeque<f32>,
+}
+
+impl Playback {
+    fn shared() -> Self { Self(Some(Arc::default())) }
+
+    fn record(&self, id: u64, started: Instant, samples: &[f32]) {
+        let Some(shared) = &self.0 else { return };
+        let mut tracks = shared.lock().unwrap();
+        let slot = tracks.iter().position(|t| t.id == id).unwrap_or_else(|| {
+            // Windows can have two outputs at once (media and calls).
+            if tracks.len() == 2 {
+                let old = usize::from(tracks[1].end < tracks[0].end);
+                tracks.remove(old);
+            }
+            tracks.push(OutputTrack { id, end: started, pcm: VecDeque::new() });
+            tracks.len() - 1
+        });
+        let track = &mut tracks[slot];
+        let gap = started.saturating_duration_since(track.end);
+        const LIMIT: usize = MAX_FRAMES + SAMPLE_RATE as usize;
+        // Loopback can stop supplying packets during silence. Ignore poll jitter.
+        if gap > Duration::from_millis(60) {
+            let missing = (gap.as_secs_f64() * SAMPLE_RATE as f64).round() as usize;
+            if missing >= LIMIT { track.pcm.clear(); }
+            else { track.pcm.extend(std::iter::repeat_n(0.0, missing)); }
+        }
+        track.end = started + frames_duration(samples.len());
+        track.pcm.extend(samples);
+        track.pcm.drain(..track.pcm.len().saturating_sub(LIMIT));
+    }
+
+    fn reference(&self, end: Instant, frames: usize) -> Vec<f32> {
+        let Some(shared) = &self.0 else { return Vec::new() };
+        // Search up to 650 ms into the past and allow 100 ms of relative clock skew.
+        let len = frames + 12_000;
+        let until = end + Duration::from_millis(100);
+        let mut best = Vec::new();
+        let mut energy = 0.0;
+        for track in shared.lock().unwrap().iter() {
+            let padding = (until.saturating_duration_since(track.end).as_secs_f64() * SAMPLE_RATE as f64).round() as usize;
+            let trim = (track.end.saturating_duration_since(until).as_secs_f64() * SAMPLE_RATE as f64).round() as usize;
+            let stop = track.pcm.len().saturating_sub(trim);
+            let count = stop.min(len.saturating_sub(padding));
+            if count == 0 { continue; }
+            let span = stop-count..stop;
+            let power = track.pcm.range(span.clone()).map(|x| x*x).sum::<f32>();
+            if power <= energy { continue; }
+            energy = power;
+            best.clear();
+            best.resize(len - padding - count, 0.0);
+            best.extend(track.pcm.range(span).copied());
+            best.resize(len, 0.0);
+        }
+        best
+    }
+}
+
 struct Segmenter {
     source: AudioSource,
+    playback: Playback,
+    track_id: u64,
     pre: VecDeque<f32>,
     pre_end: Option<Instant>,
     samples: Vec<f32>,
-    /// Length and loudness of every block in `samples`, in order.
-    blocks: Vec<(usize, f32)>,
+    // Keep each decision: after a forced split the same background cannot be reconstructed.
+    blocks: Vec<AudioBlock>,
+    recent_level: Option<f32>,
+    clear_voice: bool,
+    /// When a sound too faint for a usual beginning began the phrase. None once a usual voice came.
+    faint_start: Option<Instant>,
     started: Option<Instant>,
     last_voice: Option<Instant>,
     voiced_frames: usize,
@@ -124,12 +218,19 @@ struct Segmenter {
 }
 impl Segmenter {
     fn new(source: AudioSource) -> Self {
+        static TRACK_IDS: AtomicU64 = AtomicU64::new(0);
         Self { source, pre: VecDeque::with_capacity(PRE_FRAMES), pre_end: None, samples: Vec::new(), blocks: Vec::new(),
+               playback: Playback::default(), track_id: TRACK_IDS.fetch_add(1, Ordering::Relaxed),
+               recent_level: None, clear_voice: false, faint_start: None,
                started: None, last_voice: None, voiced_frames: 0, unreliable: false,
                early_copies: false, background: None, flat_frames: 0, early: None, heard_until: None }
     }
+    fn playback_for(&self, frames: usize, end: Instant) -> Vec<f32> {
+        if self.source == AudioSource::Microphone { self.playback.reference(end, frames) } else { Vec::new() }
+    }
     fn push(&mut self, samples: &[f32], started: Instant) -> Result<Vec<AudioSegment>, String> {
         if samples.iter().any(|sample| !sample.is_finite()) { return Err("Аудиоустройство вернуло повреждённый звук".into()); }
+        if self.source == AudioSource::System { self.playback.record(self.track_id, started, samples); }
         let mut output = Vec::new();
         let mut offset = 0;
         while offset < samples.len() {
@@ -137,12 +238,23 @@ impl Segmenter {
             let end = (offset + (MAX_FRAMES - self.samples.len()).min(320)).min(samples.len());
             let block = &samples[offset..end];
             let block_end = now + frames_duration(block.len());
-            // shortcut: energy defines phrase boundaries; use a streaming speech VAD for noisy rooms.
             let level = rms(block);
-            let voiced = level >= VOICE_THRESHOLD;
             if self.samples.is_empty() && self.pre_end.is_some_and(|end| now.saturating_duration_since(end) > Duration::from_millis(100)) {
                 self.pre.clear();
+                self.recent_level = None;
             }
+            let recent = self.recent_level.get_or_insert(level);
+            let heard = |threshold: f32, rise: f32| level >= VOICE_THRESHOLD
+                || (!self.clear_voice && level >= threshold && level > rise * *recent);
+            let voiced = heard(QUIET_VOICE_THRESHOLD, QUIET_RISE);
+            let usual = heard(USUAL_VOICE_THRESHOLD, USUAL_RISE);
+            *recent += (level - *recent) * (block.len() as f32 / LEVEL_FRAMES as f32);
+            if usual {
+                if self.faint_start.take().is_some_and(|faint| now.saturating_duration_since(faint) <= FAINT_LEAD) { self.begin_anew(); }
+            } else if voiced && self.samples.is_empty() {
+                self.faint_start = Some(now);
+            }
+            self.clear_voice |= level >= CLEAR_VOICE;
             if self.samples.is_empty() && !voiced {
                 self.pre.extend(block.iter().copied());
                 while self.pre.len() > PRE_FRAMES { self.pre.pop_front(); }
@@ -158,14 +270,14 @@ impl Segmenter {
                 // That sound enters in short blocks: the background is its quietest stretch.
                 for start in (0..self.samples.len()).step_by(PRE_BLOCK_FRAMES) {
                     let end = (start + PRE_BLOCK_FRAMES).min(self.samples.len());
-                    self.blocks.push((end - start, rms(&self.samples[start..end])));
+                    self.blocks.push(AudioBlock { frames: end - start, level: rms(&self.samples[start..end]), voiced: false });
                     self.weigh(false);
                 }
                 self.pre_end = None;
             }
             let take = block.len().min(MAX_FRAMES - self.samples.len());
             self.samples.extend_from_slice(&block[..take]);
-            self.blocks.push((take, level));
+            self.blocks.push(AudioBlock { frames: take, level, voiced });
             let ended = now + frames_duration(take);
             self.heard_until = Some(ended);
             if voiced { self.voiced_frames += take; self.last_voice = Some(ended); }
@@ -180,6 +292,14 @@ impl Segmenter {
         }
         Ok(output)
     }
+    /// Drops the faint beginning of a phrase. Its last PRE_FRAMES become the sound before the voice that comes next.
+    fn begin_anew(&mut self) {
+        let kept = self.samples.len().saturating_sub(PRE_FRAMES);
+        self.pre.extend(&self.samples[kept..]);
+        self.samples.clear();
+        self.blocks.clear();
+        self.voiced_frames = 0;
+    }
     fn expire(&mut self, now: Instant) -> Option<AudioSegment> {
         let pause = closing_pause(self.samples.len());
         if self.last_voice.is_some_and(|last| now.saturating_duration_since(last) >= pause) { self.flush(now) } else { None }
@@ -188,9 +308,9 @@ impl Segmenter {
     /// frames it holds. When all the blocks hold less, they are the run.
     fn tail_level(&self, frames: usize) -> (usize, f32) {
         let (mut held, mut energy) = (0, 0.0_f32);
-        for (length, level) in self.blocks.iter().rev() {
-            held += length;
-            energy += level * level * *length as f32;
+        for block in self.blocks.iter().rev() {
+            held += block.frames;
+            energy += block.level * block.level * block.frames as f32;
             if held >= frames { break; }
         }
         (held, if held == 0 { 0.0 } else { (energy / held as f32).sqrt() })
@@ -208,7 +328,7 @@ impl Segmenter {
         let flat = !voiced && self.background.is_some_and(|background|
             self.tail_level(FLAT_FRAMES).1 <= (FLAT_FACTOR * background).max(QUIET_BOUNDARY_THRESHOLD).min(FLAT_CEILING));
         if flat {
-            self.flat_frames += self.blocks.last().map_or(0, |block| block.0);
+            self.flat_frames += self.blocks.last().map_or(0, |block| block.frames);
         } else {
             self.flat_frames = 0;
             self.early = None;
@@ -229,7 +349,8 @@ impl Segmenter {
         if rms(&self.samples) < VOICE_THRESHOLD { return None; }
         let id = EARLY_IDS.fetch_add(1, Ordering::Relaxed) + 1;
         self.early = Some(id);
-        Some(EarlyCopy { id, source: self.source, samples: self.samples.clone(), closes_at })
+        Some(EarlyCopy { id, source: self.source, samples: self.samples.clone(), closes_at,
+                         playback: self.playback_for(self.samples.len(), heard_until) })
     }
     /// The speaker has not paused for MAX_FRAMES. Emit everything up to the quietest moment of
     /// the tail and keep the rest as the start of the next phrase: no sample is dropped.
@@ -240,10 +361,10 @@ impl Segmenter {
         for first in 0..self.blocks.len() {
             if window_start >= search_from {
                 let (mut frames, mut energy, mut middle) = (0, 0.0_f32, None);
-                for (index, (length, level)) in self.blocks.iter().enumerate().skip(first) {
+                for (index, block) in self.blocks.iter().enumerate().skip(first) {
                     if middle.is_none() && frames >= SPLIT_WINDOW_FRAMES / 2 { middle = Some((index, window_start + frames)); }
-                    frames += length;
-                    energy += level * level * *length as f32;
+                    frames += block.frames;
+                    energy += block.level * block.level * block.frames as f32;
                     if frames >= SPLIT_WINDOW_FRAMES { break; }
                 }
                 // Later windows win ties, so featureless audio yields the longest phrase.
@@ -251,7 +372,7 @@ impl Segmenter {
                     (cut_block, cut_frame, quietest) = (block, frame, energy / frames as f32);
                 }
             }
-            window_start += self.blocks[first].0;
+            window_start += self.blocks[first].frames;
         }
         let started = self.started.unwrap_or(ready_at);
         let tail = self.samples.split_off(cut_frame);
@@ -261,8 +382,10 @@ impl Segmenter {
         // phrase start it would look old and be closed before the speaker finishes the word.
         let tail_started = ready_at - frames_duration(tail.len());
         let head = AudioSegment { source: self.source, samples: std::mem::replace(&mut self.samples, tail), sample_rate: SAMPLE_RATE,
-            started_at: started, speech_end: tail_started, ready_at, unreliable: std::mem::take(&mut self.unreliable), early: None };
+            playback: self.playback_for(cut_frame, tail_started), started_at: started, speech_end: tail_started,
+            ready_at, unreliable: std::mem::take(&mut self.unreliable), early: None };
         self.blocks = tail_blocks;
+        self.clear_voice = false;
         self.started = Some(tail_started);
         self.voiced_frames = 0;
         // The remainder starts in the middle of speech: it has no background to compare a pause with.
@@ -272,9 +395,10 @@ impl Segmenter {
         // The closing pause of a silent remainder is counted from the split.
         self.last_voice = Some(tail_started);
         let mut frames = 0;
-        for (length, level) in &self.blocks {
-            frames += length;
-            if *level >= VOICE_THRESHOLD { self.voiced_frames += length; self.last_voice = Some(tail_started + frames_duration(frames)); }
+        for block in &self.blocks {
+            frames += block.frames;
+            self.clear_voice |= block.level >= CLEAR_VOICE;
+            if block.voiced { self.voiced_frames += block.frames; self.last_voice = Some(tail_started + frames_duration(frames)); }
         }
         head
     }
@@ -283,24 +407,27 @@ impl Segmenter {
         let previous = self.flush(now);
         self.pre.clear();
         self.pre_end = None;
+        self.recent_level = None;
         self.unreliable = true;
         previous
     }
     fn flush(&mut self, ready_at: Instant) -> Option<AudioSegment> {
         let samples = std::mem::take(&mut self.samples);
         self.blocks.clear();
+        self.clear_voice = false;
+        self.faint_start = None;
         let started = self.started.take();
         let speech_end = self.last_voice.take();
         let voiced = std::mem::take(&mut self.voiced_frames);
         let early = self.early.take();
         self.flat_frames = 0;
         self.background = None;
-        self.heard_until = None;
+        let end = self.heard_until.take().unwrap_or(ready_at);
         if samples.len() >= SAMPLE_RATE as usize * 2 / 5 && voiced >= SAMPLE_RATE as usize / 5 {
             let unreliable = std::mem::take(&mut self.unreliable);
             // On speech as quiet as the voice gate the text of a copy strays from the text of the phrase.
             let early = early.filter(|_| rms(&samples) >= VOICE_THRESHOLD);
-            Some(AudioSegment { source: self.source, samples, sample_rate: SAMPLE_RATE,
+            Some(AudioSegment { source: self.source, playback: self.playback_for(samples.len(), end), samples, sample_rate: SAMPLE_RATE,
                                 started_at: started.unwrap(), speech_end: speech_end.unwrap(), ready_at, unreliable, early })
         } else { None }
     }
@@ -591,10 +718,12 @@ pub fn start_capture(microphone: Option<Endpoint>, system: Option<Endpoint>, ear
     let stop = Arc::new(AtomicBool::new(false));
     let errors = Arc::new(Mutex::new(None));
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    let playback = if selected.len() == 2 { Playback::shared() } else { Playback::default() };
     for (source, target) in selected {
+        let playback = playback.clone();
         let tx = tx.clone(); let ready = ready_tx.clone(); let stopping = stop.clone(); let errors = errors.clone();
         match thread::Builder::new().name(format!("capture-{source:?}")).spawn(move || {
-            let result = std::panic::catch_unwind(|| capture_source(source, target, early_copies, &tx, &ready, &stopping))
+            let result = std::panic::catch_unwind(|| capture_source(source, target, early_copies, playback, &tx, &ready, &stopping))
                 .unwrap_or_else(|_| Err("Поток аудиоустройства аварийно завершился".into()));
             if let Err(error) = result {
                 let _ = ready.send(Err(error.clone()));
@@ -632,9 +761,9 @@ pub fn start_capture(microphone: Option<Endpoint>, system: Option<Endpoint>, ear
 }
 
 #[cfg(target_os = "linux")]
-fn capture_source(source: AudioSource, target: Endpoint, early_copies: bool, tx: &Sender<AudioEvent>, ready: &mpsc::Sender<Result<(), String>>, stop: &AtomicBool) -> Result<(), String> {
+fn capture_source(source: AudioSource, target: Endpoint, early_copies: bool, playback: Playback, tx: &Sender<AudioEvent>, ready: &mpsc::Sender<Result<(), String>>, stop: &AtomicBool) -> Result<(), String> {
     match target {
-        Endpoint::Fixed(id) => capture_device(source, &id, early_copies, tx, ready, stop),
+        Endpoint::Fixed(id) => capture_device(source, &id, early_copies, playback, tx, ready, stop),
         Endpoint::Auto => Err("Выбери устройство звука в настройках".into()),
     }
 }
@@ -787,7 +916,7 @@ fn send_route(tx: &Sender<AudioEvent>, event: AudioEvent) -> Result<(), String> 
 /// Keeps `source` attached to the devices that `plan` names, reopening them as they come and
 /// go. A missing or failing device never ends the capture: the source waits for it.
 #[cfg(windows)]
-fn follow(enumerator: &DeviceEnumerator, source: AudioSource, early_copies: bool, mut plan: impl FnMut(Instant, bool) -> Plan,
+fn follow(enumerator: &DeviceEnumerator, source: AudioSource, early_copies: bool, playback: Playback, mut plan: impl FnMut(Instant, bool) -> Plan,
     changed: &AtomicBool, tx: &Sender<AudioEvent>, stop: &AtomicBool) -> Result<(), String> {
     const REPLAN: Duration = Duration::from_millis(300);
     // Drivers may invalidate a stream before Windows announces its replacement.
@@ -812,7 +941,7 @@ fn follow(enumerator: &DeviceEnumerator, source: AudioSource, early_copies: bool
                 for id in &wanted.ids {
                     if streams.iter().any(|stream| &stream.id == id) || failed.iter().any(|(lost, _)| lost == id) { continue; }
                     match EndpointStream::open(enumerator, source, id) {
-                        Ok(mut stream) => { stream.splitter.early_copies = early_copies; streams.push(stream); }
+                        Ok(mut stream) => { stream.splitter.early_copies = early_copies; stream.splitter.playback = playback.clone(); streams.push(stream); }
                         Err(reason) => {
                             audio_diagnostic(serde_json::json!({"pid":std::process::id(),"source":source,"device":id,"not_opened":reason}));
                             failed.push((id.clone(), now + RETRY));
@@ -886,7 +1015,7 @@ fn endpoint_in_use(enumerator: &DeviceEnumerator, id: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn capture_source(source: AudioSource, target: Endpoint, early_copies: bool, tx: &Sender<AudioEvent>, ready: &mpsc::Sender<Result<(), String>>, stop: &AtomicBool) -> Result<(), String> {
+fn capture_source(source: AudioSource, target: Endpoint, early_copies: bool, playback: Playback, tx: &Sender<AudioEvent>, ready: &mpsc::Sender<Result<(), String>>, stop: &AtomicBool) -> Result<(), String> {
     let _com = ComApartment::new()?;
     let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
     // Starts raised, so the first plan reads the current devices.
@@ -898,11 +1027,11 @@ fn capture_source(source: AudioSource, target: Endpoint, early_copies: bool, tx:
         Endpoint::Fixed(id) => {
             let name = enumerator.get_device(&id).and_then(|device| device.get_friendlyname()).ok();
             let waiting = name.map_or_else(|| "Жду выбранное устройство".to_string(), |name| format!("Жду устройство «{name}»"));
-            follow(&enumerator, source, early_copies, |_, _| Plan { ids: vec![id.clone()], waiting: waiting.clone() }, &changed, tx, stop)
+            follow(&enumerator, source, early_copies, playback, |_, _| Plan { ids: vec![id.clone()], waiting: waiting.clone() }, &changed, tx, stop)
         }
         Endpoint::Auto if source == AudioSource::Microphone => {
             let mut chosen = None;
-            follow(&enumerator, source, early_copies, |_, devices_changed| {
+            follow(&enumerator, source, early_copies, playback, |_, devices_changed| {
                 // Asked again while nothing is chosen, and kept when a reading fails: one failed
                 // reading must neither leave the source waiting forever nor close a working stream.
                 if devices_changed || chosen.is_none() {
@@ -913,7 +1042,7 @@ fn capture_source(source: AudioSource, target: Endpoint, early_copies: bool, tx:
         }
         Endpoint::Auto => {
             let (mut console, mut communications, mut linger) = (None, None, Linger::default());
-            follow(&enumerator, source, early_copies, |now, devices_changed| {
+            follow(&enumerator, source, early_copies, playback, |now, devices_changed| {
                 if devices_changed || console.is_none() || communications.is_none() {
                     console = default_id(&enumerator, Direction::Render, wasapi::Role::Console);
                     let call = default_id(&enumerator, Direction::Render, wasapi::Role::Communications);
@@ -934,6 +1063,41 @@ fn capture_source(source: AudioSource, target: Endpoint, early_copies: bool, tx:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_is_bounded_aligned_and_not_reused_by_a_later_capture() {
+        let output = Playback::shared();
+        let now = Instant::now();
+        let second = SAMPLE_RATE as usize;
+        output.record(7, now, &vec![0.1; second]);
+        let reference = output.reference(now + Duration::from_millis(1300), second);
+        assert_eq!(reference.len(), second + 12_000);
+        assert_eq!(&reference[5600..5600 + second], &vec![0.1; second]);
+        assert!(reference[5600 + second..].iter().all(|v| *v == 0.0));
+        assert!(output.reference(now + Duration::from_secs(8), second).is_empty());
+        assert!(Playback::shared().reference(now, second).is_empty());
+        output.record(7, now + Duration::from_secs(8), &vec![0.2; MAX_FRAMES]);
+        let held = output.0.as_ref().unwrap().lock().unwrap()[0].pcm.len();
+        assert!(held <= MAX_FRAMES + second);
+    }
+
+    #[test]
+    fn microphone_copies_and_final_phrases_have_the_output_even_before_its_phrase_closes() {
+        let t = Instant::now();
+        let mut output = Segmenter::new(AudioSource::System);
+        let mut mic = Segmenter::new(AudioSource::Microphone);
+        output.playback = Playback::shared();
+        mic.playback = output.playback.clone();
+        mic.early_copies = true;
+        output.push(&vec![0.1; 16_000], t).unwrap();
+        mic.push(&vec![0.0; 3200], t).unwrap();
+        mic.push(&vec![0.1; 12800], t + Duration::from_millis(200)).unwrap();
+        let copy = mic.early_copy(t + Duration::from_millis(260 + 1000)).unwrap();
+        let final_phrase = mic.expire(t + Duration::from_millis(1700)).unwrap();
+        assert_eq!(copy.playback, final_phrase.playback);
+        assert_eq!(copy.playback.iter().filter(|v| **v != 0.0).count(), 16_000);
+        assert!(output.flush(t + Duration::from_secs(2)).unwrap().playback.is_empty());
+    }
 
     #[cfg(windows)]
     #[test]
@@ -976,7 +1140,7 @@ mod tests {
             thread::spawn(move || {
                 let _com = ComApartment::new()?;
                 let enumerator = DeviceEnumerator::new().map_err(|e| e.to_string())?;
-                follow(&enumerator, AudioSource::System, false, |_, _| Plan { ids: route.lock().unwrap().clone(), waiting: "Жду".into() }, &changed, &tx, &stop)
+                follow(&enumerator, AudioSource::System, false, Playback::default(), |_, _| Plan { ids: route.lock().unwrap().clone(), waiting: "Жду".into() }, &changed, &tx, &stop)
             })
         };
         let set = |ids: Vec<String>| { *route.lock().unwrap() = ids; changed.store(true, Ordering::Release); };
@@ -1121,6 +1285,103 @@ mod tests {
         assert!(s.buffered_frames() <= 3200);
     }
     #[test]
+    fn quiet_syllables_above_the_background_reach_the_recogniser() {
+        for packet in [10, 20] {
+            let mut s = Segmenter::new(AudioSource::Microphone);
+            s.early_copies = true;
+            let (mut phrases, mut copies, mut at) = (vec![], vec![], Instant::now());
+            for (level, ms) in [(0.0002, 400), (0.002, 100), (0.0002, 180), (0.0016, 100),
+                                (0.0002, 180), (0.002, 100), (0.0002, 800)] {
+                live(&mut s, level, ms, packet, at, &mut phrases, &mut copies);
+                at += Duration::from_millis(ms);
+            }
+            assert_eq!(phrases.len(), 1, "{packet} ms packets");
+            assert_eq!(phrases[0].samples.iter().filter(|v| **v > 0.001).count(), 4800);
+            assert!(copies.is_empty());
+        }
+    }
+    #[test]
+    fn faint_syllables_reach_the_recogniser_when_they_stand_out() {
+        // (background, syllable, how many of 100 ms). All are far below the voice gate; the second kind is only
+        // twice as loud as its background.
+        for (background, syllable, count) in [(0.0001, 0.0004, 3), (0.00025, 0.0005, 5)] {
+            for packet in [10, 20] {
+                let mut s = Segmenter::new(AudioSource::Microphone);
+                let (mut phrases, mut copies, mut at) = (vec![], vec![], Instant::now());
+                live(&mut s, background, 400, packet, at, &mut phrases, &mut copies);
+                at += Duration::from_millis(400);
+                for _ in 0..count {
+                    live(&mut s, syllable, 100, packet, at, &mut phrases, &mut copies);
+                    live(&mut s, background, 200, packet, at + Duration::from_millis(100), &mut phrases, &mut copies);
+                    at += Duration::from_millis(300);
+                }
+                live(&mut s, background, 600, packet, at, &mut phrases, &mut copies);
+                assert_eq!(phrases.len(), 1, "{syllable} over {background}, {packet} ms packets");
+                assert_eq!(phrases[0].samples.iter().filter(|v| **v == syllable).count(), count * 1600);
+            }
+        }
+    }
+    #[test]
+    fn faint_speech_well_before_the_voice_stays_in_the_phrase() {
+        let mut s = Segmenter::new(AudioSource::System);
+        let (mut phrases, mut copies, t) = (vec![], vec![], Instant::now());
+        live(&mut s, 0.0, 400, 10, t, &mut phrases, &mut copies);
+        live(&mut s, 0.0004, 100, 10, t + Duration::from_millis(400), &mut phrases, &mut copies);
+        live(&mut s, 0.0, 150, 10, t + Duration::from_millis(500), &mut phrases, &mut copies);
+        live(&mut s, 0.05, 600, 10, t + Duration::from_millis(650), &mut phrases, &mut copies);
+        live(&mut s, 0.0, 650, 10, t + Duration::from_millis(1250), &mut phrases, &mut copies);
+        assert_eq!(phrases.len(), 1);
+        // 200 ms before the faint word, not before the loud one.
+        assert_eq!(phrases[0].started_at, t + Duration::from_millis(200));
+    }
+    #[test]
+    fn a_faint_sound_right_before_the_voice_does_not_move_the_start_of_the_phrase() {
+        // A breath or a rustle: heard now, but ordinary speech must reach Whisper with the beginning it always had.
+        let mut s = Segmenter::new(AudioSource::System);
+        let (mut phrases, mut copies, t) = (vec![], vec![], Instant::now());
+        live(&mut s, 0.0, 400, 10, t, &mut phrases, &mut copies);
+        live(&mut s, 0.0004, 100, 10, t + Duration::from_millis(400), &mut phrases, &mut copies);
+        live(&mut s, 0.05, 600, 10, t + Duration::from_millis(500), &mut phrases, &mut copies);
+        live(&mut s, 0.0, 650, 10, t + Duration::from_millis(1100), &mut phrases, &mut copies);
+        assert_eq!(phrases.len(), 1);
+        assert_eq!((phrases[0].started_at, phrases[0].speech_end), (t + Duration::from_millis(300), t + Duration::from_millis(1100)));
+        // 100 ms of silence, 100 ms of the faint sound, the voice and the pause: 1450 ms.
+        let heard = &phrases[0].samples;
+        assert_eq!((heard.len(), heard[1599], heard[1600], heard[3199], heard[3200]), (23_200, 0.0, 0.0004, 0.0004, 0.05));
+    }
+    #[test]
+    fn a_faint_sound_does_not_make_a_phrase_of_a_short_noise() {
+        // 120 ms is too short for a phrase. The faint 100 ms before it must not be counted in.
+        let mut s = Segmenter::new(AudioSource::Microphone);
+        let (mut phrases, mut copies, t) = (vec![], vec![], Instant::now());
+        live(&mut s, 0.0, 400, 10, t, &mut phrases, &mut copies);
+        live(&mut s, 0.0004, 100, 10, t + Duration::from_millis(400), &mut phrases, &mut copies);
+        live(&mut s, 0.05, 120, 10, t + Duration::from_millis(500), &mut phrases, &mut copies);
+        live(&mut s, 0.0, 800, 10, t + Duration::from_millis(620), &mut phrases, &mut copies);
+        assert!(phrases.is_empty() && copies.is_empty());
+    }
+    #[test]
+    fn quiet_background_and_an_isolated_click_do_not_become_speech() {
+        let mut s = Segmenter::new(AudioSource::Microphone);
+        let (mut phrases, mut at) = (vec![], Instant::now());
+        for (level, ms) in [(0.0, 400), (0.0015, 25_000), (0.02, 20), (0.0015, 1000)] {
+            feed(&mut s, level, ms as f64 / 1000.0, at, &mut phrases);
+            at += Duration::from_millis(ms);
+        }
+        assert!(phrases.is_empty() && s.flush(at).is_none());
+    }
+    #[test]
+    fn a_quiet_sound_in_a_normal_pause_does_not_delay_the_phrase() {
+        let mut s = Segmenter::new(AudioSource::System);
+        let (mut phrases, t) = (vec![], Instant::now());
+        feed(&mut s, 0.05, 1.0, t, &mut phrases);
+        feed(&mut s, 0.0, 0.5, t + Duration::from_secs(1), &mut phrases);
+        feed(&mut s, 0.002, 0.16, t + Duration::from_millis(1500), &mut phrases);
+        assert_eq!(phrases.len(), 1);
+        assert_eq!(phrases[0].speech_end, t + Duration::from_secs(1));
+        assert_eq!(phrases[0].ready_at, t + Duration::from_millis(1660));
+    }
+    #[test]
     fn pause_splits_phrases_and_preserves_preroll() {
         let mut s = Segmenter::new(AudioSource::Microphone);
         let t = Instant::now(); let mut out = vec![];
@@ -1232,9 +1493,9 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         for _ in 0..1000 { tx.send(AudioEvent::Level { source: AudioSource::System, dbfs: -20.0 }).unwrap(); }
         let now = Instant::now();
-        emit_segment(&tx, AudioSegment { source: AudioSource::System, samples: vec![0.1; 6400], sample_rate: SAMPLE_RATE,
+        emit_segment(&tx, AudioSegment { source: AudioSource::System, playback: vec![], samples: vec![0.1; 6400], sample_rate: SAMPLE_RATE,
             started_at: now, speech_end: now, ready_at: now, unreliable: false, early: None }).unwrap();
-        emit_early(&tx, EarlyCopy { id: 1, source: AudioSource::System, samples: vec![0.1; 6400], closes_at: now });
+        emit_early(&tx, EarlyCopy { id: 1, source: AudioSource::System, playback: vec![], samples: vec![0.1; 6400], closes_at: now });
         let events: Vec<AudioEvent> = rx.try_iter().collect();
         assert_eq!(events.len(), 1002);
         assert!(matches!(events[1000], AudioEvent::Segment(_)) && matches!(events[1001], AudioEvent::Early(_)));

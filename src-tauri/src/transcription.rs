@@ -3,6 +3,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
+use std::sync::{Mutex, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use crate::core::SpeechLanguage;
@@ -87,12 +88,15 @@ fn runs_on_graphics_card(ready: &Value) -> bool {
     ready.get("device").and_then(Value::as_str) == Some("cuda")
 }
 
+type Reply = Result<Value, String>;
+
 pub struct Transcriber {
-    child: Child,
-    input: BufWriter<ChildStdin>,
-    output: Receiver<Result<Value, String>>,
+    child: Mutex<Child>,
+    input: Mutex<BufWriter<ChildStdin>>,
+    output: [Mutex<Receiver<Reply>>; 2],
+    parallel: bool,
     reader: Option<JoinHandle<()>>,
-    healthy: bool,
+    healthy: AtomicBool,
     notice: Option<String>,
     graphics_card: bool,
 }
@@ -111,25 +115,35 @@ impl Transcriber {
         let mut child = command.spawn().map_err(|e| format!("Не удалось запустить локальный Whisper: {e}"))?;
         let input = BufWriter::new(child.stdin.take().ok_or("Нет входного канала Whisper")?);
         let stdout = child.stdout.take().ok_or("Нет выходного канала Whisper")?;
-        let (tx, output) = mpsc::sync_channel(2);
+        let (primary, first) = mpsc::sync_channel(2);
+        let (secondary, second) = mpsc::sync_channel(2);
+        let tx = [primary, secondary];
         let reader = thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
                 let mut line = Vec::new();
                 let read = (&mut reader).take(65_537).read_until(b'\n', &mut line);
-                let response = match read {
+                let response: Reply = match read {
                     Ok(0) => Err("Локальный процесс Whisper завершился".to_string()),
                     Ok(_) if line.len() <= 65_536 && line.ends_with(b"\n") =>
                         serde_json::from_slice(&line).map_err(|_| "Whisper вернул неверный формат ответа".to_string()),
                     Ok(_) => Err("Whisper превысил размер сообщения".to_string()),
                     Err(_) => Err("Не удалось прочитать ответ Whisper".to_string()),
                 };
-                let failed = response.is_err();
-                if tx.try_send(response).is_err() || failed { break; }
+                let lane = match &response {
+                    Ok(value) => value.get("lane").and_then(Value::as_u64).unwrap_or(0),
+                    Err(error) => {
+                        for sender in &tx { let _ = sender.try_send(Err(error.clone())); }
+                        break;
+                    }
+                };
+                if lane > 1 || tx[lane as usize].try_send(response).is_err() { break; }
             }
         });
-        let mut worker = Self { child, input, output, reader: Some(reader), healthy: true, notice: launch.notice, graphics_card: false };
-        let ready = worker.receive("ready", Duration::from_secs(15))?;
+        let mut worker = Self { child: Mutex::new(child), input: Mutex::new(input),
+            output: [Mutex::new(first), Mutex::new(second)], parallel: false,
+            reader: Some(reader), healthy: AtomicBool::new(true), notice: launch.notice, graphics_card: false };
+        let ready = worker.receive(&worker.output[0].lock().unwrap(), "ready", Duration::from_secs(15))?;
         worker.graphics_card = runs_on_graphics_card(&ready);
         Ok(worker)
     }
@@ -140,38 +154,52 @@ impl Transcriber {
     /// Whether the worker runs on the graphics card: only there a phrase is decoded ahead of its pause.
     pub fn on_graphics_card(&self) -> bool { self.graphics_card }
 
-    fn receive(&mut self, expected: &str, timeout: Duration) -> Result<Value, String> {
-        let value = self.output.recv_timeout(timeout).map_err(|_| "Истекло время ожидания локального Whisper".to_string())
-            .and_then(|value| value);
-        match value {
+    pub fn parallel(&self) -> bool { self.parallel }
+    pub fn healthy(&self) -> bool { self.healthy.load(Ordering::Acquire) }
+
+    fn fail(&self) {
+        if self.healthy.swap(false, Ordering::AcqRel) {
+            let _ = self.child.lock().unwrap().kill();
+        }
+    }
+
+    fn receive(&self, receiver: &Receiver<Reply>, expected: &str, timeout: Duration) -> Reply {
+        let reply = receiver.recv_timeout(timeout).map_err(|e| match e {
+            mpsc::RecvTimeoutError::Timeout => "Истекло время ожидания локального Whisper".to_string(),
+            mpsc::RecvTimeoutError::Disconnected => "Локальный процесс Whisper завершился".to_string(),
+        }).and_then(|value| value);
+        match reply {
             Ok(value) if value.get("type").and_then(Value::as_str) == Some(expected) => Ok(value),
             Ok(value) => {
-                self.healthy = false;
-                let _ = self.child.kill();
+                self.fail();
                 let message = value.get("message").and_then(Value::as_str).unwrap_or("Неожиданный ответ локального Whisper");
                 Err(format!("Локальный Whisper: {}", message.chars().take(600).collect::<String>()))
             }
-            Err(error) => { self.healthy = false; let _ = self.child.kill(); Err(error) }
+            Err(error) => { self.fail(); Err(error) }
         }
     }
 
-    fn request(&mut self, header: Value, data: &[u8], expected: &str, timeout: Duration) -> Result<Value, String> {
-        if !self.healthy { return Err("Перезапусти приложение, чтобы снова включить распознавание".into()); }
+    fn request(&self, lane: usize, header: Value, data: &[u8], expected: &str, timeout: Duration) -> Reply {
+        // Only one outstanding request per lane. Lock the pipe for the complete
+        // frame, then let the other source write while this one waits for its reply.
+        let receiver = self.output[lane].lock().unwrap();
+        if !self.healthy() { return Err("Перезапусти приложение, чтобы снова включить распознавание".into()); }
         let sent = (|| -> std::io::Result<()> {
-            writeln!(self.input, "{header}")?;
-            self.input.write_all(data)?;
-            self.input.flush()
+            let mut input = self.input.lock().unwrap();
+            writeln!(input, "{header}")?;
+            input.write_all(data)?;
+            input.flush()
         })();
         if sent.is_err() {
-            self.healthy = false;
-            let _ = self.child.kill();
+            self.fail();
             return Err("Не удалось передать звук в локальный Whisper".into());
         }
-        self.receive(expected, timeout)
+        self.receive(&receiver, expected, timeout)
     }
 
     pub fn warmup(&mut self) -> Result<WarmupResult, String> {
-        let value = self.request(json!({"command":"warmup"}), &[], "warmup", Duration::from_secs(90))?;
+        let value = self.request(0, json!({"command":"warmup","parallel":self.graphics_card}), &[], "warmup", Duration::from_secs(90))?;
+        self.parallel = self.graphics_card && value["parallel"].as_bool().unwrap_or(false);
         let result: WarmupResult = serde_json::from_value(value).map_err(|_| "Whisper вернул неверные параметры прогрева")?;
         if !result.load_seconds.is_finite() || !result.warmup_seconds.is_finite() || result.load_seconds < 0.0 || result.warmup_seconds < 0.0 {
             return Err("Whisper вернул некорректное время прогрева".into());
@@ -180,24 +208,41 @@ impl Transcriber {
     }
 
     /// `hint` lists names and terms the speakers are likely to use. `language` is the room's speech language.
-    pub fn transcribe(&mut self, samples: &[f32], hint: &str, language: SpeechLanguage) -> Result<Transcription, String> {
-        let bytes = encode_audio(samples)?;
-        let value = self.request(transcribe_header(samples.len(), hint, language), &bytes, "result", Duration::from_secs(60))?;
-        let result: Transcription = serde_json::from_value(value).map_err(|_| "Whisper вернул неверную расшифровку")?;
-        check_transcription(result)
+    #[cfg(test)]
+    pub fn transcribe(&self, samples: &[f32], hint: &str, language: SpeechLanguage) -> Result<Transcription, String> {
+        self.transcribe_channel(false, samples, &[], hint, language)
+    }
+
+    pub fn transcribe_channel(&self, microphone: bool, samples: &[f32], playback: &[f32], hint: &str, language: SpeechLanguage) -> Result<Transcription, String> {
+        let mut bytes = encode_audio(samples)?;
+        let mut header = transcribe_header(samples.len(), hint, language);
+        let lane = usize::from(self.parallel && microphone);
+        if self.parallel { header["lane"] = json!(lane); }
+        if microphone && !playback.is_empty() {
+            if playback.len() > samples.len() + 12_000 || playback.iter().any(|s| !s.is_finite()) {
+                return Err("Некорректный опорный звук".into());
+            }
+            header["playback"] = json!(playback.len());
+            bytes.extend(playback.iter().flat_map(|x| x.to_le_bytes()));
+        }
+        let value = self.request(lane, header, &bytes, "result", Duration::from_secs(60))?;
+        serde_json::from_value(value).map_err(|_| "Whisper вернул неверную расшифровку".to_string())
+            .and_then(check_transcription).inspect_err(|_| self.fail())
     }
 }
 
 impl Drop for Transcriber {
     fn drop(&mut self) {
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = writeln!(self.input, "{}", json!({"command":"shutdown"}));
-            let _ = self.input.flush();
+        let child = self.child.get_mut().unwrap_or_else(|e| e.into_inner());
+        let input = self.input.get_mut().unwrap_or_else(|e| e.into_inner());
+        if child.try_wait().ok().flatten().is_none() {
+            let _ = writeln!(input, "{}", json!({"command":"shutdown"}));
+            let _ = input.flush();
             let deadline = Instant::now() + Duration::from_secs(2);
-            while self.child.try_wait().ok().flatten().is_none() && Instant::now() < deadline { thread::sleep(Duration::from_millis(20)); }
-            let _ = self.child.kill();
+            while child.try_wait().ok().flatten().is_none() && Instant::now() < deadline { thread::sleep(Duration::from_millis(20)); }
+            let _ = child.kill();
         }
-        let _ = self.child.wait();
+        let _ = child.wait();
         if let Some(reader) = self.reader.take() { let _ = reader.join(); }
     }
 }
@@ -212,7 +257,7 @@ mod tests {
     #[test]
     #[ignore = "Runs the real Whisper worker. Needs WWT_TEST_PYTHON and WWT_TEST_SPEECH_F32 (16 kHz mono f32le). On Windows WWT_TEST_CUDA names the NVIDIA libraries; without them the worker runs on the processor. Optional: WWT_TEST_MODEL, WWT_TEST_HINT, WWT_TEST_LANGUAGE (ru, en or ru+en; ru by default)."]
     fn a_recording_goes_through_phrase_splitting_and_whisper() {
-        let (mut whisper, samples, hint, language) = real_whisper();
+        let (whisper, samples, hint, language) = real_whisper();
         let mut heard = 0;
         for phrase in crate::audio::split_phrases(&samples) {
             let result = whisper.transcribe(&phrase, &hint, language).unwrap();
@@ -220,6 +265,27 @@ mod tests {
             heard += usize::from(!result.text.trim().is_empty());
         }
         assert!(heard > 0, "A recording with speech must produce text");
+    }
+    #[test]
+    #[ignore = "Real CUDA model. Same WWT_TEST_* variables as a_recording_goes_through_phrase_splitting_and_whisper, with at least two distinct phrases."]
+    fn parallel_replies_keep_their_source_and_match_solo_decoding() {
+        let (whisper, samples, hint, language) = real_whisper();
+        assert!(whisper.parallel());
+        let parts = crate::audio::split_phrases(&samples);
+        assert!(parts.len() >= 2);
+        let single = |audio: &[f32]| whisper.transcribe(audio, &hint, language).unwrap().text;
+        let expected = [single(&parts[0]), single(&parts[1])];
+        assert_ne!(expected[0], expected[1]);
+        for i in [0, 1] {
+            std::thread::scope(|scope| {
+                let mic = scope.spawn(|| whisper.transcribe_channel(true, &parts[i], &[], &hint, language).unwrap());
+                assert_eq!(single(&parts[1-i]), expected[1-i]);
+                assert_eq!(mic.join().unwrap().text, expected[i]);
+            });
+        }
+        let echo = whisper.transcribe_channel(true, &parts[0], &parts[0], &hint, language).unwrap();
+        assert!(echo.text.is_empty());
+        assert_eq!(single(&parts[0]), expected[0]);
     }
     /// The real Whisper worker, the recording, the hint and the room language that the WWT_TEST_* variables name.
     fn real_whisper() -> (Transcriber, Vec<f32>, String, SpeechLanguage) {
@@ -239,7 +305,7 @@ mod tests {
     #[test]
     #[ignore = "Runs the real Whisper worker on the recording of WWT_TEST_SPEECH_F32, which must hold a phrase shorter than 5 s with a second of silence around it. The variables are those of a_recording_goes_through_phrase_splitting_and_whisper."]
     fn an_early_copy_reads_as_its_closed_phrase() {
-        let (mut whisper, samples, hint, language) = real_whisper();
+        let (whisper, samples, hint, language) = real_whisper();
         // Capitals and punctuation may differ between two runs of Whisper; the words may not.
         let words = |text: &str| text.to_lowercase().chars().filter(|letter| letter.is_alphanumeric() || letter.is_whitespace())
             .collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");

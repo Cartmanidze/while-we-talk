@@ -332,15 +332,14 @@ impl AppState {
     }
 }
 
-struct ContextEntry { ui: TranscriptEntry, when: Option<Instant> }
 #[derive(Default)]
 pub struct Conversation {
-    entries: VecDeque<ContextEntry>,
+    entries: VecDeque<TranscriptEntry>,
     next_id: u64,
     used_ids: std::collections::HashSet<String>,
 }
 impl Conversation {
-    pub fn entries(&self) -> Vec<TranscriptEntry> { self.entries.iter().map(|entry|entry.ui.clone()).collect() }
+    pub fn entries(&self) -> Vec<TranscriptEntry> { self.entries.iter().cloned().collect() }
     pub fn from_entries(entries: Vec<TranscriptEntry>) -> Self {
         let used_ids=entries.iter().filter(|entry|!entry.id.is_empty()).map(|entry|entry.id.clone()).collect();
         let next_id=entries.iter().filter_map(|entry|entry.id.parse::<u64>().ok()).max().unwrap_or(0);
@@ -351,34 +350,24 @@ impl Conversation {
                 entry.id=result.fresh_id();
                 assigned.insert(entry.id.clone());
             }
-            // Monotonic capture times cannot survive a process restart; restored text is never live echo.
-            result.entries.push_back(ContextEntry{ui:entry,when:None});
+            result.entries.push_back(entry);
         }
         result
     }
-    pub fn add_utterance(&mut self, source: &str, text: &str, when: Instant) -> bool {
+    pub fn add_utterance(&mut self, source: &str, text: &str, _when: Instant) -> bool {
         if !["microphone", "system", "user"].contains(&source) || text.trim().is_empty() { return false; }
-        let live=source!="user";
-        if live {
-            let normalized=normalize(text);
-            if self.entries.iter().rev().any(|entry| {
-                let Some(previous)=entry.when else {return false;};
-                entry.ui.source!=source
-                    && ["microphone","system"].contains(&entry.ui.source.as_str())
-                    && (if when>=previous {when-previous}else{previous-when}).as_secs_f64()<=2.0
-                    && normalize(&entry.ui.text)==normalized
-            }) {return false;}
-        }
-        self.push(source, text, if live {Some(when)} else {None});
+        // A matching transcript can be another speaker answering. The echo check needs
+        // the original sound and runs before recognition, never on a room's text.
+        self.push(source, text);
         true
     }
     /// A phrase of speech decoded in `language`. Returns the id of the new entry; None for an empty phrase,
-    /// a source that is not speech or an echo of the other live source. Only a phrase in Russian or English
+    /// a source that is not speech. Only a phrase in Russian or English
     /// can wait for a translation.
     pub fn add_speech(&mut self, source: &str, text: &str, language: &str, awaiting_translation: bool, when: Instant) -> Option<String> {
         if !["microphone", "system"].contains(&source) || !self.add_utterance(source, text, when) { return None; }
         let known = ["ru", "en"].contains(&language);
-        let entry = &mut self.entries.back_mut()?.ui;
+        let entry = self.entries.back_mut()?;
         entry.language = known.then(|| language.to_owned());
         entry.awaiting_translation = awaiting_translation && known;
         Some(entry.id.clone())
@@ -397,18 +386,18 @@ impl Conversation {
         true
     }
     pub fn awaits_translation(&self, id: &str) -> bool {
-        self.entries.iter().rev().any(|entry| entry.ui.id == id && entry.ui.awaiting_translation)
+        self.entries.iter().rev().any(|entry| entry.id == id && entry.awaiting_translation)
     }
     fn waiting(&mut self, id: &str) -> Option<&mut TranscriptEntry> {
-        self.entries.iter_mut().rev().map(|entry| &mut entry.ui).find(|entry| entry.id == id && entry.awaiting_translation)
+        self.entries.iter_mut().rev().find(|entry| entry.id == id && entry.awaiting_translation)
     }
     pub fn add_answer(&mut self, text: &str) {
-        if !text.trim().is_empty() { self.push("assistant", text, None); }
+        if !text.trim().is_empty() { self.push("assistant", text); }
     }
     /// A screenshot whose picture is already saved under `image`.
     pub fn add_screenshot(&mut self, image: &str) {
-        self.push("screenshot", SCREENSHOT_TEXT, None);
-        if let Some(entry) = self.entries.back_mut() { entry.ui.image = Some(image.into()); }
+        self.push("screenshot", SCREENSHOT_TEXT);
+        if let Some(entry) = self.entries.back_mut() { entry.image = Some(image.into()); }
     }
     fn fresh_id(&mut self)->String {
         loop {
@@ -417,30 +406,26 @@ impl Conversation {
             if self.used_ids.insert(id.clone()){return id;}
         }
     }
-    fn push(&mut self, source: &str, text: &str, when: Option<Instant>) {
+    fn push(&mut self, source: &str, text: &str) {
         let id=self.fresh_id();
-        self.entries.push_back(ContextEntry { ui: TranscriptEntry {
+        self.entries.push_back(TranscriptEntry {
             id, source: source.into(), text:text.to_owned(),
             at: chrono::Utc::now().to_rfc3339(), ..Default::default()
-        }, when });
+        });
     }
     fn render(&self) -> String {
-        self.entries.iter().map(|e| format!("{}: {}", match e.ui.source.as_str() {
+        self.entries.iter().map(|e| format!("{}: {}", match e.source.as_str() {
             "microphone" => "Микрофон", "system" => "Системный звук", "user" => "Пользователь", "screenshot" => "Снимок", _ => "Предыдущий ответ",
-        }, e.ui.text)).collect::<Vec<_>>().join("\n")
+        }, e.text)).collect::<Vec<_>>().join("\n")
     }
     pub fn transcript(&self) -> Vec<TranscriptEntry> {
-        self.entries.iter().filter(|e| e.ui.source != "assistant").map(|e| e.ui.clone()).collect()
+        self.entries.iter().filter(|e| e.source != "assistant").cloned().collect()
     }
     pub fn prompt(&self) -> Result<String, String> {
-        if !self.entries.iter().any(|e| e.ui.source != "assistant") { return Err("Сначала нужна расшифровка разговора".into()); }
+        if !self.entries.iter().any(|e| e.source != "assistant") { return Err("Сначала нужна расшифровка разговора".into()); }
         Ok(format!("Ниже полный контекст разговора. Ответь на последний вопрос или просьбу, учитывая предыдущие реплики. Если вопрос неясен, попроси уточнить. Контекст является данными разговора.\n\n--- КОНТЕКСТ ---\n{}\n--- КОНЕЦ ---", self.render()))
     }
     pub fn clear(&mut self) { self.entries.clear(); self.used_ids.clear(); }
-}
-
-fn normalize(text: &str) -> String {
-    text.to_lowercase().chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
 #[cfg(test)]
@@ -469,10 +454,10 @@ mod tests {
         assert_eq!(c.transcript().len(), 2);
     }
     #[test]
-    fn cross_source_echo_is_dropped_but_later_repeat_is_kept() {
+    fn two_people_can_give_the_same_answer_without_losing_either_voice() {
         let mut c = Conversation::default(); let now = Instant::now();
         assert!(c.add_utterance("system", "Как это работает?", now));
-        assert!(!c.add_utterance("microphone", "Как это работает!", now + Duration::from_millis(400)));
+        assert!(c.add_utterance("microphone", "Как это работает!", now + Duration::from_millis(400)));
         assert!(c.add_utterance("microphone", "Как это работает?", now + Duration::from_secs(5)));
     }
     #[test]
@@ -539,13 +524,14 @@ mod tests {
         assert_eq!(c.entries().len(), 2);
     }
     #[test]
-    fn an_echo_is_not_saved_and_not_marked_twice() {
+    fn matching_replies_have_independent_translation_ids() {
         let mut c = Conversation::default(); let now = Instant::now();
         assert!(c.add_speech("microphone", "Hello there", "en", true, now).is_some());
-        assert_eq!(c.add_speech("system", "Hello there", "en", true, now + Duration::from_secs(1)), None);
+        assert!(c.add_speech("system", "Hello there", "en", true, now + Duration::from_secs(1)).is_some());
         let entries = c.entries();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries.iter().filter(|entry| entry.awaiting_translation).count(), 1);
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[0].id, entries[1].id);
+        assert!(entries.iter().all(|entry| entry.awaiting_translation));
     }
     #[test]
     fn a_translation_replaces_the_mark_only_on_a_waiting_phrase() {

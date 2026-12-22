@@ -32,7 +32,7 @@ struct Backend {
     /// Who talks to each service now: an answer, a change of connection or translation.
     turns: Turns,
     providers: Arc<Providers>,
-    transcriber: Mutex<Option<Transcriber>>,
+    transcriber: Mutex<Option<Arc<Transcriber>>>,
     capture_stop: Mutex<Option<audio::CaptureStop>>,
     capture_cancel: Mutex<Option<Arc<AtomicBool>>>,
     answer_cancel: Mutex<Arc<AtomicBool>>,
@@ -225,7 +225,7 @@ impl Backend {
             match prepared {
                 Ok((engine, warmup)) => {
                     let notice = engine.notice().map(str::to_owned);
-                    *this.transcriber.lock().unwrap() = Some(engine);
+                    *this.transcriber.lock().unwrap() = Some(Arc::new(engine));
                     this.view.lock().unwrap().recognition_ready(&warmup.model, notice);
                 }
                 Err(error) => {
@@ -327,13 +327,16 @@ struct LiveWhisper { this: Arc<Backend>, app: tauri::AppHandle }
 const CLOSING_APP: &str = "Приложение закрывается";
 
 impl listening::Whisper for LiveWhisper {
-    fn transcribe(&mut self, samples: &[f32], hint: &str, language: SpeechLanguage) -> Result<transcription::Transcription, String> {
-        self.this.transcriber.lock().unwrap().as_mut()
-            .ok_or_else(|| "Распознавание закрыто".to_string())
-            .and_then(|engine| engine.transcribe(samples, hint, language))
+    fn transcribe(&mut self, source: audio::AudioSource, samples: &[f32], playback: &[f32], hint: &str,
+                  language: SpeechLanguage) -> Result<transcription::Transcription, String> {
+        let engine = self.this.transcriber.lock().unwrap().clone().ok_or_else(|| "Распознавание закрыто".to_string())?;
+        engine.transcribe_channel(source == audio::AudioSource::Microphone, samples, playback, hint, language)
+    }
+    fn recovered(&self) -> bool {
+        self.this.transcriber.lock().unwrap().as_ref().is_some_and(|engine| engine.healthy())
     }
     fn on_graphics_card(&self) -> bool {
-        self.this.transcriber.lock().unwrap().as_ref().is_some_and(Transcriber::on_graphics_card)
+        self.this.transcriber.lock().unwrap().as_ref().is_some_and(|engine| engine.on_graphics_card())
     }
     /// `audio_ready` stays true and `audio_initializing` untouched: otherwise `update_settings` would start a second Whisper.
     fn restart(&mut self) -> Result<(), String> {
@@ -352,7 +355,7 @@ impl listening::Whisper for LiveWhisper {
             drop(engine);
             return Err(CLOSING_APP.into());
         }
-        *worker = Some(engine);
+        *worker = Some(Arc::new(engine));
         drop(worker);
         this.change_issues(&self.app, |issues| issues.whisper = false);
         journal::write(journal::Part::Whisper, "перезапущен", &[("модель", warmup.model), ("устройство", device.to_owned()),
@@ -902,7 +905,7 @@ struct DecoderEnd {
     unsaved: Option<String>,
 }
 
-/// Listening on the chosen microphone and computer sound: one recogniser, and one capture after another until the
+/// Listening on the chosen microphone and computer sound: one capture after another until the
 /// button, the window or a failure that does not pass ends it. Then the queue is decoded, and the room saved once more
 /// if its last save failed. Returns why listening stopped, if not by the button or the window, and what the recogniser came to.
 fn listen(this: &Arc<Backend>, app: &tauri::AppHandle, cancel: &AtomicBool,
@@ -914,13 +917,16 @@ fn listen(this: &Arc<Backend>, app: &tauri::AppHandle, cancel: &AtomicBool,
     let _closing_queue = Closing(queue.clone());
     // Why the recogniser gave up, Whisper failing for good or the recogniser itself dying: it writes it, and listening stops.
     let failure = Arc::new(Mutex::new(None::<String>));
-    let decoder = spawn_decoder(this.clone(), app.clone(), queue.clone(), failure.clone());
+    let parallel = chosen.0.is_some() && chosen.1.is_some()
+        && this.transcriber.lock().unwrap().as_ref().is_some_and(|engine| engine.parallel());
+    journal::write(journal::Part::Whisper, "распознавание", &[("параллельно", yes_no(parallel))]);
+    let decoder = spawn_decoder(this.clone(), app.clone(), queue.clone(), failure.clone(), parallel);
     // The button or the window, the app quitting, or a recogniser that gave up.
     let stopped = || cancel.load(Ordering::Acquire) || this.closing.load(Ordering::Acquire) || failure.lock().unwrap().is_some();
     let sources: Vec<audio::AudioSource> = [(audio::AudioSource::Microphone, chosen.0.is_some()), (audio::AudioSource::System, chosen.1.is_some())]
         .into_iter().filter_map(|(source, on)| on.then_some(source)).collect();
     // Early copies pay off only on the graphics card. Nothing is decoded yet: the first answer may wait for the worker.
-    let mut graphics_card = this.transcriber.lock().unwrap().as_ref().is_some_and(Transcriber::on_graphics_card);
+    let mut graphics_card = this.transcriber.lock().unwrap().as_ref().is_some_and(|engine| engine.on_graphics_card());
     let mut first = true;
     // A panic in the captures ends them like a failure that does not pass: the queue is still decoded, and the room saved.
     let captured = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| listening::keep_capturing(&sources, &queue, &stopped,
@@ -929,7 +935,7 @@ fn listen(this: &Arc<Backend>, app: &tauri::AppHandle, cancel: &AtomicBool,
             if stopped() { return Ok(()); }
             // The worker of the moment is asked at every start. While it decodes a phrase the last answer stands:
             // a capture never waits for Whisper, and the recogniser itself skips a copy that the worker cannot use.
-            if let Ok(worker) = this.transcriber.try_lock() { graphics_card = worker.as_ref().is_some_and(Transcriber::on_graphics_card); }
+            if let Ok(worker) = this.transcriber.try_lock() { graphics_card = worker.as_ref().is_some_and(|engine| engine.on_graphics_card()); }
             capture(this, app, cancel, &queue, &chosen, graphics_card, &mut first)
         },
         |reason| {
@@ -1020,59 +1026,69 @@ fn capture(this: &Backend, app: &tauri::AppHandle, cancel: &AtomicBool, queue: &
     match failed { Some(error) => Err(error), None => joined }
 }
 
-/// The recogniser of one listening: decodes what the queue hands out until it is closed and empty,
-/// and shows and saves each phrase. If it dies, listening stops, as when Whisper gives up.
+/// Keep a single ordered publication path for the room, even with both sources decoding on the GPU.
 fn spawn_decoder(this: Arc<Backend>, app: tauri::AppHandle, queue: Arc<early::WorkQueue>,
-    failure: Arc<Mutex<Option<String>>>) -> std::thread::JoinHandle<DecoderEnd> {
+    failure: Arc<Mutex<Option<String>>>, parallel: bool) -> std::thread::JoinHandle<DecoderEnd> {
     std::thread::Builder::new().name("decoder".into()).spawn(move || {
-        // Outside the guard below: what was learned before a panic stays, the failed save above all.
-        let mut end = DecoderEnd::default();
-        // Phrases left undecoded because the app quits or Whisper gave up.
-        let mut undecoded = early::Amount::default();
-        let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut decoder = listening::Decoder::new(LiveWhisper { this: this.clone(), app: app.clone() }, queue.clone());
-            while let Some(job) = queue.next() {
-                let taken = Instant::now();
-                this.track_waiting(&app, &queue);
-                if this.closing.load(Ordering::Acquire) || end.whisper_gave_up {
-                    if let early::Job::Phrase(phrase) = &job { undecoded.phrases += 1; undecoded.sound += early::length(phrase); }
-                    continue;
-                }
-                let hint = this.view.lock().unwrap().settings.whisper_hint.clone();
-                // The language is read for each phrase: the room may change it while listening.
-                let language = this.session.lock().unwrap().room.as_ref().map(|room| room.language).unwrap_or_default();
-                // The length is lost with the phrase if Whisper gives up on it. A copy has none.
-                let (waited, length) = match &job {
-                    early::Job::Phrase(phrase) => (taken.saturating_duration_since(phrase.ready_at), Some(early::length(phrase))),
-                    early::Job::Early(_) => (Duration::ZERO, None),
-                };
-                let decoding = Instant::now();
-                match decoder.decode(job, &hint, language) {
-                    listening::Outcome::Heard(heard) => show_phrase(&this, &app, heard, waited, decoding.elapsed(), &mut end.unsaved),
-                    listening::Outcome::Nothing => {}
-                    listening::Outcome::Skipped { .. } => this.warn_listening(&app, "Whisper не смог расшифровать фразу: часть речи пропущена".into()),
-                    listening::Outcome::Stop(message) => {
-                        if let Some(sound) = length { undecoded.phrases += 1; undecoded.sound += sound; }
-                        this.view.lock().unwrap().audio_ready = false;
-                        *failure.lock().unwrap() = Some(message);
-                        end.whisper_gave_up = true;
-                        this.stop_capture();
+        let end = Mutex::new(DecoderEnd::default());
+        let lane = |source, mut decoder: listening::Decoder<LiveWhisper>| {
+            let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                while let Some((job, turn)) = queue.next_for(source) {
+                    let taken = Instant::now();
+                    this.track_waiting(&app, &queue);
+                    if this.closing.load(Ordering::Acquire) || failure.lock().unwrap().is_some() {
+                        queue.abort();
+                        break;
+                    }
+                    let hint = this.view.lock().unwrap().settings.whisper_hint.clone();
+                    let language = this.session.lock().unwrap().room.as_ref().map(|room| room.language).unwrap_or_default();
+                    let (waited, length) = match &job {
+                        early::Job::Phrase(p) => (taken.saturating_duration_since(p.ready_at), Some(early::length(p))),
+                        early::Job::Early(_) => (Duration::ZERO, None),
+                    };
+                    let decoding = Instant::now();
+                    let result = decoder.decode(job, &hint, language);
+                    let duration = decoding.elapsed();
+                    turn.wait();
+                    match result {
+                        listening::Outcome::Heard(heard) => {
+                            show_phrase(&this, &app, heard, waited, duration, &mut end.lock().unwrap().unsaved);
+                        }
+                        listening::Outcome::Nothing => {}
+                        listening::Outcome::Skipped { .. } => this.warn_listening(&app, "Whisper не смог расшифровать фразу: часть речи пропущена".into()),
+                        listening::Outcome::Stop(message) => {
+                            if let Some(sound) = length {
+                                journal::write(journal::Part::Listening, "не расшифровано", &[("фраз", "1".into()), ("звук", journal::sound(sound))]);
+                            }
+                            this.view.lock().unwrap().audio_ready = false;
+                            failure.lock().unwrap().get_or_insert(message);
+                            end.lock().unwrap().whisper_gave_up = true;
+                            queue.abort();
+                            this.stop_capture();
+                            break;
+                        }
                     }
                 }
+            }));
+            if decoded.is_err() {
+                queue.abort();
+                failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_or_insert_with(|| "Поток распознавания неожиданно завершился".into());
+                this.stop_capture();
             }
-        }));
-        if decoded.is_err() {
-            // The hook has written the panic. Listening stops: the listening thread ends the capture, closes the queue
-            // and counts what still waits in it. Whisper that gave up before keeps its reason.
-            let mut failed = failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if failed.is_none() { *failed = Some("Поток распознавания неожиданно завершился".into()); }
-            drop(failed);
-            this.stop_capture();
+        };
+        let live = || LiveWhisper { this: this.clone(), app: app.clone() };
+        let first = listening::Decoder::new(live(), queue.clone());
+        if parallel {
+            let second = first.partner(live());
+            std::thread::scope(|scope| {
+                scope.spawn(|| lane(Some(audio::AudioSource::Microphone), second));
+                lane(Some(audio::AudioSource::System), first);
+            });
+        } else {
+            lane(None, first);
         }
-        if undecoded.phrases > 0 {
-            journal::write(journal::Part::Listening, "не расшифровано", &[("фраз", undecoded.phrases.to_string()), ("звук", journal::sound(undecoded.sound))]);
-        }
-        end
+        end.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
     }).expect("failed to spawn thread")
 }
 
@@ -1105,7 +1121,7 @@ fn show_phrase(this: &Backend, app: &tauri::AppHandle, heard: early::Heard, wait
         let room_id = room_id_of(&room);
         drop(room);
         match saved {
-            // An echo of the other source: nothing new, nothing written.
+            // No new entry to persist.
             Ok(false) => {}
             Ok(true) => {
                 saving = written;

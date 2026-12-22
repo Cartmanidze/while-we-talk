@@ -110,7 +110,7 @@ impl RoomSession {
     /// A phrase of speech decoded in `language`. In a room that translates it waits for a translation.
     /// `shown` runs once the phrase is in the room in memory and before the room is written: the window is told
     /// there. Translation learns about the phrase after the write, also when the write fails (the error is returned).
-    /// Returns whether the phrase was new: an echo of the other source is not, and `shown` does not run for it.
+    /// Returns whether the phrase was new: empty or invalid speech is ignored and `shown` does not run for it.
     pub fn add_speech_shown(&mut self, source: &str, text: &str, language: &str, when: Instant,
         shown: impl FnOnce(&RoomSession)) -> Result<bool, String> {
         let translate = self.room.as_ref().ok_or("Сначала создай или открой комнату")?.translate;
@@ -378,15 +378,16 @@ mod tests {
         drop(session); cleanup(path);
     }
     #[test]
-    fn an_echo_of_the_other_source_is_neither_shown_nor_written() {
+    fn a_matching_spoken_reply_is_shown_and_saved_on_its_own_channel() {
         let path = std::env::temp_dir().join(format!("sobesednik-session-{:032x}", rand::random::<u128>()));
         let mut session = RoomSession::new(RoomStore::open(path.clone()).unwrap());
         let (now, mut shown) = (Instant::now(), 0);
         assert!(session.add_speech_shown("system", "Привет, как дела", "ru", now, |_| shown += 1).is_err(), "no room is open");
         session.create().unwrap();
         assert!(session.add_speech_shown("system", "Привет, как дела", "ru", now, |_| shown += 1).unwrap());
-        assert!(!session.add_speech_shown("microphone", "Привет, как дела", "ru", now + Duration::from_secs(1), |_| shown += 1).unwrap());
-        assert_eq!((shown, session.conversation.entries().len()), (1, 1));
+        assert!(session.add_speech_shown("microphone", "Привет, как дела", "ru", now + Duration::from_secs(1), |_| shown += 1).unwrap());
+        assert_eq!((shown, session.conversation.entries().len()), (2, 2));
+        assert_eq!(session.store.load(&session.room.as_ref().unwrap().id).unwrap().entries.len(), 2);
         drop(session); cleanup(path);
     }
     #[test]

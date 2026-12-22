@@ -52,7 +52,7 @@ RUSTFLAGS="--remap-path-prefix=$HOME=~" npm run tauri -- build --bundles deb
 Для работы на текущем ноутбуке:
 
 - Windows и WebView2.
-- Настроенный Python **3.14** с `faster-whisper`, CTranslate2, NumPy и зависимостями распознавания. Сейчас используется `C:\Python314\python.exe`.
+- Настроенный Python **3.14** с `faster-whisper`, CTranslate2, NumPy и зависимостями распознавания. Сейчас используется `C:\Python314\python.exe`. Для Windows с CUDA рекомендуется CTranslate2 4.7.2 или новее. В 4.7.1 после длинного прогона процесс может аварийно завершиться при выгрузке модели. [Исправление в 4.7.2](https://github.com/OpenNMT/CTranslate2/releases/tag/v4.7.2).
 - Хотя бы одна модель Whisper в локальном кэше: `large-v3-turbo`, `large-v3`, `medium` или `small`. Приложение берёт лучшую из скачанных и загружает её с `local_files_only=True`; при запуске ничего не скачивается. Как скачать модель, описано в README, раздел «Качество расшифровки».
 - Рабочие библиотеки NVIDIA cuBLAS/cuDNN из подготовленного каталога `identityproxy-feasibility-check\whisper\cuda-libs` и драйвер видеокарты. Эти библиотеки не входят в папку результата сборки. Без них Whisper работает на процессоре, а приложение показывает, какую папку оно проверило.
 - Для Antigravity — официальный CLI и вход, выполненный самим официальным клиентом. Для ChatGPT — вход через подписку и проверенное ограничение расходов приложения.
@@ -103,6 +103,19 @@ desktop-dist/
 ```
 
 Сборка не запускает приложение, не включает микрофон и не отправляет запросы моделям. Непрерывное слушание в самом приложении включается пользователем и не запускает автоматические ответы. Без нажатий модели уходят только новые фразы на перевод, и только в комнате с включённым переводом.
+
+## Отдельная папка с ускоренной Turbo для Windows
+
+Чтобы проверить ускорение без смены модели в установленной программе, можно подготовить отдельную папку запуска. Команды для Python 3.14 и Windows x64 скачивают модель и библиотеку в папку этой сборки. Остальные зависимости Python и библиотеки NVIDIA берутся с компьютера.
+
+```powershell
+.\Build.ps1 -OutputDirectory 'artifacts\turbo'
+$resources = (Resolve-Path '.\artifacts\turbo\resources').Path
+C:\Python314\python.exe -m pip install --target $resources --no-deps --only-binary=:all: ctranslate2==4.7.2
+C:\Python314\python.exe -c "import sys; from faster_whisper.utils import download_model; download_model('large-v3-turbo', output_dir=sys.argv[1])" (Join-Path $resources 'large-v3-turbo')
+```
+
+При настройке `auto` на видеокарте в окне должна появиться модель `large-v3-turbo-fast`. Для обычного режима с теми же весами можно явно указать `large-v3-turbo`. Все сборки используют общие настройки и комнаты.
 
 ## Проверки без полной сборки
 
