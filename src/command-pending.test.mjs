@@ -16,8 +16,11 @@ test('one service does not block another and legacy pending names remain underst
   assert.equal(commandPending(pending, 'refresh_models'), true);
   assert.equal(commandPending(new Set(['refresh_models']), 'refresh_models', 'claude'), true);
 });
-test('ordinary commands and the standalone ChatGPT login retain their identity', () => {
+test('ordinary commands and the ChatGPT login and logout retain their identity', () => {
   assert.equal(commandKey('create_room'), 'create_room');
   assert.equal(commandKey('update_settings', { settings: {} }), 'update_settings');
   assert.equal(commandKey('connect_chatgpt'), 'connect_chatgpt');
+  // One sign-in at a time, whichever account it is for.
+  assert.equal(commandKey('connect_chatgpt', { otherAccount: true }), 'connect_chatgpt');
+  assert.equal(commandKey('sign_out_chatgpt'), 'sign_out_chatgpt');
 });

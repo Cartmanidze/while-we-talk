@@ -107,13 +107,14 @@ test('unavailable model has a direct connection action without starting sound or
   await addNote(page);
   await page.evaluate(() => window.__SOBESEDNIK_TEST__.setProviderUnavailable());
   const answer = page.getByRole('region', { name: 'Ответ', exact: true });
-  const connect = answer.getByRole('button', { name: 'Подключить модель', exact: true });
+  const connect = answer.getByRole('button', { name: 'Открыть модели', exact: true });
   await expect(connect).toBeEnabled();
   const before = await inspect(page);
   await connect.click();
-  await expect(page.getByRole('dialog', { name: 'Подключения', exact: true })).toBeVisible();
+  await expect(page.getByRole('dialog', { name: 'Модели', exact: true })).toBeVisible();
+  // The window only looks how the services are: no sound, no sign-in, no request to a model.
+  await expect.poll(async () => (await inspect(page)).calls).toEqual([...before.calls, { command: 'show_services', args: { shown: true } }]);
   const after = await inspect(page);
-  expect(after.calls).toEqual(before.calls);
   expect(after.state.listening).toBe(false);
   expect(after.state.busy).toBe(false);
 });
@@ -129,6 +130,26 @@ test('welcome and empty answer omit unavailable listening and decorative badges'
 });
 
 for (const viewport of [{ width: 1220, height: 820 }, { width: 900, height: 650 }]) {
+  test(`the quick list of models retains readable contrast at ${viewport.width}px`, async ({ page }, testInfo) => {
+    await page.setViewportSize(viewport);
+    await createRoom(page); await addNote(page);
+    await page.evaluate(() => window.__SOBESEDNIK_TEST__.readyProviders());
+    const button = page.getByRole('button', { name: /^Кто отвечает:/ });
+    const list = page.getByRole('listbox', { name: 'Кто отвечает', exact: true });
+    await button.click();
+    await list.getByRole('option', { name: 'GPT — пример', exact: true }).click();
+    await page.evaluate(async () => {
+      await window.__SOBESEDNIK_TEST__.forcePhase('chatgpt', 'unavailable', 'Нет связи с OpenAI');
+      await window.__SOBESEDNIK_TEST__.forcePhase('antigravity', 'signedOut');
+    });
+    await expectContrast(button.locator('span'), 'Button of the list');
+    await button.click();
+    await page.mouse.move(0, 0);
+    for (const words of ['Никто, только расшифровка', 'Claude Code', 'Работает', 'Claude — пример', 'ChatGPT', 'Не отвечает, пробую снова', 'GPT — пример', 'Расходуется подписка ChatGPT', 'Лимиты', 'Antigravity', 'Нужен вход', 'Подключить или настроить…']) {
+      await expectContrast(list.getByText(words, { exact: true }), words);
+    }
+    await page.screenshot({ path: testInfo.outputPath('models-list.png') });
+  });
   test(`primary actions and conversation text retain readable contrast at ${viewport.width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize(viewport);
     await page.mouse.move(0, 0);
@@ -156,7 +177,13 @@ for (const viewport of [{ width: 1220, height: 820 }, { width: 900, height: 650 
     await page.screenshot({ path: testInfo.outputPath('room.png'), fullPage: true });
 
     await page.evaluate(() => window.__SOBESEDNIK_TEST__.setProviderUnavailable());
-    await expectContrast(answer.getByRole('button', { name: 'Подключить модель', exact: true }), 'Connect model');
+    await expectContrast(answer.getByRole('button', { name: 'Открыть модели', exact: true }), 'Open models');
+    await expectContrast(answer.locator('.empty-answer p'), 'What the service lacks');
+    await page.evaluate(() => window.__SOBESEDNIK_TEST__.chooseNobody());
+    await expectContrast(page.getByText('Перевод: нужна модель', { exact: true }), 'Translation needs a model');
+    await answer.getByRole('button', { name: 'Показать ответ', exact: true }).click();
+    await expectContrast(answer.getByRole('button', { name: 'Выбрать модель', exact: true }), 'Choose a model');
+    await expectContrast(answer.locator('.empty-answer p'), 'No model is chosen');
     const result = await inspect(page);
     expect(result.calls.map(call => call.command)).toEqual(['create_room', 'start_listening', 'stop_listening', 'add_message']);
   });

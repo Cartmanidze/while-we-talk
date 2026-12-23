@@ -59,6 +59,16 @@ test('a global menu request replaces the advanced settings dialog', async ({ pag
   await expect(controls(page)).toBeVisible();
 });
 
+test('a global menu request replaces the window of models', async ({ page }) => {
+  await load(page); await createRoom(page);
+  await page.getByRole('button', { name: 'Модели', exact: true }).click();
+  const models = page.getByRole('dialog', { name: 'Модели', exact: true });
+  await expect(models).toBeVisible();
+  await page.evaluate(() => window.__SOBESEDNIK_TEST__.hotkeyMenu());
+  await expect(models).not.toBeVisible();
+  await expect(controls(page)).toBeVisible();
+});
+
 test('a newer menu request survives the previous dialog close event', async ({ page }) => {
   await load(page); await createRoom(page);
   await page.evaluate(() => window.__SOBESEDNIK_TEST__.hotkeyMenu());

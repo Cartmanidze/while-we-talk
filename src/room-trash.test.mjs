@@ -21,7 +21,7 @@ test('deletion requires a separate confirmation for the complete room and never 
 test('busy or listening state disables deletion and restoring', () => {
   const deletion = renderToStaticMarkup(createElement(RoomDeleteConfirm, { room: { id: 'a', title: 'A', entryCount: 1 }, locked: true, deleting: false, onDelete: () => {}, onCancel: () => {} }));
   assert.match(deletion, /disabled=""[^>]*>Переместить в корзину/);
-  const trash = renderToStaticMarkup(createElement(RoomTrashDialog, { open: true, rooms: [{ id: 'a', title: 'A', deletedAt: '2026-11-17T01:00:00Z', entryCount: null }], locked: true, lockedReason: 'Останови расшифровку.', restoring: false, error: null, onDismissError: () => {}, onRestore: async () => true, onClose: () => {} }));
+  const trash = renderToStaticMarkup(createElement(RoomTrashDialog, { open: true, rooms: [{ id: 'a', title: 'A', deletedAt: '2026-11-17T01:00:00Z', entryCount: null }], locked: true, lockedReason: 'Останови расшифровку.', restoring: false, error: null, limits: null, onDismissError: () => {}, onRestore: async () => true, onClose: () => {} }));
   assert.match(trash, /Не удалось посчитать записи/); assert.match(trash, /disabled=""[^>]*>Восстановить/);
   assert.doesNotMatch(trash, /Удалить навсегда|Очистить корзину/);
 });

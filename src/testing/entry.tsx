@@ -3,7 +3,8 @@ import ReactDOM from 'react-dom/client';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { App } from '../app';
-import { emptyState, type AppState, type ExtraUsage, type ProviderId, type ProviderState, type RoomInfo, type RoomPrep, type SpeechLanguage, type TranscriptEntry, type TranslationState } from '../types';
+import { emptyState, type AppState, type ExtraUsage, type Phase, type ProviderId, type ProviderState, type RoomInfo, type RoomPrep, type SpeechLanguage, type TranscriptEntry, type TranslationState } from '../types';
+import { providerIds } from '../provider-connection';
 import { translationModelKey } from '../room-helpers';
 import { fieldsOverLimit } from '../room-prep';
 import '../styles.css';
@@ -24,6 +25,28 @@ const authGenerations = { chatgpt: 0, antigravity: 0, claude: 0 };
 const calls: { command: string; args: Record<string, unknown> }[] = [];
 let serial = 0;
 let failCommand: string | null = null;
+const FAILED = 'Тест: операция не удалась. Данные сохранены.';
+let failText = FAILED;
+let answerDelay = 450;
+// «Проверить сейчас» is under way.
+const checking = new Set<ProviderId>();
+// A state the checks put on a service by hand, over the one its card gives.
+const forced = new Map<ProviderId, { phase: Phase; status: string }>();
+/** The state of a service from its card, in the order of Link::phase in connection.rs. */
+function phaseOf(id: ProviderId, provider: ProviderState): Phase {
+  if (provider.authPending) return 'auth';
+  if (checking.has(id)) return 'checking';
+  if (!provider.connected) return 'signedOut';
+  if (provider.extraUsage === 'on') return 'extraUsage';
+  if (id !== 'antigravity' && !provider.budgetConfirmed) return 'limits';
+  return provider.models.some(model => model.id === provider.selectedModel) ? 'working' : 'model';
+}
+/** CHATGPT_LIMIT in providers.rs. */
+const LIMIT_TEXT = 'Достигнут лимит подписки ChatGPT или лимит приложения в её настройках';
+/** What paid_use_text in providers.rs says. */
+const paidUse = (provider: ProviderState) => provider.overageSeen
+  ? 'Запрос к Claude уже уходил в доплату. Выключи Extra usage в настройках Claude и поставь галочку «Доплата выключена»'
+  : 'Включена доплата сверх подписки. Выключи Extra usage в настройках Claude и нажми «Проверить сейчас»';
 // What the stand-in Claude Code answers to `get_usage` at each check of the connection.
 let claudeExtraUsage: ExtraUsage = 'unknown';
 // The answer settles the confirmation as the Claude client does: without a clear word an earlier "off" stands
@@ -39,8 +62,8 @@ const searchDelays = new Map<string, number>();
 const commandDelays = new Map<string, number>();
 const authDelays = new Map<ProviderId, number>();
 function reset() {
-  state = structuredClone(emptyState); rooms = []; trashed = []; calls.length = 0; serial = 0; generation++; deviceRefreshes = 0;
-  searchDelays.clear(); commandDelays.clear(); authDelays.clear(); failCommand = null; claudeExtraUsage = 'unknown';
+  state = { ...structuredClone(emptyState), limitText: LIMIT_TEXT }; rooms = []; trashed = []; calls.length = 0; serial = 0; generation++; deviceRefreshes = 0;
+  searchDelays.clear(); commandDelays.clear(); authDelays.clear(); checking.clear(); forced.clear(); failCommand = null; claudeExtraUsage = 'unknown';
   authGenerations.chatgpt++; authGenerations.antigravity++; authGenerations.claude++;
   state.audioReady = true; state.audioStatus = 'Тестовый звук · оборудование не используется';
   const initialMenuId = Number(new URLSearchParams(location.search).get('menuRequestId') ?? 0);
@@ -51,12 +74,16 @@ function reset() {
   state.settings.provider = 'antigravity';
   Object.assign(state.settings, { whisperModel: 'auto', whisperHint: '' });
   state.devices = { microphones: [{ id: 'test-mic', name: 'Тестовый микрофон' }], system: [{ id: 'test-system', name: 'Тестовый системный звук' }], defaultMicrophoneId: 'test-mic', defaultSystemId: 'test-system' };
-  state.providers.antigravity = { connected: true, loading: false, authPending: false, catalogSource: null, models: [{ id: 'fixture-model', name: 'Тестовая модель' }], selectedModel: 'fixture-model', status: 'Имитация · запросов в сеть нет', budgetConfirmed: false };
+  Object.assign(state.providers.antigravity, { connected: true, models: [{ id: 'fixture-model', name: 'Тестовая модель' }], selectedModel: 'fixture-model' });
 }
 reset();
 function current() { const room = rooms.find(room => room.info.id === state.activeRoomId); if (!room) throw new Error('Комната не открыта'); return room; }
 function sync() {
   state.rooms = rooms.map(room => ({ ...room.info, entryCount: room.entries.length }));
+  for (const id of providerIds) {
+    const provider = state.providers[id]; const phase = phaseOf(id, provider);
+    Object.assign(provider, forced.get(id) ?? { phase, status: phase === 'extraUsage' ? paidUse(provider) : '' });
+  }
   if (state.activeRoomId) {
     const room = current(); state.roomTitle = room.info.title; state.roomSummary = room.info.summary;
     state.summaryStale = room.info.summaryStale; state.historyTotal = room.entries.length;
@@ -80,7 +107,7 @@ mockIPC(async (command, payload) => {
   // Like get_state, re-reading the device list is a background read and not an action of the user.
   if (command === 'refresh_devices') { deviceRefreshes++; await publish(); return null; }
   calls.push({ command, args: structuredClone(args) });
-  if (command === failCommand) { failCommand = null; throw new Error('Тест: операция не удалась. Данные сохранены.'); }
+  if (command === failCommand) { failCommand = null; throw new Error(failText); }
   const commandDelay = commandDelays.get(`${command}:${String(args.provider ?? '')}`) ?? 0;
   if (commandDelay && command !== 'refresh_models') await new Promise(resolve => setTimeout(resolve, commandDelay));
   switch (command) {
@@ -128,10 +155,10 @@ mockIPC(async (command, payload) => {
     case 'start_listening': state.listening = true; break;
     case 'stop_listening': state.listening = false; break;
     case 'update_settings': {
-      // As update_settings in lib.rs: model choices and the window's look have commands of their own. A browser
-      // check of this proves nothing about the backend; the Rust test model_choices_never_come_from_the_settings_form does.
+      // As update_settings in lib.rs: who answers, the models and the window's look have commands of their own. A browser
+      // check of this proves nothing about the backend; the Rust test the_choice_never_comes_from_the_settings_form does.
       const previous = state.settings;
-      state.settings = { ...(args.settings as AppState['settings']), chatgptModel: previous.chatgptModel, antigravityModel: previous.antigravityModel, claudeModel: previous.claudeModel,
+      state.settings = { ...(args.settings as AppState['settings']), provider: previous.provider, onlyTranscription: previous.onlyTranscription, chatgptModel: previous.chatgptModel, antigravityModel: previous.antigravityModel, claudeModel: previous.claudeModel,
         chatgptTranslationModel: previous.chatgptTranslationModel, antigravityTranslationModel: previous.antigravityTranslationModel, claudeTranslationModel: previous.claudeTranslationModel,
         hideFromCapture: previous.hideFromCapture, windowOpacity: previous.windowOpacity };
       break;
@@ -145,8 +172,8 @@ mockIPC(async (command, payload) => {
       if (command === 'set_room_language') room.language = args.language as SpeechLanguage;
       else if (command === 'set_room_translation') {
         room.translate = Boolean(args.translate);
-        if (!room.translate) Object.assign(state.translation, { working: false, stopped: null, missedRunning: false });
-      } else if (command === 'continue_translation') state.translation.stopped = null;
+        if (!room.translate) Object.assign(state.translation, { working: false, stopped: null, missedRunning: false, waiting: null });
+      } else if (command === 'continue_translation') Object.assign(state.translation, { stopped: null, waiting: null });
       else if (!room.translate) throw new Error('Включи перевод в шапке комнаты');
       else Object.assign(state.translation, { stopped: null, missedRunning: true });
       break;
@@ -182,43 +209,62 @@ mockIPC(async (command, payload) => {
       const id = args.provider as ProviderId; const modelId = String(args.modelId);
       if (!state.providers[id].models.some(model => model.id === modelId)) throw new Error('Модель отсутствует в тестовом каталоге');
       state.providers[id].selectedModel = modelId;
-      if (id === 'chatgpt') state.settings.chatgptModel = modelId;
-      else if (id === 'antigravity') state.settings.antigravityModel = modelId;
-      else state.settings.claudeModel = modelId;
+      state.settings[`${id}Model`] = modelId;
+      break;
+    }
+    // As choose_service in lib.rs: a model of the list or the saved one, together with the service.
+    case 'choose_service': {
+      const id = args.provider as ProviderId | null; const modelId = args.modelId as string | null;
+      if (state.busy) throw new Error('Дождись ответа или отмени его');
+      if (id !== null && modelId !== null) {
+        const known = state.settings[`${id}Model`] === modelId || state.providers[id].models.some(model => model.id === modelId);
+        if (!known) throw new Error('Модель отсутствует в каталоге. Обнови список моделей.');
+        state.settings[`${id}Model`] = modelId; state.providers[id].selectedModel = modelId;
+      }
+      if (id !== null) state.settings.provider = id;
+      state.settings.onlyTranscription = id === null;
       break;
     }
     case 'connect_chatgpt':
     case 'connect_provider': {
       const id = command === 'connect_chatgpt' ? 'chatgpt' : args.provider as 'antigravity' | 'claude';
       const provider = state.providers[id]; const epoch = ++authGenerations[id];
-      provider.authPending = true; provider.loading = id !== 'antigravity'; provider.status = 'Ожидаю вход в браузере';
-      if (id !== 'antigravity') setTimeout(() => {
+      provider.authPending = true; forced.delete(id);
+      setTimeout(() => {
         if (authGenerations[id] !== epoch) return;
-        Object.assign(provider, { connected: true, loading: false, authPending: false, budgetConfirmed: false, status: 'Вход выполнен · проверь подписку', models: [{ id: `${id}-test`, name: `${id === 'claude' ? 'Claude' : 'ChatGPT'} тест` }], selectedModel: `${id}-test` });
-        if (id === 'claude') { provider.extraUsage = 'unknown'; hearExtraUsage(provider); }
+        const names = { chatgpt: 'ChatGPT тест', antigravity: 'Antigravity тест', claude: 'Claude тест' };
+        Object.assign(provider, { connected: true, authPending: false, budgetConfirmed: false, models: [{ id: `${id}-test`, name: names[id] }], selectedModel: `${id}-test` });
+        if (id === 'chatgpt') provider.registered = true;
+        // As choose_after_login in lib.rs.
+        if (state.settings.onlyTranscription) Object.assign(state.settings, { provider: id, onlyTranscription: false });
+        if (id === 'claude') { provider.extraUsage = 'unknown'; provider.overageSeen = false; hearExtraUsage(provider); }
         void publish();
       }, authDelays.get(id) ?? 120);
       break;
     }
+    // The registration stays: the next sign-in is for the same account.
+    case 'sign_out_chatgpt':
+      forced.delete('chatgpt');
+      Object.assign(state.providers.chatgpt, { connected: false, models: [], selectedModel: null, budgetConfirmed: false });
+      break;
+    case 'show_services': break;
     case 'cancel_provider_login': {
       const id = args.provider as 'chatgpt' | 'antigravity' | 'claude'; authGenerations[id]++;
-      const provider = state.providers[id]; provider.authPending = false;
-      if (id !== 'antigravity' || !provider.loading) Object.assign(provider, { loading: false, status: 'Вход отменён' });
+      state.providers[id].authPending = false;
       break;
     }
     case 'confirm_budget': state.providers.chatgpt.budgetConfirmed = true; break;
     case 'confirm_claude_subscription':
-      if (state.providers.claude.extraUsage === 'on') throw new Error('В аккаунте Claude включено Extra usage. Выключи его и нажми «Проверить вход».');
-      state.providers.claude.budgetConfirmed = true; break;
+      if (state.providers.claude.extraUsage === 'on' && !state.providers.claude.overageSeen) throw new Error(paidUse(state.providers.claude));
+      Object.assign(state.providers.claude, { budgetConfirmed: true, extraUsage: 'unknown', overageSeen: false }); break;
     case 'open_provider_usage': break;
     case 'refresh_models': {
       const id = args.provider as 'chatgpt' | 'antigravity' | 'claude';
-      const provider = state.providers[id]; const waitingForDesktop = id === 'antigravity' && provider.authPending;
-      provider.loading = true; provider.status = 'Проверяю подключение…'; await publish();
+      const provider = state.providers[id];
+      checking.add(id); forced.delete(id); await publish();
       if (commandDelay) await new Promise(resolve => setTimeout(resolve, commandDelay));
-      if (waitingForDesktop) Object.assign(provider, { connected: true, authPending: false, models: [{ id: 'fixture-model', name: 'Тестовая модель' }], selectedModel: 'fixture-model' });
       if (id === 'claude' && provider.connected) hearExtraUsage(provider);
-      provider.loading = false; provider.status = provider.connected ? 'Подключено' : 'Подключение ещё не подтверждено';
+      checking.delete(id);
       break;
     }
     case 'dismiss_error': state.error = null; break;
@@ -252,7 +298,7 @@ mockIPC(async (command, payload) => {
         if (command === 'summarize_room') { room.info.summary = '## Итог\n\nРешили **сохранять историю**.\n\n- Проверить перезапуск\n- Открыть старую комнату\n\n```rust\nfn main() { println!("История сохранена"); }\n```\n\n| Проверка | Статус |\n| --- | --- |\n| Комнаты | Готово |'; room.info.summaryStale = false; }
         else { room.answer = { text: 'Комнаты разделяют **контекст разговоров**.\n\n```rust\nlet room = "example";\n```', model, streaming: false, firstTokenMs: 100, totalMs: 400 }; room.entries.push({ id: `${Date.now()}`, source: 'assistant', text: room.answer.text, at: new Date().toISOString() }); }
         state.busy = false; state.summaryBusy = false; state.contextStatus = ''; void publish();
-      }, 450);
+      }, answerDelay);
       break;
     }
     case 'cancel_answer': generation++; state.busy = false; state.summaryBusy = false; if (state.activeRoomId) current().answer.streaming = false; break;
@@ -263,7 +309,7 @@ mockIPC(async (command, payload) => {
 Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
   inspect: () => structuredClone({ state, rooms, trashed, calls, deviceRefreshes }),
   reset: async () => { reset(); await publish(); },
-  failNext: (command: string) => { failCommand = command; },
+  failNext: (command: string, text = FAILED) => { failCommand = command; failText = text; },
   hotkeyMenu: async () => { Object.assign(state, { menuRequestId: ++menuRequestSequence }); await publish(); },
   hotkeyNewRoom: async () => {
     if (state.listening || state.busy) state.error = 'Останови расшифровку и дождись окончания запроса';
@@ -271,7 +317,7 @@ Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
     await publish();
   },
   setProviderUnavailable: async () => {
-    state.providers[state.settings.provider] = { connected: false, loading: false, authPending: false, catalogSource: null, models: [], selectedModel: null, status: 'Не подключено', budgetConfirmed: false };
+    state.providers[state.settings.provider] = structuredClone(emptyState.providers.chatgpt);
     await publish();
   },
   clearAudioSources: async () => {
@@ -310,14 +356,28 @@ Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
   },
   delaySearch: (query: string, milliseconds: number) => { searchDelays.set(query.toLocaleLowerCase('ru'), milliseconds); },
   delayCommand: (command: string, provider: ProviderId, milliseconds: number) => { commandDelays.set(`${command}:${provider}`, milliseconds); },
+  delayAnswer: (milliseconds: number) => { answerDelay = milliseconds; },
   delayAuth: (provider: ProviderId, milliseconds: number) => { authDelays.set(provider, milliseconds); },
   reportClaudeExtraUsage: (value: ExtraUsage) => { claudeExtraUsage = value; },
-  disconnectProviders: async () => { state.providers = structuredClone(emptyState.providers); await publish(); },
-  addModel: async (provider: ProviderId, id: string, name: string) => { state.providers[provider].models.push({ id, name }); await publish(); },
+  // A state no card gives by itself: a silent service, a program that is not found.
+  forcePhase: async (provider: ProviderId, phase: Phase, status = '') => { forced.set(provider, { phase, status }); await publish(); },
+  // The very first launch: only transcription, and no service has been signed in to.
+  firstRun: async () => { state.providers = structuredClone(emptyState.providers); Object.assign(state.settings, { provider: emptyState.settings.provider, onlyTranscription: true }); await publish(); },
+  chooseNobody: async () => { state.settings.onlyTranscription = true; await publish(); },
+  disconnectProviders: async () => { state.providers = structuredClone(emptyState.providers); forced.clear(); await publish(); },
+  /** `first`: the service puts its new model before the others. */
+  addModel: async (provider: ProviderId, id: string, name: string, first = false) => { state.providers[provider].models[first ? 'unshift' : 'push']({ id, name }); await publish(); },
+  // The service no longer has the model: as in the app, no other one is put in its place.
+  removeModel: async (provider: ProviderId, id: string) => {
+    const card = state.providers[provider];
+    card.models = card.models.filter(model => model.id !== id);
+    if (card.selectedModel === id) card.selectedModel = null;
+    await publish();
+  },
   readyProviders: async () => {
     const names = { chatgpt: 'GPT — пример', antigravity: 'Gemini — пример', claude: 'Claude — пример' };
     for (const id of ['chatgpt', 'antigravity', 'claude'] as ProviderId[]) {
-      state.providers[id] = { connected: true, loading: false, authPending: false, budgetConfirmed: id !== 'antigravity', status: 'Подключено · тестовые данные', catalogSource: 'Тестовый каталог', selectedModel: `${id}-example`, models: [{ id: `${id}-example`, name: names[id] }, { id: `${id}-example-fast`, name: `${names[id]} · быстро` }] };
+      state.providers[id] = { ...structuredClone(emptyState.providers[id]), connected: true, budgetConfirmed: id !== 'antigravity', registered: id === 'chatgpt', selectedModel: `${id}-example`, models: [{ id: `${id}-example`, name: names[id] }, { id: `${id}-example-fast`, name: `${names[id]} · быстро` }] };
     }
     await publish();
   },

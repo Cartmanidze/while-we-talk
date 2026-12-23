@@ -8,7 +8,11 @@ pub struct Settings {
     pub system_enabled: bool,
     pub mic_device_id: Option<String>,
     pub system_device_id: Option<String>,
+    /// The service that answers. With `only_transcription` nobody does, and this stays the last one.
     pub provider: String,
+    /// Nobody answers, sums up or translates: only transcription works.
+    #[serde(default)]
+    pub only_transcription: bool,
     pub antigravity_path: String,
     #[serde(default = "default_claude_path")]
     pub claude_path: String,
@@ -43,6 +47,8 @@ pub struct Settings {
     pub device_choice_version: u8,
 }
 
+/// The services the file may name. The first one stands there until the person chooses.
+const SERVICES: [&str; 3] = ["chatgpt", "antigravity", "claude"];
 const DEVICE_CHOICE_VERSION: u8 = 1;
 const MAX_HINT_CHARS: usize = 400;
 
@@ -67,7 +73,7 @@ impl Settings {
     pub fn defaults(workspace: &Path) -> Self {
         Self {
             mic_enabled: true, system_enabled: true, mic_device_id: None, system_device_id: None,
-            provider: "chatgpt".into(),
+            provider: SERVICES[0].into(), only_transcription: false,
             #[cfg(windows)]
             antigravity_path: workspace.join("identityproxy-prototype/vendor/antigravity/agy.exe").to_string_lossy().into(),
             #[cfg(target_os = "linux")]
@@ -89,9 +95,26 @@ impl Settings {
             device_choice_version: DEVICE_CHOICE_VERSION,
         }
     }
-    /// Reads a settings file. Invalid content yields None, so the caller starts from defaults.
+    /// The settings the app starts with. `saved`: the settings file, if there is one; without it a new person starts
+    /// with transcription only. `chatgpt_registered`: OpenAI knows the app on this computer. A file from before this
+    /// choice existed may name ChatGPT without it: nobody could sign in then, so no model was in use here.
+    pub fn at_start(saved: Option<&[u8]>, workspace: &Path, chatgpt_registered: bool) -> Self {
+        let Some((bytes, mut settings)) = saved.and_then(|bytes| Some((bytes, Self::load(bytes)?))) else {
+            return Self { only_transcription: true, ..Self::defaults(workspace) };
+        };
+        let has_the_choice = serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|file| file.get("onlyTranscription").is_some());
+        if !has_the_choice && settings.provider == "chatgpt" && !chatgpt_registered { settings.only_transcription = true; }
+        settings
+    }
+    /// Reads a settings file. Invalid content yields None, so the caller starts from defaults. A service this version
+    /// does not know costs only the choice: nobody answers until the person chooses again.
     pub fn load(bytes: &[u8]) -> Option<Self> {
-        let mut settings = serde_json::from_slice::<Self>(bytes).ok().filter(|settings| settings.validate().is_ok())?;
+        let mut settings = serde_json::from_slice::<Self>(bytes).ok()?;
+        if !SERVICES.contains(&settings.provider.as_str()) {
+            settings.provider = SERVICES[0].into();
+            settings.only_transcription = true;
+        }
+        settings.validate().ok()?;
         if settings.device_choice_version < DEVICE_CHOICE_VERSION {
             // Older versions stored whichever device was the default on first launch, without
             // the user choosing it. That frozen device is why sound stopped following headphones.
@@ -105,7 +128,7 @@ impl Settings {
         if !(30..=100).contains(&self.window_opacity) {
             return Err("Непрозрачность окна должна быть от 30 до 100%".into());
         }
-        if !["chatgpt", "antigravity", "claude"].contains(&self.provider.as_str()) {
+        if !SERVICES.contains(&self.provider.as_str()) {
             return Err("Неизвестный сервис".into());
         }
         for path in [&self.python_path, &self.antigravity_path, &self.claude_path, #[cfg(windows)] &self.cuda_lib_path] {
@@ -131,8 +154,20 @@ pub struct UiModel { pub id: String, pub name: String, pub context_window: Optio
 pub struct ProviderState {
     pub connected: bool, pub loading: bool, pub models: Vec<UiModel>,
     pub selected_model: Option<String>, pub status: String, pub budget_confirmed: bool,
-    pub auth_pending: bool, pub catalog_source: Option<String>,
+    pub auth_pending: bool,
     pub extra_usage: crate::providers::ExtraUsage,
+    pub phase: crate::connection::Phase,
+    /// Claude: a request was already paid for beyond the subscription, though Claude Code calls the paid use off.
+    pub overage_seen: bool,
+    /// What the client has to say about the login: `status` carries it to the window.
+    #[serde(skip)]
+    pub note: Option<String>,
+    /// ChatGPT: OpenAI knows the app, so the next sign-in is for the account of the first one.
+    pub registered: bool,
+    /// ChatGPT: the name of the app in the settings of the account.
+    pub app_name: Option<String>,
+    /// ChatGPT: whose login it is. Only while signed in.
+    pub account: Option<crate::providers::Account>,
 }
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct ProviderStates { pub chatgpt: ProviderState, pub antigravity: ProviderState, pub claude: ProviderState }
@@ -262,6 +297,8 @@ pub struct AppState {
     pub system_output_status: Option<String>,
     pub menu_request_id: u64, pub hotkey_error: Option<String>,
     pub trash_rooms: Vec<crate::rooms::RoomTrashInfo>, pub deletion_notice: Option<String>,
+    /// What a refusal for the limit of ChatGPT says: next to these words the window puts the link to the limits.
+    pub limit_text: &'static str,
     /// The header of the open room: its speech language, whether it translates, and how translation goes.
     pub room_language: SpeechLanguage, pub room_translate: bool,
     pub translation: crate::translation::TranslationView,
@@ -292,6 +329,7 @@ impl AppState {
             microphone_status: None, system_output_status: None,
             menu_request_id: 0, hotkey_error: None,
             trash_rooms: vec![], deletion_notice: None,
+            limit_text: crate::providers::CHATGPT_LIMIT,
             room_language: SpeechLanguage::default(), room_translate: false,
             translation: crate::translation::TranslationView::default(),
             room_prep: RoomPrep::default(),
@@ -453,6 +491,19 @@ impl Conversation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_window_gets_the_fields_of_a_card_under_the_names_it_reads() {
+        let account = Some(crate::providers::Account("person@example.invalid".into()));
+        let card = ProviderState { registered: true, app_name: Some("While We Talk".into()), note: Some("Вход".into()), account, ..Default::default() };
+        let sent = serde_json::to_value(card).unwrap();
+        assert_eq!(sent["account"], "person@example.invalid");
+        for field in ["connected", "loading", "models", "selectedModel", "status", "budgetConfirmed", "authPending", "extraUsage", "phase", "overageSeen", "registered", "appName"] {
+            assert!(sent.get(field).is_some(), "{field}");
+        }
+        assert_eq!((sent["registered"].as_bool(), sent["appName"].as_str(), sent.get("note")), (Some(true), Some("While We Talk"), None));
+        let state = serde_json::to_value(AppState::new(Settings::defaults(Path::new("C:/test")))).unwrap();
+        assert_eq!(state["limitText"], crate::providers::CHATGPT_LIMIT);
+    }
     use std::time::Duration;
     #[test]
     fn only_an_answer_lets_listening_start_while_the_app_is_busy() {
@@ -582,6 +633,53 @@ mod tests {
     fn settings_reject_unknown_provider() {
         let mut s = Settings::defaults(Path::new("C:/test"));
         assert!(s.validate().is_ok()); s.provider = "unknown".into(); assert!(s.validate().is_err());
+    }
+    #[test]
+    fn a_new_person_starts_with_transcription_only() {
+        for saved in [None, Some(&b"not json"[..])] {
+            let settings = Settings::at_start(saved, Path::new("C:/test"), true);
+            assert!(settings.only_transcription && settings.validate().is_ok(), "{saved:?}");
+        }
+    }
+    #[test]
+    fn the_choice_of_an_earlier_version_stays() {
+        // ChatGPT without a registration: nobody could sign in before, so no model was in use here.
+        for (provider, registered, nobody) in [("claude", false, false), ("antigravity", false, false), ("chatgpt", true, false), ("chatgpt", false, true)] {
+            let mut file = serde_json::to_value(Settings::defaults(Path::new("C:/test"))).unwrap();
+            file.as_object_mut().unwrap().remove("onlyTranscription");
+            file["provider"] = provider.into();
+            file["claudeModel"] = "sonnet".into();
+            let settings = Settings::at_start(Some(file.to_string().as_bytes()), Path::new("C:/test"), registered);
+            assert_eq!((settings.provider.as_str(), settings.only_transcription, settings.claude_model.as_deref()), (provider, nobody, Some("sonnet")), "{provider}");
+        }
+    }
+    #[test]
+    fn a_choice_of_chatgpt_outlives_its_registration() {
+        // OpenAI refused the registration: the app waits for a new sign-in, as before the restart.
+        let file = serde_json::to_vec(&Settings::defaults(Path::new("C:/test"))).unwrap();
+        let settings = Settings::at_start(Some(&file), Path::new("C:/test"), false);
+        assert_eq!((settings.provider.as_str(), settings.only_transcription), ("chatgpt", false));
+    }
+    #[test]
+    fn an_unknown_service_keeps_the_other_settings() {
+        let mut file = serde_json::to_value(Settings::defaults(Path::new("C:/test"))).unwrap();
+        file["provider"] = "own-model".into();
+        file["whisperHint"] = "Омск".into();
+        let settings = Settings::at_start(Some(file.to_string().as_bytes()), Path::new("C:/test"), true);
+        assert_eq!((settings.only_transcription, settings.whisper_hint.as_str()), (true, "Омск"));
+        assert!(settings.validate().is_ok(), "в файл уходит известный сервис");
+    }
+    #[test]
+    fn version_0_9_0_reads_the_new_file() {
+        let mut settings = Settings::defaults(Path::new("C:/test"));
+        settings.provider = "claude".into();
+        settings.only_transcription = true;
+        let file = serde_json::to_value(&settings).unwrap();
+        // It requires these fields and one of its three services.
+        for field in ["micEnabled", "systemEnabled", "micDeviceId", "systemDeviceId", "antigravityPath", "pythonPath", "cudaLibPath"] {
+            assert!(file.get(field).is_some(), "{field}");
+        }
+        assert_eq!(file["provider"], "claude", "при «Никто» в файле остаётся последний сервис");
     }
     #[test]
     fn legacy_settings_receive_visible_protected_window_defaults() {

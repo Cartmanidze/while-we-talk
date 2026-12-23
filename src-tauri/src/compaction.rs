@@ -1,14 +1,14 @@
 //! Background compression of a long conversation while listening runs. Only decisions live here:
 //! lib.rs sends the parts to a service, and the room session saves the memory into the room.
 
+use crate::connection::PAUSES;
 use crate::context::{entry_cost, fixed_len, history_len, memory_budget, MemoryCheckpoint, KEEP_LAST};
 use crate::core::{RoomPrep, TranscriptEntry};
-use crate::providers::ProviderId;
+use crate::providers::{Failure, FailureKind, ProviderId};
 use crate::screenshot::{BUDGET_PER_PICTURE, MAX_PER_REQUEST};
-use crate::translation::{is_transient, RETRY_DELAY};
 use std::collections::HashMap;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
-use std::time::Duration;
+use std::time::Instant;
 
 /// With less free space than this no compression starts in the background: the button compresses.
 pub const MIN_FREE: usize = 4096;
@@ -67,16 +67,24 @@ struct Running {
     expected: MemoryCheckpoint,
 }
 
+/// The parts that a silent service failed in a row. The connection has pauses of its own, but a translation that works
+/// ends them, and a part that cannot end in time would go again for the whole call: each try spends the limit.
+struct Failures {
+    provider: ProviderId,
+    count: usize,
+    /// The next part may go from then on.
+    until: Instant,
+}
+
 /// Whether a background compression may start, and what its results may change. One job at a time.
 #[derive(Default)]
 pub struct Compactor {
     /// Listening is on: only then does the subscription go to compressions nobody asked for.
     listening: bool,
     running: Option<Running>,
-    /// Why background compression stopped, until listening starts again.
+    failures: Option<Failures>,
+    /// Why background compression stopped, until listening starts again or the button saves a memory.
     stopped: Option<String>,
-    /// A network failure was already retried; a success allows the next one.
-    retried: bool,
     /// The button compresses itself: no job begins meanwhile.
     button: bool,
     /// Changes of connection that hold each service.
@@ -93,17 +101,20 @@ impl Compactor {
             running.cancel.store(true, Ordering::Release);
         }
         self.generation += 1;
-        self.stopped = None;
-        self.retried = false;
+        self.start_anew();
     }
     /// Listening started or stopped. A start lifts a stop; a stop lets the running request finish and save,
     /// and the job sends no more parts.
     pub fn set_listening(&mut self, listening: bool) {
         self.listening = listening;
         if listening {
-            self.stopped = None;
-            self.retried = false;
+            self.start_anew();
         }
+    }
+    /// Forgets the failures and lifts a stop. A saved memory, of a job or of the button, does it too: compressions work.
+    pub fn start_anew(&mut self) {
+        self.failures = None;
+        self.stopped = None;
     }
     /// Listening runs: background compression may spend the subscription.
     pub fn listening(&self) -> bool {
@@ -117,6 +128,9 @@ impl Compactor {
     pub fn next_job(&mut self, room_id: &str, provider: ProviderId, entries: &[TranscriptEntry], memory: MemoryCheckpoint,
         prep: &RoomPrep, budget: usize) -> Option<Job> {
         if !self.listening || self.running.is_some() || self.stopped.is_some() || self.button || self.paused.contains_key(&provider) {
+            return None;
+        }
+        if self.failures.as_ref().is_some_and(|failures| failures.provider == provider && Instant::now() < failures.until) {
             return None;
         }
         let target = target(entries, &memory, prep, budget)?;
@@ -143,32 +157,22 @@ impl Compactor {
             }
         }
     }
-    /// The end of `job`. Returns the pause before the one retry after a network failure.
-    pub fn finish(&mut self, job: &Job, result: Result<(), String>) -> Option<Duration> {
-        if self.running.as_ref().map(|running| running.serial) != Some(job.serial) {
-            return None;
-        }
+    /// The end of `job`. A refusal stops background compression. After a silence of the service it goes again, with the
+    /// pauses of the connection, and one more silence after the last of them stops it. A job cancelled for a room,
+    /// a connection or an answer goes again later.
+    pub fn finish(&mut self, job: &Job, result: Result<(), Failure>, now: Instant) {
         // The job leaves even from an older generation: otherwise no new one would ever start.
-        let running = self.running.take()?;
-        if running.generation != self.generation {
-            return None;
+        let Some(running) = self.running.take_if(|running| running.serial == job.serial) else { return };
+        if running.generation != self.generation || job.cancel.load(Ordering::Acquire) {
+            return;
         }
-        match result {
-            Ok(()) => {
-                self.retried = false;
-                None
-            }
-            // Cancelled for a room, a connection or an answer: no refusal, it goes again later.
-            Err(_) if job.cancel.load(Ordering::Acquire) => None,
-            Err(error) if is_transient(&error) && !self.retried => {
-                self.retried = true;
-                Some(RETRY_DELAY)
-            }
-            Err(error) => {
-                self.stopped = Some(format!("Сжатие заранее остановлено: {error}"));
-                self.retried = false;
-                None
-            }
+        let Err(failure) = result else { return };
+        let count = self.failures.as_ref().filter(|failures| failures.provider == job.provider).map_or(0, |failures| failures.count);
+        match (failure.kind, PAUSES.get(count)) {
+            (FailureKind::Unavailable, Some(pause)) => self.failures = Some(Failures { provider: job.provider, count: count + 1, until: now + *pause }),
+            (FailureKind::Unavailable | FailureKind::Refused, _) => self.stopped = Some(format!("Сжатие заранее остановлено: {failure}")),
+            // A lost login and the like: no request goes until the connection works again.
+            _ => {}
         }
     }
     /// An answer takes `provider`: its running job is cancelled. So an answer on Antigravity takes the service.
@@ -289,6 +293,10 @@ mod tests {
         compactor.next_job(ROOM, provider, entries, none(), &RoomPrep::default(), BUDGET)
     }
     fn memory(text: &str, through: usize) -> MemoryCheckpoint { MemoryCheckpoint { memory: text.into(), through } }
+    fn silent() -> Failure { Failure::unavailable("Claude Code не завершил ответ за 120 секунд") }
+    fn pause_over(compactor: &mut Compactor) {
+        if let Some(failures) = &mut compactor.failures { failures.until = Instant::now(); }
+    }
 
     #[test]
     fn a_compression_needs_listening_and_runs_one_at_a_time() {
@@ -298,7 +306,7 @@ mod tests {
         assert_eq!(first.target, target(&entries, &none(), &RoomPrep::default(), BUDGET).unwrap());
         assert_eq!(compactor.view().as_deref(), Some("Сжимаю начало разговора заранее…"));
         assert!(job(&mut compactor, &entries, ProviderId::Claude).is_none(), "второе сжатие не начинается");
-        assert_eq!(compactor.finish(&first, Ok(())), None);
+        compactor.finish(&first, Ok(()), Instant::now());
         assert_eq!(compactor.view(), None);
         compactor.set_button(true);
         assert!(job(&mut compactor, &entries, ProviderId::Claude).is_none(), "кнопка сжимает сама");
@@ -309,7 +317,7 @@ mod tests {
     fn a_refusal_stops_the_compression_until_listening_starts_again() {
         let (mut compactor, entries) = listening();
         let running = job(&mut compactor, &entries, ProviderId::Claude).unwrap();
-        assert_eq!(compactor.finish(&running, Err("Достигнут лимит подписки".into())), None);
+        compactor.finish(&running, Err(Failure::refused("Достигнут лимит подписки")), Instant::now());
         let stopped = Some("Сжатие заранее остановлено: Достигнут лимит подписки".to_string());
         assert_eq!(compactor.view(), stopped);
         assert!(job(&mut compactor, &entries, ProviderId::Claude).is_none());
@@ -320,13 +328,59 @@ mod tests {
         assert!(job(&mut compactor, &entries, ProviderId::Claude).is_some());
     }
     #[test]
-    fn a_network_failure_is_retried_once() {
+    fn a_part_that_fails_every_time_takes_its_own_pauses_and_then_stops_the_compression() {
         let (mut compactor, entries) = listening();
+        for pause in PAUSES {
+            let (running, now) = (job(&mut compactor, &entries, ProviderId::Claude).expect("сжатие пробует снова"), Instant::now());
+            compactor.finish(&running, Err(silent()), now);
+            assert_eq!(compactor.view(), None);
+            assert_eq!(compactor.failures.as_ref().unwrap().until, now + pause);
+            assert!(job(&mut compactor, &entries, ProviderId::Claude).is_none(), "перевод уже идёт, а у сжатия своя пауза");
+            pause_over(&mut compactor);
+        }
+        let running = job(&mut compactor, &entries, ProviderId::Claude).unwrap();
+        compactor.finish(&running, Err(silent()), Instant::now());
+        assert_eq!(compactor.view().as_deref(), Some("Сжатие заранее остановлено: Claude Code не завершил ответ за 120 секунд"));
+        pause_over(&mut compactor);
+        assert!(job(&mut compactor, &entries, ProviderId::Claude).is_none());
+        compactor.set_listening(true);
+        let (running, now) = (job(&mut compactor, &entries, ProviderId::Claude).expect("начало расшифровки снимает остановку"), Instant::now());
+        compactor.finish(&running, Err(silent()), now);
+        assert_eq!((compactor.view(), compactor.failures.as_ref().unwrap().until), (None, now + PAUSES[0]));
+        compactor.reset();
+        assert!(job(&mut compactor, &entries, ProviderId::Claude).is_some(), "другая комната паузу не ждёт");
+    }
+    #[test]
+    fn a_part_that_works_and_another_service_start_the_pauses_anew() {
+        let (mut compactor, entries) = listening();
+        let fails = |compactor: &mut Compactor, provider| {
+            let (running, now) = (job(compactor, &entries, provider).unwrap(), Instant::now());
+            compactor.finish(&running, Err(silent()), now);
+            let pause = compactor.failures.as_ref().unwrap().until - now;
+            pause_over(compactor);
+            pause
+        };
+        assert_eq!([fails(&mut compactor, ProviderId::Claude), fails(&mut compactor, ProviderId::Claude)], PAUSES[..2]);
+        assert_eq!(fails(&mut compactor, ProviderId::Chatgpt), PAUSES[0], "у другого сервиса свой счёт");
+        fails(&mut compactor, ProviderId::Chatgpt);
+        compactor.start_anew();
+        assert_eq!(fails(&mut compactor, ProviderId::Chatgpt), PAUSES[0]);
+        // The pause of one service does not hold another.
         let running = job(&mut compactor, &entries, ProviderId::Chatgpt).unwrap();
-        assert_eq!(compactor.finish(&running, Err("Не удалось соединиться с ChatGPT".into())), Some(RETRY_DELAY));
-        let again = job(&mut compactor, &entries, ProviderId::Chatgpt).unwrap();
-        assert_eq!(compactor.finish(&again, Err("Не удалось соединиться с ChatGPT".into())), None);
-        assert!(compactor.view().unwrap().starts_with("Сжатие заранее остановлено"));
+        compactor.finish(&running, Err(silent()), Instant::now());
+        assert!(job(&mut compactor, &entries, ProviderId::Chatgpt).is_none());
+        assert!(job(&mut compactor, &entries, ProviderId::Claude).is_some());
+    }
+    #[test]
+    fn a_silent_service_does_not_stop_the_compression() {
+        let (mut compactor, entries) = listening();
+        for failure in [Failure::unavailable("Не удалось соединиться с ChatGPT"), Failure::signed_out("Вход истёк")] {
+            let running = job(&mut compactor, &entries, ProviderId::Chatgpt).expect("сжатие начинается снова");
+            compactor.finish(&running, Err(failure), Instant::now());
+            assert_eq!(compactor.view(), None);
+            pause_over(&mut compactor);
+        }
+        assert!(job(&mut compactor, &entries, ProviderId::Chatgpt).is_some());
     }
     #[test]
     fn a_cancelled_compression_is_no_refusal() {
@@ -336,7 +390,8 @@ mod tests {
         assert!(!running.cancel.load(Ordering::Acquire), "отмена у другого сервиса его не трогает");
         compactor.cancel(ProviderId::Antigravity);
         assert!(running.cancel.load(Ordering::Acquire));
-        assert_eq!(compactor.finish(&running, Err("Запрос отменён".into())), None);
+        // A program that is stopped half way may call it a refusal.
+        compactor.finish(&running, Err(Failure::refused("Antigravity не завершил ответ")), Instant::now());
         assert_eq!(compactor.view(), None);
         assert!(job(&mut compactor, &entries, ProviderId::Antigravity).is_some(), "сжатие продолжится позже");
     }
@@ -346,7 +401,7 @@ mod tests {
         let running = job(&mut compactor, &entries, ProviderId::Claude).unwrap();
         compactor.pause(ProviderId::Claude);
         assert!(running.cancel.load(Ordering::Acquire));
-        assert_eq!(compactor.finish(&running, Err("Запрос отменён".into())), None);
+        compactor.finish(&running, Err(Failure::cancelled()), Instant::now());
         assert!(job(&mut compactor, &entries, ProviderId::Claude).is_none(), "пока меняется подключение, сжатие не начинается");
         compactor.unpause(ProviderId::Claude);
         assert!(job(&mut compactor, &entries, ProviderId::Claude).is_some());
@@ -359,7 +414,7 @@ mod tests {
         assert!(compactor.may_save(&running, ROOM, &memory("Память 1", 50), &memory("Память 2", 90)), "следующая часть ложится поверх своей");
         assert!(!compactor.may_save(&running, ROOM, &memory("Память кнопки", 120), &memory("Память 3", 130)), "более новую память не затирает");
         assert!(running.cancel.load(Ordering::Acquire), "отказ останавливает и запросы");
-        compactor.finish(&running, Err("Запрос отменён".into()));
+        compactor.finish(&running, Err(Failure::cancelled()), Instant::now());
         let running = job(&mut compactor, &entries, ProviderId::Claude).unwrap();
         assert!(!compactor.may_save(&running, OTHER, &none(), &memory("Память 1", 50)), "в другую комнату не попадает");
     }
@@ -370,7 +425,7 @@ mod tests {
         compactor.set_listening(false);
         assert!(!running.cancel.load(Ordering::Acquire), "идущий запрос дорабатывает");
         assert!(compactor.may_save(&running, ROOM, &none(), &memory("Память 1", 50)));
-        assert_eq!(compactor.finish(&running, Ok(())), None);
+        compactor.finish(&running, Ok(()), Instant::now());
         assert!(job(&mut compactor, &entries, ProviderId::Claude).is_none(), "новые запросы не начинаются");
         compactor.set_listening(true);
         let running = job(&mut compactor, &entries, ProviderId::Claude).unwrap();
@@ -378,7 +433,7 @@ mod tests {
         assert!(running.cancel.load(Ordering::Acquire));
         assert!(!compactor.may_save(&running, ROOM, &none(), &memory("Память 1", 50)));
         assert!(job(&mut compactor, &entries, ProviderId::Claude).is_none(), "старый запрос ещё идёт");
-        assert_eq!(compactor.finish(&running, Ok(())), None);
+        compactor.finish(&running, Ok(()), Instant::now());
         assert_eq!(compactor.view(), None);
         assert!(job(&mut compactor, &entries, ProviderId::Claude).is_some(), "конец старого задания освобождает место новому");
     }

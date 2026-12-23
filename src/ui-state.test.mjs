@@ -7,17 +7,24 @@ function state() {
     devices: { microphones: [{ id: 'mic' }], system: [] },
     transcript: [{ source: 'user', text: 'Вопрос' }],
     answer: { text: '' },
-    providers: { chatgpt: { connected: true, budgetConfirmed: true, selectedModel: 'gpt', models: [{ id: 'gpt' }], loading: false }, antigravity: { connected: false, selectedModel: 'gemini', models: [{ id: 'gemini' }], loading: false } },
+    providers: { chatgpt: { phase: 'working', connected: true }, antigravity: { phase: 'checking', connected: false } },
   };
 }
-test('subscription answer needs confirmed budget and an actual catalog selection', () => {
+test('an answer and a summary wait for the person where the service does', () => {
   const s = state();
-  assert.equal(ui.canRequestAnswer(s), true);
-  s.providers.chatgpt.budgetConfirmed = false;
-  assert.equal(ui.canRequestAnswer(s), false);
-  s.providers.chatgpt.budgetConfirmed = true;
-  s.providers.chatgpt.selectedModel = 'removed';
-  assert.equal(ui.canRequestAnswer(s), false);
+  for (const phase of ['limits', 'extraUsage', 'model', 'auth', 'signedOut', 'missing', 'unsuitable']) {
+    s.providers.chatgpt.phase = phase;
+    assert.equal(ui.canRequestAnswer(s), false, phase);
+    assert.equal(ui.canSummarizeRoom(s), false, phase);
+  }
+});
+test('an answer may be asked of a service that is still checked or silent: the app tries it at once', () => {
+  const s = state();
+  for (const phase of ['working', 'checking', 'unavailable']) {
+    s.providers.chatgpt.phase = phase;
+    assert.equal(ui.canRequestAnswer(s), true, phase);
+    assert.equal(ui.canSummarizeRoom(s), true, phase);
+  }
 });
 test('listening may start while an answer streams but not during a summary or a change', () => {
   const s = (more) => ({ ...state(), ...more });
@@ -25,16 +32,23 @@ test('listening may start while an answer streams but not during a summary or a 
   assert.equal(ui.canStartListening(s({ busy: true, summaryBusy: true, answer: { text: '', streaming: false } })), false);
   assert.equal(ui.canStartListening(s({ busy: true, answer: { text: '', streaming: false } })), false);
 });
+test('with only transcription nothing is asked of a model, however well it works, and listening goes on', () => {
+  const s = state();
+  s.settings.onlyTranscription = true;
+  for (const ask of ['providerAvailable', 'canRequestAnswer', 'canSummarizeRoom']) assert.equal(ui[ask](s), false, ask);
+  assert.equal(ui.canStartListening(s), true);
+});
 test('listening stays local and does not require a connected model', () => {
   const s = state();
-  s.providers.chatgpt.connected = false;
+  s.providers.chatgpt = { phase: 'signedOut', connected: false };
   assert.equal(ui.canStartListening(s), true);
   s.devices.microphones = [];
   assert.equal(ui.canStartListening(s), false);
 });
-test('Antigravity can make its first explicit request from its catalog', () => {
+test('only the state of the chosen service counts', () => {
   const s = state();
   s.settings.provider = 'antigravity';
+  s.providers.chatgpt.phase = 'signedOut';
   assert.equal(ui.canRequestAnswer(s), true);
   s.busy = true;
   assert.equal(ui.canRequestAnswer(s), false);

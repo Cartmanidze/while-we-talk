@@ -1,5 +1,6 @@
 use crate::blocks::{source_label, Blocks};
 use crate::core::{RoomPrep, TranscriptEntry};
+use crate::providers::Failure;
 use std::future::Future;
 
 /// The preparation is never cut, so a model too small for it gets this instead of an answer.
@@ -44,28 +45,28 @@ pub async fn prepare_with<G, F, C, X>(
     mut generate: G,
     mut commit: C,
     cancelled: X,
-) -> Result<PreparedContext, String>
+) -> Result<PreparedContext, Failure>
 where
     G: FnMut(SummaryChunk) -> F,
-    F: Future<Output = Result<String, String>>,
-    C: FnMut(MemoryCheckpoint) -> Result<(), String>,
+    F: Future<Output = Result<String, Failure>>,
+    C: FnMut(MemoryCheckpoint) -> Result<(), Failure>,
     X: Fn() -> bool,
 {
     let check = || {
         if cancelled() {
-            Err("Запрос отменён".to_string())
+            Err(Failure::cancelled())
         } else {
             Ok(())
         }
     };
     check()?;
-    validate_checkpoint(&entries, &checkpoint.memory, checkpoint.through)?;
+    validate_checkpoint(&entries, &checkpoint.memory, checkpoint.through).map_err(Failure::refused)?;
     if entries.is_empty() {
-        return Err("В комнате пока нет сообщений".into());
+        return Err(Failure::refused("В комнате пока нет сообщений"));
     }
     let memory_limit = memory_budget(budget);
     if memory_limit == 0 {
-        return Err("Бюджет выбранной модели слишком мал".into());
+        return Err(Failure::refused("Бюджет выбранной модели слишком мал"));
     }
     if let Some(prompt) = ready_prompt(&entries, &checkpoint, budget, summary, prep) {
         return Ok(PreparedContext {
@@ -79,7 +80,7 @@ where
         let task = if summary { SUMMARY_TASK } else { ANSWER_TASK };
         let fixed = prompt_head(task, prep, !summary, "", entries.len()).len();
         if fixed.saturating_add(memory_limit).saturating_add(HISTORY_END.len()) > budget {
-            return Err(PREP_TOO_LARGE.into());
+            return Err(Failure::refused(PREP_TOO_LARGE));
         }
     }
     let mut memory = checkpoint.memory;
@@ -122,7 +123,7 @@ where
             });
         }
         if through >= entries.len() {
-            return Err("Не удалось уместить память и задачу в окно выбранной модели".into());
+            return Err(Failure::refused("Не удалось уместить память и задачу в окно выбранной модели"));
         }
         target = (through + 1).min(entries.len());
     }
@@ -140,16 +141,16 @@ pub async fn compress_with<G, F, C, X>(
     mut generate: G,
     mut commit: C,
     cancelled: X,
-) -> Result<MemoryCheckpoint, String>
+) -> Result<MemoryCheckpoint, Failure>
 where
     G: FnMut(SummaryChunk) -> F,
-    F: Future<Output = Result<String, String>>,
-    C: FnMut(MemoryCheckpoint) -> Result<(), String>,
+    F: Future<Output = Result<String, Failure>>,
+    C: FnMut(MemoryCheckpoint) -> Result<(), Failure>,
     X: Fn() -> bool,
 {
     let check = || {
         if cancelled() {
-            Err("Запрос отменён".to_string())
+            Err(Failure::cancelled())
         } else {
             Ok(())
         }
@@ -163,13 +164,13 @@ where
     if target <= checkpoint.through {
         return Ok(checkpoint);
     }
-    let mut plan = ContextPlan::new(entries, checkpoint.memory, checkpoint.through, target, budget, memory_limit)?;
-    while let Some(chunk) = plan.next_chunk()? {
+    let mut plan = ContextPlan::new(entries, checkpoint.memory, checkpoint.through, target, budget, memory_limit).map_err(Failure::refused)?;
+    while let Some(chunk) = plan.next_chunk().map_err(Failure::refused)? {
         check()?;
         let id = chunk.id;
         let result = generate(chunk).await?;
         check()?;
-        if let Some(checkpoint) = plan.accept_summary(id, &result)? {
+        if let Some(checkpoint) = plan.accept_summary(id, &result).map_err(Failure::refused)? {
             check()?;
             commit(checkpoint)?;
         }
@@ -1119,7 +1120,7 @@ mod stress_tests {
             || cancelled.get(),
         )
         .await;
-        assert!(result.unwrap_err().contains("отменён"));
+        assert_eq!(result.unwrap_err(), Failure::cancelled());
         assert_eq!(partial_calls.get(), 2);
         let checkpoint = saved.borrow().clone();
         assert_eq!(checkpoint.through, 80);
@@ -1176,7 +1177,7 @@ mod stress_tests {
             |chunk| {
                 calls.set(calls.get() + 1);
                 ready(if calls.get() == 3 {
-                    Err("provider failed".into())
+                    Err(Failure::unavailable("provider failed"))
                 } else {
                     Ok(receipt_summary(&chunk))
                 })
@@ -1189,7 +1190,7 @@ mod stress_tests {
             || false,
         )
         .await;
-        assert_eq!(result.unwrap_err(), "provider failed");
+        assert_eq!(result.unwrap_err(), Failure::unavailable("provider failed"));
         assert_eq!(calls.get(), 3);
         let prior = saved.borrow().clone();
         assert!(prior.through > 0);
@@ -1200,11 +1201,11 @@ mod stress_tests {
             false,
             &RoomPrep::default(),
             |chunk| ready(Ok(receipt_summary(&chunk))),
-            |_| Err("disk failed".into()),
+            |_| Err(Failure::refused("disk failed")),
             || false,
         )
         .await;
-        assert_eq!(result.unwrap_err(), "disk failed");
+        assert_eq!(result.unwrap_err(), Failure::refused("disk failed"));
         assert_eq!(*saved.borrow(), prior);
         let result = prepare_with(
             entries.clone(),
@@ -1300,7 +1301,7 @@ mod stress_tests {
             || cancelled.get(),
         )
         .await;
-        assert!(result.unwrap_err().contains("отменён"));
+        assert_eq!(result.unwrap_err(), Failure::cancelled());
         assert_eq!(calls.get(), 1);
         assert!(saved.borrow().through > 0);
         assert_checkpoint(&saved.borrow(), &expected);
@@ -1331,7 +1332,7 @@ mod stress_tests {
             || false,
         )
         .await;
-        assert!(result.unwrap_err().contains("превысила"));
+        assert!(result.unwrap_err().text.contains("превысила"));
         assert_eq!(calls.get(), 1);
         assert!(!committed.get());
     }
@@ -1384,7 +1385,7 @@ mod stress_tests {
         let calls = Cell::new(0);
         let refused = prepare_with(long, MemoryCheckpoint { memory: String::new(), through: 0 }, budget, false, &prep,
             |chunk| { calls.set(calls.get() + 1); ready(Ok(receipt_summary(&chunk))) }, |_| Ok(()), || false).await;
-        assert_eq!(refused.unwrap_err(), PREP_TOO_LARGE);
+        assert_eq!(refused.unwrap_err(), Failure::refused(PREP_TOO_LARGE));
         assert_eq!(calls.get(), 0);
         let short = prepare_with(vec![entry(0, "Вопрос".into())], MemoryCheckpoint { memory: String::new(), through: 0 }, budget, false, &prep,
             |chunk| ready(Ok(receipt_summary(&chunk))), |_| Ok(()), || false).await.unwrap();

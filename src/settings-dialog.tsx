@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { Icon } from './icons';
+import { ErrorBanner } from './error-banner';
 import type { Settings } from './types';
 
 const whisperModels = ['auto', 'large-v3-turbo', 'large-v3', 'medium', 'small'];
 
-export function SettingsDialog({ linux, open, settings, audioStatus, locked, lockedReason, saving, error, onDismissError, onClose, onSave }: {
+export function SettingsDialog({ linux, open, settings, audioStatus, locked, lockedReason, saving, error, limits, onDismissError, onClose, onSave }: {
   linux?: boolean; open: boolean; settings: Settings; audioStatus?: string; locked: boolean; lockedReason: string; saving: boolean;
-  error: string | null; onDismissError: () => void; onClose: () => void; onSave: (settings: Settings) => Promise<boolean>;
+  error: string | null; limits: (() => void) | null; onDismissError: () => void; onClose: () => void; onSave: (settings: Settings) => Promise<boolean>;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const [draft, setDraft] = useState(settings);
@@ -20,10 +21,10 @@ export function SettingsDialog({ linux, open, settings, audioStatus, locked, loc
   return <dialog ref={dialog} className="settings-dialog" onCancel={onClose} onClose={() => { if (!dialog.current?.open) onClose(); }} aria-labelledby="settings-title">
     <div className="dialog-heading"><h2 id="settings-title">Программы и распознавание</h2><button className="icon-button" type="button" aria-label="Закрыть настройки" onClick={onClose}><Icon name="close" /></button></div>
     <p className="dialog-intro">Если программа переехала, укажи её новое расположение. Ниже — модель распознавания и слова, которые она должна знать.</p>
-    {error && <div className="error-banner" role="alert"><span>{error}</span><button className="icon-button" type="button" aria-label="Закрыть сообщение об ошибке" onClick={onDismissError}><Icon name="close" size={16} /></button></div>}
+    <ErrorBanner error={error} limits={limits} onDismiss={onDismissError} />
     <label className="input-label" htmlFor="antigravity-path">Программа Antigravity</label>
     <input id="antigravity-path" className="path-input" value={draft.antigravityPath} disabled={locked || saving} onChange={event => setDraft({ ...draft, antigravityPath: event.target.value })} placeholder={linux ? 'Путь к agy' : 'Путь к agy.exe'} spellCheck={false} />
-    <p className="field-note">While We Talk использует аккаунт, в который ты вошёл в Antigravity.</p>
+    <p className="field-note">While We Talk использует аккаунт, с которым выполнен вход в Antigravity.</p>
     {settings.claudePath !== undefined && <><label className="input-label" htmlFor="claude-path">Программа Claude Code</label><input id="claude-path" className="path-input" value={draft.claudePath ?? ''} disabled={locked || saving} onChange={event => setDraft({ ...draft, claudePath: event.target.value })} placeholder={linux ? 'Путь к claude' : 'Путь к claude.exe'} spellCheck={false} /><p className="field-note">Для входа понадобится личная подписка Claude.</p></>}
     {recognition && <details className="advanced-settings"><summary>Распознавание речи</summary>
       {settings.whisperModel !== undefined && <>

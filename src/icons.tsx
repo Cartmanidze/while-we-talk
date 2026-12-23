@@ -1,7 +1,8 @@
 import type { CSSProperties } from 'react';
 
-export type IconName = 'mic' | 'speaker' | 'play' | 'stop' | 'spark' | 'settings' | 'refresh' | 'close' | 'copy' | 'check' | 'arrow' | 'shield' | 'trash' | 'chevron' | 'search' | 'plus' | 'pin' | 'edit' | 'folder' | 'file' | 'wave' | 'sidebar' | 'image' | 'keyboard';
+export type IconName = 'message' | 'mic' | 'speaker' | 'play' | 'stop' | 'spark' | 'settings' | 'refresh' | 'close' | 'copy' | 'check' | 'arrow' | 'shield' | 'trash' | 'chevron' | 'search' | 'plus' | 'pin' | 'edit' | 'folder' | 'file' | 'wave' | 'sidebar' | 'image' | 'keyboard';
 const paths: Record<IconName, string> = {
+  message: 'M4 5h16v11H9l-5 4V5ZM8 10.5h.01M12 10.5h.01M16 10.5h.01',
   keyboard: 'M3 6h18v12H3zM7 10h.01M11 10h.01M15 10h.01M18 10h.01M7 14h10',
   image: 'M4 5h16v14H4zM4 16l4.5-4.5 3.5 3.5 3-3 5 5M15.5 9.5h.01',
   sidebar: 'M3 5h18v14H3zM9 5v14',

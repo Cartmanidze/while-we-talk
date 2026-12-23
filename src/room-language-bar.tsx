@@ -1,13 +1,17 @@
 import { Icon } from './icons';
 import { speechLanguages, translationLabel } from './room-helpers';
-import type { RunCommand, SpeechLanguage, TranslationState } from './types';
+import type { Phase, RunCommand, SpeechLanguage, TranslationState } from './types';
 
 /**
  * The line under the room title: the language the room is spoken in, whether its speech is
  * translated, and how translation goes. Listening, an answer and a summary leave it open.
  */
-export function RoomLanguageBar({ roomId, language, translate, translation, locked, pending, run }: {
+export function RoomLanguageBar({ roomId, language, translate, translation, nobody, servicePhase, limits, locked, pending, run }: {
   roomId: string; language: SpeechLanguage; translate: boolean; translation: TranslationState;
+  /** Only transcription is chosen. The room keeps its setting, and translation waits for a model. */
+  nobody: boolean; servicePhase: Phase;
+  /** The limit of ChatGPT stopped translation: opens its limits. null: something else did, or nothing. */
+  limits: (() => void) | null;
   locked: boolean; pending: Set<string>; run: RunCommand;
 }) {
   return <div className="room-language-bar" role="group" aria-label="Язык и перевод комнаты">
@@ -18,22 +22,27 @@ export function RoomLanguageBar({ roomId, language, translate, translation, lock
         {speechLanguages.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
       </select><Icon name="chevron" size={13} /></div>
     </div>
-    <label className="translate-choice"><input type="checkbox" checked={translate} disabled={locked || pending.has('set_room_translation')}
-      onChange={event => void run('set_room_translation', { roomId, translate: event.target.checked })} /><span>{translationLabel(language)}</span></label>
-    {translate && <TranslationStatus roomId={roomId} translation={translation} locked={locked} pending={pending} run={run} />}
+    <label className={nobody ? 'translate-choice waiting' : 'translate-choice'}><input type="checkbox" checked={translate} disabled={nobody || locked || pending.has('set_room_translation')}
+      onChange={event => void run('set_room_translation', { roomId, translate: event.target.checked })} /><span>{nobody ? 'Перевод: нужна модель' : translationLabel(language)}</span></label>
+    {translate && !nobody && <TranslationStatus roomId={roomId} translation={translation} servicePhase={servicePhase} limits={limits} locked={locked} pending={pending} run={run} />}
   </div>;
 }
 
-function TranslationStatus({ roomId, translation, locked, pending, run }: {
-  roomId: string; translation: TranslationState; locked: boolean; pending: Set<string>; run: RunCommand;
+function TranslationStatus({ roomId, translation, servicePhase, limits, locked, pending, run }: {
+  roomId: string; translation: TranslationState; servicePhase: Phase; limits: (() => void) | null; locked: boolean; pending: Set<string>; run: RunCommand;
 }) {
-  const { working, stopped, missed, missedRunning } = translation;
-  if (!working && !stopped && !missed) return null;
+  const { working, stopped, waiting, missed, missedRunning } = translation;
+  // A wait for the service is told first: until it ends, «Продолжить» after a refusal would change nothing.
+  const reason = waiting ?? stopped;
+  // A silent service may be tried at once; where a sign-in or a model is missing, a new try would change nothing.
+  const canTry = waiting === null || servicePhase === 'unavailable';
+  if (!working && !reason && !missed) return null;
   return <div className="translation-status">
-    {working && <span className="translation-working"><span className="status-dot online" />Перевожу…</span>}
-    {stopped && <span className="translation-stopped"><span role="status">{stopped}</span>
-      <button className="text-button" type="button" disabled={locked || pending.has('continue_translation')} onClick={() => void run('continue_translation', { roomId })}>Продолжить</button></span>}
+    {working && !waiting && <span className="translation-working"><span className="status-dot online" />Перевожу…</span>}
+    {reason && <span className={waiting ? 'translation-stopped waiting' : 'translation-stopped'}><span role="status">{reason}</span>
+      {limits && !waiting && <button className="text-button" type="button" onClick={limits}>Лимиты ChatGPT</button>}
+      {canTry && <button className="text-button" type="button" disabled={locked || pending.has('continue_translation')} onClick={() => void run('continue_translation', { roomId })}>Продолжить</button>}</span>}
     {missed > 0 && <span className="translation-missed"><span>Без перевода: {missed}</span>
-      <button className="text-button" type="button" disabled={locked || missedRunning || pending.has('translate_missed')} onClick={() => void run('translate_missed', { roomId })}>Перевести</button></span>}
+      <button className="text-button" type="button" disabled={locked || missedRunning || !canTry || pending.has('translate_missed')} onClick={() => void run('translate_missed', { roomId })}>Перевести</button></span>}
   </div>;
 }

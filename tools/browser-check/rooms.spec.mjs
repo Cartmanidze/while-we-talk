@@ -148,12 +148,12 @@ test('recognition model and terms are saved from the recognition section', async
   expect([saved.whisperModel, saved.whisperHint]).toEqual(['large-v3-turbo', 'SSR, метатеги, спринт']);
 });
 
-test('connection errors remain visible inside the open settings dialog', async ({ page }) => {
+test('an error remains visible inside the open settings dialog', async ({ page }) => {
   await createRoom(page);
   await page.getByRole('button', { name: 'Настройки', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Настройки', exact: true });
-  await page.evaluate(() => window.__SOBESEDNIK_TEST__.failNext('refresh_models'));
-  await dialog.getByRole('button', { name: 'Обновить модели', exact: true }).click();
+  await page.evaluate(() => window.__SOBESEDNIK_TEST__.failNext('update_settings'));
+  await dialog.getByRole('checkbox', { name: 'Использовать микрофон', exact: true }).press('Space');
   await expect(dialog.getByRole('alert')).toContainText('операция не удалась');
 });
 
@@ -229,9 +229,11 @@ test('collapsed rooms keep search and settings reachable with the keyboard', asy
   await sidebar.getByRole('button', { name: 'Свернуть список комнат' }).press('Enter');
   expect((await sidebar.boundingBox()).width).toBeLessThan(fullWidth / 2);
   await expect(sidebar.getByRole('button', { name: 'Развернуть список комнат' })).toHaveAttribute('aria-expanded', 'false');
-  await sidebar.getByRole('button', { name: 'Настройки' }).click();
-  await expect(page.getByRole('dialog', { name: 'Настройки' })).toBeVisible();
-  await page.keyboard.press('Escape');
+  for (const name of ['Модели', 'Настройки']) {
+    await sidebar.getByRole('button', { name, exact: true }).press('Enter');
+    await expect(page.getByRole('dialog', { name, exact: true })).toBeVisible();
+    await page.keyboard.press('Escape');
+  }
   await sidebar.getByRole('button', { name: 'Открыть поиск по комнатам' }).press('Enter');
   const search = sidebar.getByRole('searchbox');
   await expect(search).toBeFocused();

@@ -77,5 +77,10 @@ export function useAppState() {
     if (!isTauri()) throw new Error('Поиск по истории доступен в приложении While We Talk.');
     return invoke<RoomSearchHit[]>('search_rooms', { query });
   }, []);
-  return { state, run, exportRoom, searchRooms, pending, connected, error: connectionError || state.error, dismissError };
+  /** The services are on the screen, so the app keeps an eye on them even when nobody answers. Not through `run`:
+      it drops a quick repeat, and the app would go on as if they were still shown. */
+  const showServices = useCallback((shown: boolean) => {
+    if (isTauri()) invoke('show_services', { shown }).catch(() => { /* nothing the person asked for */ });
+  }, []);
+  return { state, run, exportRoom, searchRooms, showServices, pending, connected, error: connectionError || state.error, dismissError };
 }

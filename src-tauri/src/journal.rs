@@ -18,16 +18,16 @@ const VALUE_LIMIT: usize = 300;
 const FILE_PREFIX: &str = "while-we-talk-";
 const FILE_SUFFIX: &str = ".log";
 
-/// The part of the app a line belongs to. Written as: приложение, звук, whisper, слушание, комната, ответ, перевод, сжатие, клавиши, сбой.
+/// The part of the app a line belongs to. Written as: приложение, звук, whisper, слушание, комната, ответ, перевод, сжатие, подключение, клавиши, сбой.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Part { App, Sound, Whisper, Listening, Room, Answer, Translation, Compression, Keys, Failure }
+pub enum Part { App, Sound, Whisper, Listening, Room, Answer, Translation, Compression, Connection, Keys, Failure }
 
 impl Part {
     fn name(self) -> &'static str {
         match self {
             Part::App => "приложение", Part::Sound => "звук", Part::Whisper => "whisper", Part::Listening => "слушание",
             Part::Room => "комната", Part::Answer => "ответ", Part::Translation => "перевод", Part::Compression => "сжатие",
-            Part::Keys => "клавиши", Part::Failure => "сбой",
+            Part::Connection => "подключение", Part::Keys => "клавиши", Part::Failure => "сбой",
         }
     }
 }
@@ -231,6 +231,11 @@ mod tests {
         let silent = PhraseLine { early_text: true, shown_after: None, letters: 0, saving: None, ..line };
         assert!(format_line(at("2026-12-16 20:42:09.418 +06:00"), Part::Sound, "фраза", &phrase_details(&silent))
             .ends_with(" проба=да показана=нет знаков=0 сохранение=нет\n"));
+    }
+    #[test]
+    fn connections_have_a_part_of_their_own() {
+        let line = format_line(at("2026-12-23 20:42:09.418 +06:00"), Part::Connection, "проверка", &[("сервис", "claude".into())]);
+        assert_eq!(line, "2026-12-23 20:42:09.418 +06:00 [подключение] проверка сервис=claude\n");
     }
     #[test]
     fn a_value_stays_on_its_line_and_a_long_one_is_cut() {

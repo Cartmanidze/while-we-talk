@@ -1,24 +1,19 @@
-import { useEffect, useMemo, useState } from 'react';
 import { Icon } from './icons';
-import type { ProviderId, ProviderState, RunCommand } from './types';
+import type { ProviderState } from './types';
 
-export function ModelPicker({ id, label, providerId, provider, locked, run }: {
-  id: string; label: string; providerId: ProviderId; provider: ProviderState; locked: boolean; run: RunCommand;
+/** A plain list of the models of one service. Long catalogs are searched in the quick list. */
+export function ModelPicker({ id, label, models, chosen, none, optional = false, locked, onChoose }: {
+  id: string; /** The name of the list, when no words beside it give one. */ label?: string; models: ProviderState['models']; chosen: string | null;
+  /** What the list says while no model is chosen. */ none: string; /** «No model» is a choice too. */ optional?: boolean;
+  locked: boolean; onChoose: (model: string | null) => void;
 }) {
-  const [query, setQuery] = useState('');
-  useEffect(() => setQuery(''), [providerId]);
-  const models = useMemo(() => {
-    const normalized = query.trim().toLocaleLowerCase();
-    const filtered = provider.models.filter(model => `${model.name} ${model.id}`.toLocaleLowerCase().includes(normalized));
-    const selected = provider.models.find(model => model.id === provider.selectedModel);
-    return selected && !filtered.some(model => model.id === selected.id) ? [selected, ...filtered] : filtered;
-  }, [provider.models, provider.selectedModel, query]);
-  return <div className="connection-model-picker">
-    <label className="model-picker-label" htmlFor={id}>{label}</label>
-    {provider.models.length > 8 && <label className="search-field"><Icon name="search" size={15} /><input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="Найти модель" aria-label={`Поиск модели: ${label}`} disabled={locked} /></label>}
-    <div className="select-wrap model-select"><select id={id} value={provider.selectedModel ?? ''} disabled={locked || !provider.models.length} onChange={event => void run('select_model', { provider: providerId, modelId: event.target.value })}>
-      <option value="" disabled>{provider.loading ? 'Загружаю модели…' : provider.models.length ? 'Выбери модель' : 'Пока нет моделей'}</option>
-      {models.map(model => <option value={model.id} key={model.id}>{model.name}</option>)}
-    </select><Icon name="chevron" size={15} /></div>
-  </div>;
+  const listed = models.some(model => model.id === chosen);
+  // Without a catalog there is nothing to choose, but a choice of its own may still be given up.
+  const empty = !models.length && !(optional && chosen !== null);
+  return <div className="select-wrap"><select id={id} aria-label={label} value={chosen ?? ''} disabled={locked || empty} onChange={event => onChoose(event.target.value || null)}>
+    {(optional || chosen === null) && <option value="" disabled={!optional}>{none}</option>}
+    {/* A saved model stays named until another choice replaces it. */}
+    {chosen !== null && !listed && <option value={chosen} disabled={models.length > 0}>{models.length ? `${chosen} — нет в каталоге` : chosen}</option>}
+    {models.map(model => <option value={model.id} key={model.id}>{model.name}</option>)}
+  </select><Icon name="chevron" size={15} /></div>;
 }

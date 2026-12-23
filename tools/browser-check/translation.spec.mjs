@@ -19,12 +19,12 @@ const inspect = page => harness(page, 'inspect');
 const calls = async (page, command) => (await inspect(page)).calls.filter(call => call.command === command).map(call => call.args);
 const roomId = async page => (await inspect(page)).state.activeRoomId;
 const language = page => page.getByRole('combobox', { name: 'Язык речи', exact: true });
-const dialog = page => page.getByRole('dialog', { name: 'Подключения', exact: true });
+const dialog = page => page.getByRole('dialog', { name: 'Модели', exact: true });
 const translationPicker = (page, service) => dialog(page).getByRole('region', { name: service, exact: true }).getByRole('combobox', { name: 'Модель для перевода', exact: true });
-async function openConnections(page) {
-  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
-  await page.getByRole('dialog', { name: 'Настройки', exact: true }).getByRole('button', { name: 'Подключения', exact: true }).click();
-  await expect(dialog(page)).toBeVisible();
+/** The window «Модели» with the row of one service open. */
+async function openService(page, service) {
+  await page.getByRole('button', { name: 'Модели', exact: true }).click();
+  await dialog(page).getByRole('button', { name: `Подробнее: ${service}`, exact: true }).click();
 }
 async function translateRoom(page) {
   await page.getByRole('checkbox', { name: 'Переводить на английский', exact: true }).check();
@@ -86,6 +86,67 @@ test('a stopped translation names the reason and continues only on request', asy
   expect(await calls(page, 'translate_missed')).toEqual([]);
 });
 
+test('a translation that waits for a silent service says so and may be tried at once', async ({ page }) => {
+  await translateRoom(page);
+  await harness(page, 'forcePhase', 'antigravity', 'unavailable', 'Нет связи');
+  await harness(page, 'translationState', { working: true, waiting: 'Перевод ждёт: Antigravity не отвечает' });
+  const reason = page.getByText('Перевод ждёт: Antigravity не отвечает', { exact: true });
+  await expect(reason).toBeVisible();
+  // A request that repeats inside is still on its way, but the header says one thing at a time.
+  await expect(page.getByText('Перевожу…')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Продолжить', exact: true }).click();
+  await expect.poll(() => calls(page, 'continue_translation')).toEqual([{ roomId: await roomId(page) }]);
+  await expect(reason).toHaveCount(0);
+});
+
+test('a translation that waits for the person has no button of its own', async ({ page }) => {
+  await translateRoom(page);
+  await harness(page, 'forcePhase', 'antigravity', 'signedOut');
+  await harness(page, 'translationState', { waiting: 'Перевод ждёт: нужен вход в Antigravity', stopped: 'Перевод остановлен: тест', missed: 2 });
+  await expect(page.getByText('Перевод ждёт: нужен вход в Antigravity', { exact: true })).toBeVisible();
+  const color = text => page.getByText(text, { exact: true }).evaluate(node => getComputedStyle(node).color);
+  const calm = await color('Перевод ждёт: нужен вход в Antigravity');
+  await expect(page.getByText('Перевод остановлен: тест')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Продолжить', exact: true })).toHaveCount(0);
+  // There is nothing to translate with yet, so the button of the missed phrases waits too.
+  await expect(page.getByText('Без перевода: 2', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Перевести', exact: true })).toBeDisabled();
+  // Signed in: what stopped the translation before is told again.
+  await harness(page, 'translationState', { waiting: null });
+  await expect(page.getByRole('button', { name: 'Перевести', exact: true })).toBeEnabled();
+  await expect(page.getByText('Перевод остановлен: тест', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Продолжить', exact: true })).toBeEnabled();
+  // A wait passes by itself, so it does not look like a refusal.
+  expect(await color('Перевод остановлен: тест')).not.toBe(calm);
+});
+
+test('the limit of ChatGPT comes with a link to its settings', async ({ page }) => {
+  const { limitText } = (await inspect(page)).state;
+  await harness(page, 'readyProviders');
+  await page.getByRole('textbox', { name: 'Вопрос или заметка' }).fill('Проверка лимита.');
+  await page.getByRole('button', { name: 'Сохранить реплику', exact: true }).click();
+  const ask = page.getByRole('region', { name: 'Ответ', exact: true }).getByRole('button', { name: /^Получить ответ/ });
+  const bar = page.getByRole('alert');
+  await harness(page, 'failNext', 'request_answer');
+  await ask.click();
+  await expect(bar).toContainText('Тест: операция не удалась');
+  await expect(bar.getByRole('button')).toHaveCount(1);
+  await bar.getByRole('button', { name: 'Закрыть сообщение об ошибке', exact: true }).click();
+  await harness(page, 'failNext', 'request_answer', limitText);
+  await ask.click();
+  await bar.getByRole('button', { name: 'Лимиты ChatGPT', exact: true }).click();
+  await expect.poll(() => calls(page, 'open_provider_usage')).toEqual([{ provider: 'chatgpt' }]);
+  // Translation stopped for the same reason: the link stands before «Продолжить».
+  await translateRoom(page);
+  await harness(page, 'translationState', { stopped: `Перевод остановлен: ${limitText}` });
+  const buttons = page.getByRole('group', { name: 'Язык и перевод комнаты', exact: true }).getByRole('button');
+  await expect(buttons).toHaveText(['Лимиты ChatGPT', 'Продолжить']);
+  await buttons.first().click();
+  await expect.poll(async () => (await calls(page, 'open_provider_usage')).length).toBe(2);
+  await harness(page, 'translationState', { stopped: 'Перевод остановлен: тест' });
+  await expect(buttons).toHaveText(['Продолжить']);
+});
+
 test('missed phrases are counted and translated only by the button', async ({ page }) => {
   await translateRoom(page);
   await harness(page, 'translationState', { missed: 3 });
@@ -100,26 +161,29 @@ test('missed phrases are counted and translated only by the button', async ({ pa
 });
 
 test('with translation off the header shows no translation status', async ({ page }) => {
-  await harness(page, 'translationState', { working: true, stopped: 'Перевод остановлен: тест', missed: 4 });
+  await harness(page, 'translationState', { working: true, stopped: 'Перевод остановлен: тест', missed: 4, waiting: 'Перевод ждёт: тест' });
   await expect(page.getByRole('checkbox', { name: 'Переводить на английский', exact: true })).not.toBeChecked();
   await expect(page.getByText('Перевожу…')).toHaveCount(0);
   await expect(page.getByText('Перевод остановлен: тест')).toHaveCount(0);
+  await expect(page.getByText('Перевод ждёт: тест')).toHaveCount(0);
   await expect(page.getByText('Без перевода: 4')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Продолжить', exact: true })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Перевести', exact: true })).toHaveCount(0);
   await translateRoom(page);
+  await expect(page.getByText('Перевод ждёт: тест')).toBeVisible();
+  await harness(page, 'translationState', { waiting: null });
   await expect(page.getByText('Перевожу…')).toBeVisible();
 });
 
-test('connections offer a model for translation, the answer model by default', async ({ page }) => {
+test('each service offers a model for translation, the answer model by default', async ({ page }) => {
   await harness(page, 'readyProviders');
-  await openConnections(page);
+  await openService(page, 'Claude Code');
   const picker = translationPicker(page, 'Claude Code');
   await expect(picker).toHaveValue('');
-  await expect(picker.locator('option:checked')).toHaveText('Как для ответов');
+  await expect(picker.locator('option:checked')).toHaveText('Та же');
   await picker.selectOption({ label: 'Claude — пример · быстро' });
   await expect(picker).toHaveValue('claude-example-fast');
-  await picker.selectOption({ label: 'Как для ответов' });
+  await picker.selectOption({ label: 'Та же' });
   await expect(picker).toHaveValue('');
   expect(await calls(page, 'select_translation_model')).toEqual([
     { provider: 'claude', modelId: 'claude-example-fast' },
@@ -131,33 +195,33 @@ test('connections offer a model for translation, the answer model by default', a
 
 test('a translation model missing from the catalog is shown as unavailable', async ({ page }) => {
   await harness(page, 'readyProviders');
-  await openConnections(page);
+  await openService(page, 'Claude Code');
   const picker = translationPicker(page, 'Claude Code');
   await picker.selectOption({ label: 'Claude — пример · быстро' });
   await expect(picker).toHaveValue('claude-example-fast');
-  await harness(page, 'disconnectProviders');
+  await harness(page, 'removeModel', 'claude', 'claude-example-fast');
   await expect(picker).toHaveValue('claude-example-fast');
   await expect(picker.locator('option:checked')).toHaveText('claude-example-fast — нет в каталоге');
   await expect(picker.locator('option:checked')).toBeDisabled();
-  await picker.selectOption({ label: 'Как для ответов' });
+  await picker.selectOption({ label: 'Та же' });
   await expect(picker).toHaveValue('');
 });
 
-// The backend never takes a model choice from the settings form (keep_model_choices in lib.rs), and the harness
+// The backend never takes a choice from the settings form (keep_choice in lib.rs), and the harness
 // stub copies that rule. So this test shows only that the picker reads the saved settings after the form is saved;
-// the rule itself is pinned by the Rust test model_choices_never_come_from_the_settings_form.
+// the rule itself is pinned by the Rust test the_choice_never_comes_from_the_settings_form.
 test('after saving settings the translation picker shows the saved model', async ({ page }) => {
   await harness(page, 'readyProviders');
-  await openConnections(page);
+  await openService(page, 'ChatGPT');
   await translationPicker(page, 'ChatGPT').selectOption({ label: 'GPT — пример · быстро' });
   await expect(translationPicker(page, 'ChatGPT')).toHaveValue('chatgpt-example-fast');
-  await dialog(page).getByRole('button', { name: 'Закрыть подключения', exact: true }).click();
+  await dialog(page).getByRole('button', { name: 'Закрыть модели', exact: true }).click();
   await page.getByRole('button', { name: 'Настройки', exact: true }).click();
   await page.getByRole('dialog', { name: 'Настройки', exact: true }).getByRole('button', { name: 'Программы и распознавание' }).click();
   const settings = page.getByRole('dialog', { name: 'Программы и распознавание', exact: true });
   await settings.getByRole('button', { name: 'Сохранить', exact: true }).click();
   await expect(settings).toBeHidden();
   expect(await calls(page, 'update_settings')).toHaveLength(1);
-  await openConnections(page);
+  await openService(page, 'ChatGPT');
   await expect(translationPicker(page, 'ChatGPT')).toHaveValue('chatgpt-example-fast');
 });

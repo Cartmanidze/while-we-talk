@@ -13,30 +13,46 @@ export interface TranslationState {
   missed: number;
   /** «Перевести» is working through them. */
   missedRunning: boolean;
+  /** Why translation waits for its service. It goes on by itself once the service works. */
+  waiting: string | null;
 }
 
 export interface ModelOption { id: string; name: string; contextWindow?: number | null }
 export interface AudioDevice { id: string; name: string }
 /** What Claude Code said about Extra usage, the paid use of Claude beyond the subscription. */
 export type ExtraUsage = 'unknown' | 'off' | 'on';
+/** The one state of a service. The app decides it, the window only names it. */
+export type Phase = 'working' | 'checking' | 'unavailable' | 'limits' | 'extraUsage' | 'model' | 'auth' | 'signedOut' | 'missing' | 'unsuitable';
 export interface ProviderState {
   connected: boolean;
+  /** The connection is being changed: another program, another model. */
   loading: boolean;
   models: ModelOption[];
   selectedModel: string | null;
+  phase: Phase;
+  /** What is wrong with the service; empty when there is nothing to say. */
   status: string;
   budgetConfirmed: boolean;
   authPending: boolean;
-  catalogSource: string | null;
   /** Only Claude Code reports it; missing means not known. */
   extraUsage?: ExtraUsage;
+  /** Claude: a request was already paid for beyond the subscription, though Claude Code calls the paid use off. */
+  overageSeen?: boolean;
+  /** ChatGPT: the app is registered at OpenAI, for the account that signed in first. */
+  registered?: boolean;
+  /** ChatGPT: the name of the app in its settings. */
+  appName?: string | null;
+  /** ChatGPT: whose login it is. */
+  account?: string | null;
 }
 export interface Settings {
   micEnabled: boolean;
   systemEnabled: boolean;
   micDeviceId: string | null;
   systemDeviceId: string | null;
+  /** The service that answers. With `onlyTranscription` nobody does, and this stays the last one. */
   provider: ProviderId;
+  onlyTranscription: boolean;
   chatgptModel?: string | null;
   antigravityModel?: string | null;
   claudeModel?: string | null;
@@ -117,6 +133,8 @@ export interface AppState {
   historyTotal: number;
   historyLimit: number;
   contextStatus: string;
+  /** What a refusal for the limit of ChatGPT says: the link to the limits stands next to these words. */
+  limitText: string;
   /** What the footer says about background compression: it runs, or why it stopped. null: nothing to say. */
   compaction: string | null;
   listening: boolean;
@@ -150,18 +168,18 @@ export interface AppState {
 
 export type RunCommand = (command: string, args?: Record<string, unknown>) => Promise<boolean>;
 
-const emptyProvider = (): ProviderState => ({ connected: false, loading: false, models: [], selectedModel: null, status: 'Не подключено', budgetConfirmed: false, authPending: false, catalogSource: null });
+const emptyProvider = (): ProviderState => ({ connected: false, loading: false, models: [], selectedModel: null, phase: 'signedOut', status: '', budgetConfirmed: false, authPending: false });
 export const emptyState: AppState = {
   menuRequestId: 0, hotkeyError: null,
   windowAppearanceApplied: false,
   rooms: [], trashRooms: [], deletionNotice: null, activeRoomId: null, focusEntryId: null, roomRecoveries: [], recoveryNotice: null,
   roomTitle: '', roomSummary: '', summaryStale: false,
-  roomLanguage: 'ru', roomTranslate: false, translation: { working: false, stopped: null, missed: 0, missedRunning: false },
+  roomLanguage: 'ru', roomTranslate: false, translation: { working: false, stopped: null, missed: 0, missedRunning: false, waiting: null },
   roomPrep: { goal: '', context: '', answerStyle: '', terms: '' },
-  summaryBusy: false, historyTotal: 0, historyLimit: 200, contextStatus: '', compaction: null,
+  summaryBusy: false, historyTotal: 0, historyLimit: 200, contextStatus: '', limitText: '', compaction: null,
   listening: false, listeningNotice: null, audioReady: false, audioStatus: 'Готовлю распознавание речи…', busy: false,
   providers: { chatgpt: emptyProvider(), antigravity: emptyProvider(), claude: emptyProvider() },
-  settings: { micEnabled: true, systemEnabled: true, micDeviceId: null, systemDeviceId: null, provider: 'chatgpt', antigravityPath: '', hideFromCapture: true, windowOpacity: 100 },
+  settings: { micEnabled: true, systemEnabled: true, micDeviceId: null, systemDeviceId: null, provider: 'chatgpt', onlyTranscription: false, antigravityPath: '', hideFromCapture: true, windowOpacity: 100 },
   devices: { microphones: [], system: [], defaultMicrophoneId: null, defaultSystemId: null },
   levels: { microphone: null, system: null },
   transcript: [], answer: { text: '', model: null, streaming: false, firstTokenMs: null, totalMs: null }, error: null,

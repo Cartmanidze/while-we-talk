@@ -1,13 +1,15 @@
+import { chosenService } from './model-choice.ts';
+import { connectionPhase } from './provider-connection.ts';
 import type { AppState, AudioSource, ProviderId, ProviderState } from './types';
 
 export function providerReady(id: ProviderId, provider: ProviderState): boolean {
-  return !provider.loading && !provider.authPending
-    && provider.models.some(model => model.id === provider.selectedModel)
-    && (id === 'antigravity' || (provider.connected && provider.budgetConfirmed));
+  return connectionPhase(id, provider).canAnswer;
 }
 
-export function providerAvailable(state: AppState, id: ProviderId = state.settings.provider): boolean {
-  return providerReady(id, state.providers[id]);
+/** An answer may be asked. Never with only transcription, however well the last service works. */
+export function providerAvailable(state: AppState): boolean {
+  const id = chosenService(state.settings);
+  return id !== null && providerReady(id, state.providers[id]);
 }
 export function canManageRooms(state: AppState): boolean {
   return !state.busy && !state.summaryBusy && !state.listening;

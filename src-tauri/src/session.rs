@@ -1,7 +1,7 @@
 use crate::{core::{recognition_hint, AnswerState, Conversation, RoomPrep, SpeechLanguage}, rooms::{Room, RoomRecoveryResult, RoomStore}};
-use crate::{providers::ProviderId, translation::{Batch, Outcome, TranslationView, Translator}};
+use crate::{providers::{Failure, ProviderId}, translation::{Batch, Outcome, TranslationView, Translator}};
 use crate::{compaction::{Compactor, Job}, context::MemoryCheckpoint};
-use std::{sync::Arc, time::{Duration, Instant}};
+use std::{sync::Arc, time::Instant};
 
 /// A room command arrived for a room that is no longer open.
 const ROOM_CHANGED: &str = "Комната уже сменилась. Повтори действие в открытой комнате.";
@@ -163,24 +163,26 @@ impl RoomSession {
         self.translator.next_batch(&room_id, provider, &self.conversation.entries())
     }
     /// Writes the translations of a finished batch into its room and saves it, if that room is still open.
-    /// Returns the pause before a retry after a network failure.
-    pub fn finish_translation(&mut self, batch: &Batch, outcome: Outcome) -> Result<Option<Duration>, String> {
+    pub fn finish_translation(&mut self, batch: &Batch, outcome: Outcome) -> Result<(), String> {
         let finished = self.translator.finish(batch, outcome);
-        if !self.room.as_ref().is_some_and(|room| room.id == batch.room_id) { return Ok(None); }
+        if !self.room.as_ref().is_some_and(|room| room.id == batch.room_id) { return Ok(()); }
         let mut changed = false;
         for (id, text) in &finished.translated { changed |= self.conversation.set_translation(id, text); }
         for id in &finished.given_up { changed |= self.conversation.stop_awaiting_translation(id); }
         if changed { self.save()?; }
-        Ok(finished.retry_after)
+        Ok(())
     }
     pub fn translation_view(&self) -> TranslationView {
-        if self.room.is_none() { return TranslationView::default(); }
+        let Some(room) = &self.room else { return TranslationView::default(); };
         let mut entries = self.conversation.entries();
         // The phrase being shown joins the queue right after the write: it is not one that translation missed.
         if let Some(entry) = self.showing.as_ref().and_then(|id| entries.iter_mut().rev().find(|entry| &entry.id == id)) {
             entry.awaiting_translation = false;
         }
-        self.translator.view(&entries)
+        let mut view = self.translator.view(&entries);
+        // A room without translation waits for nothing.
+        if !room.translate { view.waiting = None; }
+        view
     }
     /// The next background compression for `provider` in the open room, if one may start now.
     /// Antigravity takes one request at a time, and its translation goes first.
@@ -196,18 +198,15 @@ impl RoomSession {
         self.compactor.listening() && !(job.provider == ProviderId::Antigravity && self.translator.waiting())
     }
     /// Saves a part of `job` as the memory of the open room, if the job still belongs to it and to its memory.
-    pub fn save_compaction(&mut self, job: &Job, checkpoint: MemoryCheckpoint) -> Result<(), String> {
+    pub fn save_compaction(&mut self, job: &Job, checkpoint: MemoryCheckpoint) -> Result<(), Failure> {
         let (room_id, memory_now) = match self.room.as_ref() {
             Some(room) => (room.id.clone(), MemoryCheckpoint { memory: room.memory.clone(), through: room.memory_through }),
             None => (String::new(), MemoryCheckpoint { memory: String::new(), through: 0 }),
         };
-        if !self.compactor.may_save(job, &room_id, &memory_now, &checkpoint) { return Err("Запрос отменён".into()); }
-        self.set_memory(checkpoint.memory, checkpoint.through)
+        if !self.compactor.may_save(job, &room_id, &memory_now, &checkpoint) { return Err(Failure::cancelled()); }
+        self.set_memory(checkpoint.memory, checkpoint.through).map_err(Failure::refused)
     }
-    /// The end of `job`. Returns the pause before the one retry after a network failure.
-    pub fn finish_compaction(&mut self, job: &Job, result: Result<(), String>) -> Option<Duration> {
-        self.compactor.finish(job, result)
-    }
+    pub fn finish_compaction(&mut self, job: &Job, result: Result<(), Failure>) { self.compactor.finish(job, result, Instant::now()); }
     /// What the footer says about background compression in the open room.
     pub fn compaction_view(&self) -> Option<String> {
         self.room.as_ref()?;
@@ -252,7 +251,9 @@ impl RoomSession {
             return Err("Изменились границы контекста комнаты".into());
         }
         room.memory = text; room.memory_through = through;
-        self.save()
+        self.save()?;
+        self.compactor.start_anew();
+        Ok(())
     }
     pub fn set_summary(&mut self, text: String, through: usize) -> Result<(), String> {
         let room = self.room.as_mut().ok_or("Комната не открыта")?;
@@ -265,6 +266,7 @@ impl RoomSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     fn cleanup(path: std::path::PathBuf) {
         for entry in std::fs::read_dir(&path).unwrap() {
             let entry=entry.unwrap();
@@ -295,11 +297,24 @@ mod tests {
         session.compactor.set_listening(false);
         session.create().unwrap();
         assert!(job.cancel.load(Ordering::Acquire));
-        assert_eq!(session.save_compaction(&job, MemoryCheckpoint { memory: "Пересказ 2".into(), through: 90 }).unwrap_err(), "Запрос отменён");
+        assert_eq!(session.save_compaction(&job, MemoryCheckpoint { memory: "Пересказ 2".into(), through: 90 }).unwrap_err(), Failure::cancelled());
         assert!(session.room.as_ref().unwrap().memory.is_empty());
         assert_eq!(session.compaction_view(), None);
         session.open(&first).unwrap();
         assert_eq!(session.room.as_ref().unwrap().memory, "Пересказ");
+        drop(session);
+        cleanup(path);
+    }
+    #[test]
+    fn a_memory_that_the_button_saved_lets_the_background_compression_go_again() {
+        let path = std::env::temp_dir().join(format!("sobesednik-compaction-{:032x}", rand::random::<u128>()));
+        let mut session = long_room(&path);
+        let job = session.next_compaction(ProviderId::Claude, 52_428).unwrap();
+        session.finish_compaction(&job, Err(Failure::refused("Достигнут лимит подписки")));
+        assert!(session.compaction_view().is_some() && session.next_compaction(ProviderId::Claude, 52_428).is_none());
+        session.set_memory("Пересказ".into(), 20).unwrap();
+        assert_eq!(session.compaction_view(), None);
+        assert!(session.next_compaction(ProviderId::Claude, 52_428).is_some());
         drop(session);
         cleanup(path);
     }
@@ -405,7 +420,7 @@ mod tests {
         assert_eq!((batch.room_id.as_str(),batch.ids.len()),(id.as_str(),1));
         assert!(session.translation_view().working);
         let phrase=batch.ids[0].clone();
-        assert_eq!(session.finish_translation(&batch,reply(&[(&phrase,"Привет")])).unwrap(),None);
+        session.finish_translation(&batch,reply(&[(&phrase,"Привет")])).unwrap();
         assert_eq!(session.translation_view(),TranslationView::default());
         drop(session);
         let room=RoomStore::open(path.clone()).unwrap().load(&id).unwrap();
@@ -440,7 +455,7 @@ mod tests {
         session.add_speech("system","Hello","en",Instant::now()).unwrap();
         assert!(batch.cancel.load(std::sync::atomic::Ordering::Acquire));
         let phrase=batch.ids[0].clone();
-        assert_eq!(session.finish_translation(&batch,reply(&[(&phrase,"Привет")])).unwrap(),None);
+        session.finish_translation(&batch,reply(&[(&phrase,"Привет")])).unwrap();
         assert_eq!(session.conversation.entries()[0].translation,None);
         for id in [&first,&second] {
             let room=session.store.load(id).unwrap();
@@ -457,7 +472,7 @@ mod tests {
         let batch=session.next_translation(ProviderId::Claude).unwrap();
         session.set_translate(&id,false).unwrap();
         assert!(batch.cancel.load(std::sync::atomic::Ordering::Acquire));
-        assert_eq!(session.finish_translation(&batch,Outcome::Failed("Запрос отменён".into())).unwrap(),None);
+        session.finish_translation(&batch,Outcome::Failed(Failure::cancelled())).unwrap();
         assert_eq!(session.translation_view(),TranslationView { missed: 2, ..Default::default() });
         assert_eq!(session.translate_missed(&id).unwrap_err(),"Включи перевод в шапке комнаты");
         assert!(session.next_translation(ProviderId::Claude).is_none());
@@ -474,6 +489,13 @@ mod tests {
         session.add_speech("system","World","en",Instant::now()).unwrap();
         let world=session.conversation.entries()[1].id.clone();
         // The model translates the other phrase and leaves this one out, then leaves it out again.
+        // Only a room that translates says that its translation waits.
+        session.translator.service_waits(Some(crate::connection::Wait { text: Some("Перевод ждёт".into()), keep_queue: true }));
+        assert_eq!(session.translation_view().waiting.as_deref(), Some("Перевод ждёт"));
+        session.room.as_mut().unwrap().translate = false;
+        assert_eq!(session.translation_view().waiting, None);
+        session.room.as_mut().unwrap().translate = true;
+        session.translator.service_waits(None);
         let batch=session.next_translation(ProviderId::Claude).unwrap();
         session.finish_translation(&batch,reply(&[(&world,"Мир")])).unwrap();
         let batch=session.next_translation(ProviderId::Claude).unwrap();

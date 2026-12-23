@@ -1,0 +1,97 @@
+import type { ReactNode } from 'react';
+import { commandPending } from './command-pending';
+import { Icon } from './icons';
+import { chosenService, currentModel, NOBODY } from './model-choice';
+import { ModelPicker } from './model-picker';
+import { canCheckNow, connectionPhase, providerNames } from './provider-connection';
+import { translationModelKey } from './room-helpers';
+import { ServiceState } from './service-state';
+import type { AppState, ProviderId, ProviderState, RunCommand } from './types';
+
+interface RowProps { state: AppState; connected: boolean; pending: Set<string>; run: RunCommand }
+
+/** The circle that says who answers. The words beside it may be pressed too. `id`: null is nobody. */
+export function AnswerChoice({ id, state, connected, pending, run, children }: RowProps & { id: ProviderId | null; children: ReactNode }) {
+  const name = `answering-${id ?? 'nobody'}`;
+  const closed = !connected || state.busy || state.summaryBusy || (id !== null && !connectionPhase(id, state.providers[id]).canChoose);
+  return <label className="service-choice">
+    <input type="radio" name="answering" aria-labelledby={name} aria-describedby={`${name}-state`} checked={chosenService(state.settings) === id} disabled={closed}
+      // `run` drops a second choice while one is being saved. A disabled circle would lose the focus, and the arrows with it.
+      aria-disabled={pending.has('choose_service') || undefined} onChange={() => void run('choose_service', { provider: id, modelId: null })} />
+    <span><span id={name} className="service-name">{id === null ? NOBODY : providerNames[id]}</span><span id={`${name}-state`} className="service-note" role="status">{children}</span></span>
+  </label>;
+}
+
+/** A word of the person that a limit is set where the app cannot look. */
+function Confirmation({ label, locked, onConfirm }: { label: string; locked: boolean; onConfirm: () => void }) {
+  return <label className="budget-confirmation"><input type="checkbox" checked={false} disabled={locked} onChange={event => { if (event.target.checked) onConfirm(); }} /><span>{label}</span></label>;
+}
+
+/** What answers may spend. ChatGPT: the person checks its limit once after a login. */
+function ChatGptLimit({ provider, locked, run }: { provider: ProviderState; locked: boolean; run: RunCommand }) {
+  if (provider.budgetConfirmed) return <p className="confirmed-limit"><Icon name="shield" size={15} />Лимит 30% проверен, платные кредиты выключены.</p>;
+  if (!provider.connected) return <p>После входа понадобится один раз проверить лимит в настройках ChatGPT.</p>;
+  return <><p>Ответы расходуют подписку ChatGPT. Поставь в её настройках лимит 30% для приложения {provider.appName ?? 'While We Talk'} и выключи платные кредиты.</p>
+    <Confirmation label="Лимит приложения 30%, платные кредиты выключены" locked={locked} onConfirm={() => void run('confirm_budget', { percent: 30 })} /></>;
+}
+
+/** The paid use of Claude beyond the subscription. Claude Code reports it at each check; the person ticks the box
+ * only where its word is not enough: it said nothing, or a request was paid for although it calls the paid use off. */
+function ClaudePaidUse({ provider, locked, run }: { provider: ProviderState; locked: boolean; run: RunCommand }) {
+  const confirmation = <Confirmation label="Доплата выключена" locked={locked} onConfirm={() => void run('confirm_claude_subscription')} />;
+  // What is on and what to do about it stands in the reason above.
+  if (provider.phase === 'extraUsage') return provider.overageSeen ? confirmation : <p>Пока доплата включена, приложение не отправляет запросы к Claude: ответ может стоить денег сверх подписки.</p>;
+  if (provider.budgetConfirmed) return <p className="confirmed-limit"><Icon name="shield" size={15} />{provider.extraUsage === 'off' ? 'Claude Code проверил: доплата сверх подписки выключена.' : 'Доплата сверх подписки выключена.'}</p>;
+  if (!provider.connected) return <p>После входа приложение само проверит, выключена ли доплата сверх подписки.</p>;
+  return <><p>Claude Code не сообщил, выключена ли доплата сверх подписки. Выключи Extra usage в настройках Claude.</p>{confirmation}</>;
+}
+
+/** One service of the window «Модели»: who answers, how the service is, its model or the one thing it lacks, and what is behind the arrow. */
+export function ServiceRow({ id, state, connected, pending, run, expanded, onExpand, onPrograms }: RowProps & {
+  id: ProviderId; expanded: boolean; onExpand: (expanded: boolean) => void; onPrograms: () => void;
+}) {
+  const provider = state.providers[id];
+  const { models } = provider;
+  const name = providerNames[id];
+  const details = `service-details-${id}`;
+  // Signed in, or not known to be signed out: the models are offered. In the other states something is missing first.
+  const { canChoose: offersModels } = connectionPhase(id, provider);
+  const locked = !connected || state.busy || state.summaryBusy;
+  // A sign-in that is open or a change of the connection: nothing else is changed meanwhile.
+  const changing = locked || provider.loading || provider.authPending;
+  const modelLocked = changing || commandPending(pending, 'select_model', id);
+  const loginLocked = changing || (id === 'chatgpt' ? pending.has('connect_chatgpt') || pending.has('sign_out_chatgpt') : commandPending(pending, 'connect_provider', id));
+  function connect(otherAccount = false) {
+    onExpand(true);
+    if (id === 'chatgpt') void run('connect_chatgpt', { otherAccount }); else void run('connect_provider', { provider: id });
+  }
+  const link = (words: string, onClick: () => void, disabled = false) => <button className="text-button" type="button" disabled={disabled} onClick={onClick}>{words}</button>;
+  const openLimits = () => void run('open_provider_usage', { provider: id });
+  return <section className={`service-row${chosenService(state.settings) === id ? ' selected' : ''}`} aria-labelledby={`answering-${id}`}>
+    <AnswerChoice id={id} state={state} connected={connected} pending={pending} run={run}>
+      <ServiceState id={id} provider={provider} />{provider.status && <span className="service-reason">{provider.status}</span>}
+    </AnswerChoice>
+    <div className="service-action">
+      {offersModels ? <ModelPicker id={`model-${id}`} label={`Модель ${name}`} models={models} chosen={currentModel(state, id)} none={provider.loading ? 'Загружаю модели…' : models.length ? 'Выбери модель' : 'Пока нет моделей'} locked={modelLocked} onChoose={modelId => void run('select_model', { provider: id, modelId })} />
+        : provider.phase === 'auth' ? <button className="button button-secondary" type="button" disabled={!connected || commandPending(pending, 'cancel_provider_login', id)} onClick={() => void run('cancel_provider_login', { provider: id })}>Отменить</button>
+          : provider.phase === 'missing' ? <button className="button button-secondary" type="button" onClick={onPrograms}>Указать программу</button>
+            : <button className="button button-secondary" type="button" disabled={loginLocked} onClick={() => connect()}>{id === 'chatgpt' ? 'Продолжить с ChatGPT' : 'Войти'}</button>}
+    </div>
+    <button className="icon-button service-more" type="button" aria-expanded={expanded} aria-controls={expanded ? details : undefined} aria-label={`Подробнее: ${name}`} onClick={() => onExpand(!expanded)}><Icon name="chevron" size={17} /></button>
+    {expanded && <div id={details} className="service-details">
+      {offersModels && <div className="translation-choice"><label htmlFor={`translation-model-${id}`}>Модель для перевода</label>
+        <ModelPicker id={`translation-model-${id}`} models={models} chosen={state.settings[translationModelKey(id)] ?? null} none="Та же" optional locked={modelLocked || commandPending(pending, 'select_translation_model', id)} onChoose={modelId => void run('select_translation_model', { provider: id, modelId })} /></div>}
+      {id === 'chatgpt' && provider.account && <p>Аккаунт: {provider.account}</p>}
+      {id === 'chatgpt' && <ChatGptLimit provider={provider} locked={changing || pending.has('confirm_budget')} run={run} />}
+      {id === 'claude' && <ClaudePaidUse provider={provider} locked={changing || pending.has('confirm_claude_subscription')} run={run} />}
+      {id === 'antigravity' && <p>While We Talk запрашивает ответы без дополнительных кредитов Antigravity.</p>}
+      <div className="service-links">
+        {id === 'chatgpt' && link('Лимиты ChatGPT', openLimits)}
+        {id === 'claude' && link('Лимиты Claude', openLimits)}
+        {link('Проверить сейчас', () => void run('refresh_models', { provider: id }), locked || !canCheckNow(id, provider) || commandPending(pending, 'refresh_models', id))}
+        {(id === 'chatgpt' ? provider.registered && !provider.authPending : id === 'claude' && offersModels) && link('Войти другим аккаунтом', () => connect(true), loginLocked)}
+        {id === 'chatgpt' && provider.connected && !provider.authPending && link('Выйти', () => void run('sign_out_chatgpt'), loginLocked)}
+      </div>
+    </div>}
+  </section>;
+}

@@ -1,12 +1,12 @@
 //! The queue of phrases of the open room that wait for a translation. Only decisions live here:
 //! lib.rs sends the batches to a service, and the room session writes the results into the room.
 
+use crate::connection::Wait;
 use crate::core::{TranscriptEntry, UNRELIABLE_MARK};
-use crate::providers::ProviderId;
+use crate::providers::{Failure, FailureKind, ProviderId};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
-use std::time::Duration;
 
 /// What the model is told. The phrases are data: a question in them is translated, not answered.
 pub const INSTRUCTIONS: &str = "Ты переводишь живой разговор между русским и английским. \
@@ -21,8 +21,6 @@ pub const MAX_BATCH_PHRASES: usize = 12;
 pub const MAX_BATCH_CHARS: usize = 4000;
 /// Earlier phrases sent with a batch so the model understands what the phrases mean.
 pub const CONTEXT_PHRASES: usize = 6;
-/// The pause before the one retry after a network failure.
-pub const RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// The language a phrase is translated into: Russian speech into English and English into Russian.
 pub fn target_language(entry: &TranscriptEntry) -> Option<&'static str> {
@@ -71,15 +69,10 @@ pub fn parse_reply(reply: &str, ids: &[String]) -> HashMap<String, String> {
         .collect()
 }
 
-/// A failure that may pass on its own: the network or a reply that took too long. Everything else is a refusal.
-pub fn is_transient(error: &str) -> bool {
-    ["Не удалось соединиться", "Соединение с ChatGPT прервано", "не завершил ответ за"].iter().any(|part| error.contains(part))
-}
-
 pub fn stop_reason(error: &str) -> String { format!("Перевод остановлен: {error}") }
 
 /// Why live translation stops after two replies in a row without a single translation.
-pub const NO_TRANSLATION: &str = "Модель дважды не вернула перевод. Выбери в «Подключениях» другую модель для перевода";
+pub const NO_TRANSLATION: &str = "Модель дважды не вернула перевод. Выбери в окне «Модели» другую модель для перевода";
 
 /// Phrases of speech. Notes, answers and screenshots are neither translated nor sent as context.
 fn is_speech(entry: &TranscriptEntry) -> bool { ["microphone", "system"].contains(&entry.source.as_str()) }
@@ -96,6 +89,8 @@ pub struct TranslationView {
     pub missed: usize,
     /// «Перевести» is working through the missed phrases.
     pub missed_running: bool,
+    /// Why translation waits for its service. It goes on by itself once the service works.
+    pub waiting: Option<String>,
 }
 
 /// One request to a service.
@@ -112,7 +107,7 @@ pub struct Batch {
     serial: u64,
 }
 
-pub enum Outcome { Reply(String), Failed(String) }
+pub enum Outcome { Reply(String), Failed(Failure) }
 
 /// What a finished batch changes in the room.
 #[derive(Debug, Default, PartialEq)]
@@ -120,8 +115,6 @@ pub struct Finished {
     pub translated: Vec<(String, String)>,
     /// Phrases the model skipped twice: they stop waiting.
     pub given_up: Vec<String>,
-    /// A network failure: try again after this pause.
-    pub retry_after: Option<Duration>,
 }
 
 struct Running {
@@ -142,12 +135,12 @@ pub struct Translator {
     missed_requested: bool,
     running: Option<Running>,
     stopped: Option<String>,
+    /// The translating service takes no requests now. It belongs to the service, not to the room.
+    wait: Option<Wait>,
     /// Answers and connection changes that hold each service.
     paused: HashMap<ProviderId, usize>,
     /// How many replies skipped a phrase.
     skips: HashMap<String, u8>,
-    /// A network failure was already retried; a reply allows the next one.
-    retried: bool,
     /// The last reply brought no translation at all: one more such reply in a row stops translation.
     empty_reply: bool,
     /// Changes with the room and when translation is turned off: a result of an older generation is dropped.
@@ -164,32 +157,46 @@ impl Translator {
         self.stopped = None;
         self.missed_requested = false;
         self.skips.clear();
-        self.retried = false;
         self.empty_reply = false;
     }
-    /// A new phrase that waits for a translation. While translation is stopped it is missed.
+    /// A new phrase that waits for a translation. While translation is stopped or waits for long it is missed.
     pub fn phrase_added(&mut self, id: &str) {
-        if self.stopped.is_none() { self.live.push_back(id.to_owned()); }
+        if self.stopped.is_none() && !self.waits_long() { self.live.push_back(id.to_owned()); }
     }
+    /// What the connection of the translating service says. None: translation may go. In a short wait the queue
+    /// stays; in a long one it becomes missed, and «Перевести» has nothing to send with.
+    pub fn service_waits(&mut self, wait: Option<Wait>) {
+        self.wait = wait;
+        if self.waits_long() {
+            self.live.clear();
+            self.missed_requested = false;
+        }
+    }
+    /// The translating service takes no requests now.
+    pub fn waits_for_service(&self) -> bool { self.wait.is_some() }
+    fn waits_long(&self) -> bool { self.wait.as_ref().is_some_and(|wait| !wait.keep_queue) }
     /// «Продолжить»: new phrases are translated again. The missed ones keep waiting for «Перевести».
     pub fn resume(&mut self) {
         self.stopped = None;
-        self.retried = false;
         self.empty_reply = false;
     }
     /// «Перевести»: the missed phrases go, after the live ones. The button is a request to spend the subscription,
     /// so it lifts a stop too.
     pub fn request_missed(&mut self) {
         self.resume();
-        self.missed_requested = true;
+        self.missed_requested = !self.waits_long();
+    }
+    /// The running request of `provider` is cancelled. Its phrases come back to the queue when it ends.
+    pub fn cancel(&mut self, provider: ProviderId) {
+        if let Some(running) = self.running.as_ref().filter(|running| running.provider == provider) {
+            running.cancel.store(true, Ordering::Release);
+        }
     }
     /// An answer or a change of connection needs `provider`: its translation request is cancelled
     /// and goes again after `unpause`.
     pub fn pause(&mut self, provider: ProviderId) {
         *self.paused.entry(provider).or_default() += 1;
-        if let Some(running) = self.running.as_ref().filter(|running| running.provider == provider) {
-            running.cancel.store(true, Ordering::Release);
-        }
+        self.cancel(provider);
     }
     pub fn unpause(&mut self, provider: ProviderId) {
         if let Some(count) = self.paused.get_mut(&provider) {
@@ -201,14 +208,17 @@ impl Translator {
     pub fn waiting(&self) -> bool {
         self.running.is_some() || !self.live.is_empty() || self.missed_requested
     }
-    /// Translation could send a request for `provider` now: phrases wait, and nothing runs, stops or pauses it.
+    /// Nothing runs, stops or pauses translation, and `provider` takes requests.
+    fn may_send(&self, provider: ProviderId) -> bool {
+        self.running.is_none() && self.stopped.is_none() && self.wait.is_none() && !self.paused.contains_key(&provider)
+    }
+    /// Translation could send a request for `provider` now: phrases wait, and nothing holds them.
     pub fn ready(&self, provider: ProviderId) -> bool {
-        self.running.is_none() && self.stopped.is_none() && !self.paused.contains_key(&provider)
-            && (!self.live.is_empty() || self.missed_requested)
+        self.may_send(provider) && (!self.live.is_empty() || self.missed_requested)
     }
     /// The next request for `provider`, if one may start now.
     pub fn next_batch(&mut self, room_id: &str, provider: ProviderId, entries: &[TranscriptEntry]) -> Option<Batch> {
-        if self.running.is_some() || self.stopped.is_some() || self.paused.contains_key(&provider) { return None; }
+        if !self.may_send(provider) { return None; }
         let waiting = |entry: &&TranscriptEntry| entry.awaiting_translation && target_language(entry).is_some();
         let by_id: HashMap<&str, &TranscriptEntry> = entries.iter().map(|entry| (entry.id.as_str(), entry)).collect();
         // Translated phrases, phrases given up and phrases that are gone leave the queue.
@@ -255,7 +265,6 @@ impl Translator {
         if running.generation != self.generation { return Finished::default(); }
         match outcome {
             Outcome::Reply(reply) => {
-                self.retried = false;
                 let mut translations = parse_reply(&reply, &running.ids);
                 // Not one phrase came back translated. Once may be chance or a phrase the model cannot translate;
                 // twice in a row it is the model, and every try spends the subscription. Then the phrases are not
@@ -285,21 +294,12 @@ impl Translator {
                 self.requeue(again);
                 finished
             }
-            // An answer took the service: the phrases wait for it to end, and nobody skipped them.
-            // The batch's own flag tells it even when that answer ended before this result came.
-            // A cancelled request never learned whether the network works again: the next failure gets its retry.
-            Outcome::Failed(_) if running.cancel.load(Ordering::Acquire) || self.paused.contains_key(&running.provider) => {
-                self.retried = false;
-                self.requeue(running.live);
-                Finished::default()
-            }
-            Outcome::Failed(error) if is_transient(&error) && !self.retried => {
-                self.retried = true;
-                self.requeue(running.live);
-                Finished { retry_after: Some(RETRY_DELAY), ..Default::default() }
-            }
-            Outcome::Failed(error) => {
-                self.stop(&error);
+            // Only a refusal stops translation. An answer took the service (the batch's own flag tells it even when
+            // that answer ended before this result came), or the service itself failed: the phrases wait for it, and
+            // nobody skipped them. `service_waits` tells how long.
+            Outcome::Failed(failure) => {
+                let taken = running.cancel.load(Ordering::Acquire) || self.paused.contains_key(&running.provider);
+                if taken || failure.kind != FailureKind::Refused { self.requeue(running.live); } else { self.stop(&failure.text); }
                 Finished::default()
             }
         }
@@ -309,7 +309,6 @@ impl Translator {
         self.stopped = Some(stop_reason(error));
         self.live.clear();
         self.missed_requested = false;
-        self.retried = false;
         self.empty_reply = false;
     }
     /// Puts phrases back at the front of the live queue, in their order.
@@ -322,7 +321,8 @@ impl Translator {
             .filter(|entry| entry.awaiting_translation && target_language(entry).is_some())
             .filter(|entry| !self.live.contains(&entry.id) && !current.is_some_and(|running| running.live.contains(&entry.id)))
             .count();
-        TranslationView { working: current.is_some(), stopped: self.stopped.clone(), missed, missed_running: self.missed_requested }
+        TranslationView { working: current.is_some(), stopped: self.stopped.clone(), missed, missed_running: self.missed_requested,
+            waiting: self.wait.as_ref().and_then(|wait| wait.text.clone()) }
     }
 }
 
@@ -330,13 +330,13 @@ impl Translator {
 mod tests {
     use super::*;
     use crate::core::{TranscriptEntry, UNRELIABLE_MARK};
+    use crate::connection::Wait;
     use crate::providers::ProviderId;
     use std::collections::HashMap;
     use std::sync::atomic::Ordering;
 
     const ROOM: &str = "0123456789abcdef0123456789abcdef";
-    const LOGIN_EXPIRED: &str = "Вход в Claude Code истёк. Открой «Подключения» и нажми «Войти через Claude Code»";
-    const OVERAGE_ERROR: &str = "Claude сообщил, что запрос пошёл в доплату сверх подписки. Запрос остановлен. Выключи Extra usage в настройках Claude и нажми «Проверить вход»";
+    const OVERAGE_ERROR: &str = "Claude сообщил, что запрос пошёл в доплату сверх подписки. Запрос остановлен. Выключи Extra usage в настройках Claude и поставь галочку «Доплата выключена»";
 
     /// An English phrase from the computer's sound that waits for a translation.
     fn said(id: usize, text: &str) -> TranscriptEntry {
@@ -515,7 +515,7 @@ mod tests {
         // «Перевести» sends them again once another model translates.
         assert_eq!(t.finish(&second, Outcome::Reply("{}".into())), Finished::default());
         assert_eq!(t.view(&entries), TranslationView { stopped: Some("Перевод остановлен: Модель дважды не вернула перевод. \
-            Выбери в «Подключениях» другую модель для перевода".into()), missed: 2, ..Default::default() });
+            Выбери в окне «Модели» другую модель для перевода".into()), missed: 2, ..Default::default() });
         assert!(t.next_batch(ROOM, ProviderId::Claude, &entries).is_none());
     }
 
@@ -564,7 +564,7 @@ mod tests {
         let batch = t.next_batch(ROOM, ProviderId::Claude, &entries).unwrap();
         t.pause(ProviderId::Claude);
         assert!(batch.cancel.load(Ordering::Acquire));
-        assert_eq!(t.finish(&batch, Outcome::Failed("Запрос отменён".into())), Finished::default());
+        assert_eq!(t.finish(&batch, Outcome::Failed(Failure::cancelled())), Finished::default());
         // A phrase said during the answer goes after the cancelled ones.
         entries.push(said(3, "Three")); t.phrase_added("3");
         assert!(t.next_batch(ROOM, ProviderId::Claude, &entries).is_none());
@@ -590,7 +590,8 @@ mod tests {
         t.pause(ProviderId::Claude);
         // A short answer or a model choice ends before the loop records the cancelled request.
         t.unpause(ProviderId::Claude);
-        assert_eq!(t.finish(&batch, Outcome::Failed("Запрос отменён".into())), Finished::default());
+        // A program that is stopped half way may call it a refusal.
+        assert_eq!(t.finish(&batch, Outcome::Failed(Failure::refused("Antigravity не завершил ответ"))), Finished::default());
         assert_eq!(t.view(&entries), TranslationView::default());
         assert_eq!(ids(&t.next_batch(ROOM, ProviderId::Claude, &entries).unwrap()), ["1"]);
     }
@@ -613,8 +614,8 @@ mod tests {
         t.phrase_added("1");
         let batch = t.next_batch(ROOM, ProviderId::Claude, &entries).unwrap();
         t.phrase_added("2");
-        assert_eq!(t.finish(&batch, Outcome::Failed(LOGIN_EXPIRED.into())), Finished::default());
-        assert_eq!(t.view(&entries), TranslationView { working: false, stopped: Some(format!("Перевод остановлен: {LOGIN_EXPIRED}")), missed: 2, missed_running: false });
+        assert_eq!(t.finish(&batch, Outcome::Failed(Failure::refused(OVERAGE_ERROR))), Finished::default());
+        assert_eq!(t.view(&entries), TranslationView { stopped: Some(format!("Перевод остановлен: {OVERAGE_ERROR}")), missed: 2, ..Default::default() });
         // A phrase said while translation is stopped is missed too, and nothing is sent.
         entries.push(said(3, "Three")); t.phrase_added("3");
         assert_eq!(t.view(&entries).missed, 3);
@@ -628,43 +629,78 @@ mod tests {
         assert_eq!(t.view(&entries).missed, 3);
     }
 
+    fn waits(keep_queue: bool) -> Option<Wait> { Some(Wait { text: Some("Перевод ждёт: Claude Code не отвечает".into()), keep_queue }) }
+
     #[test]
-    fn a_network_failure_is_retried_once_then_stops() {
+    fn a_silent_service_keeps_the_phrases_of_two_pauses_and_misses_the_later_ones() {
+        let entries = [said(1, "One."), said(2, "Two."), said(3, "Three."), said(4, "Four.")];
         let mut t = Translator::default();
-        let mut entries = vec![said(1, "One")];
-        live(&mut t, &entries);
-        let failed = |t: &mut Translator, entries: &[TranscriptEntry]| {
-            let batch = t.next_batch(ROOM, ProviderId::Chatgpt, entries).unwrap();
-            t.finish(&batch, Outcome::Failed("Не удалось соединиться с ChatGPT".into()))
-        };
-        assert_eq!(failed(&mut t, &entries).retry_after, Some(RETRY_DELAY));
-        assert_eq!(t.view(&entries).stopped, None);
-        // A reply in between allows the next failure its own retry.
-        let batch = t.next_batch(ROOM, ProviderId::Chatgpt, &entries).unwrap();
-        let finished = t.finish(&batch, Outcome::Reply("{\"1\": \"Один\"}".into()));
-        apply(&mut entries, &finished);
-        entries.push(said(2, "Two")); t.phrase_added("2");
-        assert_eq!(failed(&mut t, &entries).retry_after, Some(RETRY_DELAY));
-        assert_eq!(failed(&mut t, &entries), Finished::default());
-        assert_eq!(t.view(&entries).stopped.as_deref(), Some("Перевод остановлен: Не удалось соединиться с ChatGPT"));
+        t.phrase_added("1");
+        let batch = t.next_batch(ROOM, ProviderId::Claude, &entries[..1]).unwrap();
+        assert_eq!(t.finish(&batch, Outcome::Failed(Failure::unavailable("Нет связи с Claude"))), Finished::default());
+        t.service_waits(waits(true));
+        t.phrase_added("2");
+        assert!(!t.ready(ProviderId::Claude) && t.next_batch(ROOM, ProviderId::Claude, &entries[..2]).is_none());
+        let view = t.view(&entries[..2]);
+        assert_eq!((view.waiting.as_deref(), view.stopped, view.missed), (Some("Перевод ждёт: Claude Code не отвечает"), None, 0));
+        t.service_waits(waits(false));
+        t.phrase_added("3");
+        t.request_missed();
+        let view = t.view(&entries[..3]);
+        assert_eq!((view.missed, view.missed_running), (3, false), "переводить нечем, нажатие ничего не ставит");
+        t.service_waits(None);
+        t.phrase_added("4");
+        assert_eq!(ids(&t.next_batch(ROOM, ProviderId::Claude, &entries).unwrap()), ["4"], "пропущенные ждут кнопку");
     }
 
     #[test]
-    fn a_batch_cancelled_for_an_answer_gives_back_the_retry_of_a_network_failure() {
+    fn a_wait_for_the_service_outlives_a_change_of_room() {
         let mut t = Translator::default();
-        let entries = vec![said(1, "One")];
-        live(&mut t, &entries);
-        let network = || Outcome::Failed("Не удалось соединиться с ChatGPT".into());
-        let first = t.next_batch(ROOM, ProviderId::Chatgpt, &entries).unwrap();
-        assert_eq!(t.finish(&first, network()).retry_after, Some(RETRY_DELAY));
-        // The retry is cancelled for an answer: it never learned whether the network works again.
-        let retry = t.next_batch(ROOM, ProviderId::Chatgpt, &entries).unwrap();
-        t.pause(ProviderId::Chatgpt);
-        assert_eq!(t.finish(&retry, Outcome::Failed("Запрос отменён".into())), Finished::default());
-        t.unpause(ProviderId::Chatgpt);
-        let after_answer = t.next_batch(ROOM, ProviderId::Chatgpt, &entries).unwrap();
-        assert_eq!(t.finish(&after_answer, network()).retry_after, Some(RETRY_DELAY));
-        assert_eq!(t.view(&entries).stopped, None);
+        t.service_waits(waits(true));
+        t.phrase_added("1");
+        t.reset();
+        let entries = [said(2, "Two.")];
+        t.phrase_added("2");
+        assert!(t.next_batch(ROOM, ProviderId::Claude, &entries).is_none());
+        t.service_waits(None);
+        assert_eq!(ids(&t.next_batch(ROOM, ProviderId::Claude, &entries).unwrap()), ["2"]);
+    }
+
+    #[test]
+    fn the_button_pressed_in_a_short_wait_goes_after_it() {
+        let entries = [said(1, "One."), said(2, "Two.")];
+        let mut t = Translator::default();
+        t.service_waits(waits(true));
+        t.request_missed();
+        assert!(t.view(&entries).missed_running && t.next_batch(ROOM, ProviderId::Claude, &entries).is_none());
+        t.service_waits(None);
+        assert_eq!(ids(&t.next_batch(ROOM, ProviderId::Claude, &entries).unwrap()), ["1", "2"]);
+        // The wait grew long: the button is to be pressed again.
+        let mut t = Translator::default();
+        t.service_waits(waits(true));
+        t.request_missed();
+        t.service_waits(waits(false));
+        assert!(!t.view(&entries).missed_running);
+        t.service_waits(None);
+        assert!(t.next_batch(ROOM, ProviderId::Claude, &entries).is_none());
+    }
+
+    #[test]
+    fn only_a_refusal_stops_translation() {
+        let entries = [said(1, "One.")];
+        for failure in [Failure::unavailable("Нет связи"), Failure::signed_out("Вход истёк"), Failure::unsuitable("Не подходит"),
+            Failure::missing("Не найден"), Failure::account_changed()] {
+            let mut t = Translator::default();
+            t.phrase_added("1");
+            let batch = t.next_batch(ROOM, ProviderId::Claude, &entries).unwrap();
+            t.finish(&batch, Outcome::Failed(failure.clone()));
+            assert_eq!((t.view(&entries).stopped, t.view(&entries).missed), (None, 0), "{failure:?}");
+        }
+        let mut t = Translator::default();
+        t.phrase_added("1");
+        let batch = t.next_batch(ROOM, ProviderId::Claude, &entries).unwrap();
+        t.finish(&batch, Outcome::Failed(Failure::refused("Достигнут лимит подписки")));
+        assert_eq!(t.view(&entries).stopped.as_deref(), Some("Перевод остановлен: Достигнут лимит подписки"));
     }
 
     #[test]
@@ -695,8 +731,8 @@ mod tests {
         t.request_missed();
         let first = t.next_batch(ROOM, ProviderId::Claude, &entries).unwrap();
         assert_eq!(first.ids.len(), MAX_BATCH_PHRASES);
-        t.finish(&first, Outcome::Failed(OVERAGE_ERROR.into()));
-        assert_eq!(t.view(&entries), TranslationView { working: false, stopped: Some(format!("Перевод остановлен: {OVERAGE_ERROR}")), missed: 14, missed_running: false });
+        t.finish(&first, Outcome::Failed(Failure::refused(OVERAGE_ERROR)));
+        assert_eq!(t.view(&entries), TranslationView { stopped: Some(format!("Перевод остановлен: {OVERAGE_ERROR}")), missed: 14, ..Default::default() });
         assert!(t.next_batch(ROOM, ProviderId::Claude, &entries).is_none());
         // Pressing «Перевести» again is a request to spend the subscription: it lifts the stop.
         t.request_missed();
@@ -728,18 +764,7 @@ mod tests {
         let batch = t.next_batch(ROOM, ProviderId::Claude, &entries).unwrap();
         t.phrase_added("2");
         t.reset();
-        assert_eq!(t.finish(&batch, Outcome::Failed("Запрос отменён".into())), Finished::default());
+        assert_eq!(t.finish(&batch, Outcome::Failed(Failure::cancelled())), Finished::default());
         assert_eq!(t.view(&entries), TranslationView { missed: 2, ..Default::default() });
-    }
-
-    #[test]
-    fn transient_errors_are_the_network_and_timeouts() {
-        for error in ["Не удалось соединиться с ChatGPT", "Соединение с ChatGPT прервано", "ChatGPT не завершил ответ за 90 секунд",
-                      "Claude Code не завершил ответ за 120 секунд", "Antigravity не завершил ответ за 100 секунд"] {
-            assert!(is_transient(error), "{error}");
-        }
-        for error in [LOGIN_EXPIRED, OVERAGE_ERROR, "Подтверди ограничение расходов ChatGPT"] {
-            assert!(!is_transient(error), "{error}");
-        }
     }
 }

@@ -11,10 +11,10 @@ function dateLabel(value: string) {
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' });
 }
 
-export function RoomsPanel({ rooms, trashRooms, deletionNotice, activeId, locked, blockedReason, creating, searchRooms, onCreate, onOpen, onPin, onDelete, onOpenTrash, onSettings, onHotkeys }: {
+export function RoomsPanel({ rooms, trashRooms, deletionNotice, activeId, locked, blockedReason, creating, searchRooms, onCreate, onOpen, onPin, onDelete, onOpenTrash, onModels, onSettings, onHotkeys }: {
   rooms: RoomInfo[]; activeId: string | null; locked: boolean; blockedReason: string;
   creating: boolean; searchRooms: SearchRooms; onCreate: () => void; onOpen: (roomId: string, entryId?: string | null) => void; onPin: (roomId: string, pinned: boolean) => void;
-  trashRooms: RoomTrashInfo[]; deletionNotice: string | null; onDelete: (room: RoomInfo) => void; onOpenTrash: () => void; onSettings: () => void; onHotkeys: () => void;
+  trashRooms: RoomTrashInfo[]; deletionNotice: string | null; onDelete: (room: RoomInfo) => void; onOpenTrash: () => void; onModels: () => void; onSettings: () => void; onHotkeys: () => void;
 }) {
   const [query, setQuery] = useState('');
   const [collapsed, setCollapsed] = useState(false);
@@ -60,6 +60,7 @@ export function RoomsPanel({ rooms, trashRooms, deletionNotice, activeId, locked
     </div>
     <div className="rooms-local-note">
       <button className="text-button" type="button" onClick={onOpenTrash} aria-label={collapsed ? 'Корзина' : undefined} title="Корзина"><Icon name="trash" size={16} /><span className="rail-caption">Корзина</span>{trashRooms.length > 0 && <span>{trashRooms.length}</span>}</button>
+      <button className="text-button" type="button" onClick={onModels} aria-label="Модели" title="Модели"><Icon name="message" size={16} /><span className="rail-caption">Модели</span></button>
       <button className="text-button" type="button" onClick={onSettings} aria-label="Настройки" aria-keyshortcuts="Control+Alt+M" title="Настройки · Ctrl+Alt+M"><Icon name="settings" size={16} /><span className="rail-caption">Настройки</span></button>
       <button className="text-button" type="button" onClick={onHotkeys} aria-label="Горячие клавиши" aria-keyshortcuts="F1" title="Горячие клавиши · F1"><Icon name="keyboard" size={16} /><span className="rail-caption">Горячие клавиши</span></button>
       <span><Icon name="folder" size={13} />Комнаты хранятся на этом компьютере</span>
