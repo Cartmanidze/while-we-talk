@@ -186,6 +186,8 @@ export interface AppState {
     streaming: boolean;
     firstTokenMs: number | null;
     totalMs: number | null;
+    /** What of the room the model did not see, in words. Absent: it saw everything. */
+    leftOut?: string | null;
   };
   error: string | null;
 }

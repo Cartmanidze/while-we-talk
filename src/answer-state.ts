@@ -1,6 +1,13 @@
 import { commandPending } from './command-pending.ts';
+import { leftOutNote } from './linked-chats.ts';
 import { canRequestAnswer } from './ui-state.ts';
-import type { AppState } from './types';
+import type { AppState, LinkedChat } from './types';
+
+/** The note under the answer: what its model did not see, then the chats the answers go without.
+    `canAsk`: a model is chosen. Without one no answers go, so only the words about this answer stay. */
+export function answerNote(answer: AppState['answer'], chats: LinkedChat[], canAsk: boolean): string {
+  return [answer.leftOut, canAsk && leftOutNote(chats)].filter(Boolean).join(' ');
+}
 
 // Saving the preparation is not here: like the language of a room, it may happen during listening and answers.
 const roomCommands = ['create_room', 'create_room_like', 'open_room', 'rename_room', 'pin_room', 'add_message', 'load_more_history', 'recover_room', 'trash_room', 'restore_room'];

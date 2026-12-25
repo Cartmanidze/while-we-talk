@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type Keyboar
 import { Icon } from './icons';
 import { useAppState } from './use-app-state';
 import { canManageRooms, canStartListening, canSummarizeRoom, hasAudioSource, soundStatus } from './ui-state';
-import { answerControls } from './answer-state';
+import { answerControls, answerNote } from './answer-state';
 import { useLoneKeys } from './use-lone-keys';
 import { useRequest } from './use-request';
 import { ConversationPanel } from './conversation-panel';
@@ -97,8 +97,8 @@ export function App() {
   // Linking a chat follows the rules of the preparation: it may happen during listening and answers.
   const prepLocked = !connected || roomPending;
   const changeChat = (command: 'link_chat' | 'unlink_chat', { program, id }: Pick<LinkedChat, 'program' | 'id'>) => run(command, { roomId: state.activeRoomId, program, id });
-  const leftOut = leftOutNote(state.linkedChats);
-  const prepMark = [prepUnsaved && 'Есть несохранённые изменения', leftOut].filter(Boolean).join('. ');
+  const prepMark = [prepUnsaved && 'Есть несохранённые изменения', leftOutNote(state.linkedChats)].filter(Boolean).join('. ');
+  const setup = answerSetup(state);
   const trashRooms = state.trashRooms ?? [];
   const deletingRoom = deleteTarget && !trashRooms.some(room => room.id === deleteTarget.id) ? state.rooms.find(room => room.id === deleteTarget.id) ?? deleteTarget : null;
   // The limit of ChatGPT is lifted in its settings, so its refusals carry the way there.
@@ -210,7 +210,7 @@ export function App() {
                   chats={<LinkedChatsSection chats={state.linkedChats} locked={prepLocked} pending={pending} onAdd={() => setChatsOpen(true)} onUnlink={chat => changeChat('unlink_chat', chat)} />}
                   locked={prepLocked} saving={pending.has('set_room_prep')} creating={pending.has('create_room_like')} createLocked={roomLocked} createBlockedReason={roomBlockedReason} onSave={prep => run('set_room_prep', { roomId: state.activeRoomId, prep })} onCreateLike={() => run('create_room_like', { roomId: state.activeRoomId })} />
               </div>
-              <AnswerPanel answer={state.answer} folded={folded} onFold={foldAnswer} out={answerOut} onOut={moveAnswer} keys={state.settings.loneKeys} busy={answerBusy && !summaryBusy} enabled={canAnswer} setup={answerSetup(state)} setupBusy={state.busy || changingSettings} blockedReason={answerBlockedReason} note={leftOut} contextStatus={state.contextStatus} onSetup={() => openModels(chosenService(state.settings))} onAnswer={() => requestAnswer()} onDetailed={() => requestAnswer(true)} onCancel={() => void run('cancel_answer')} />
+              <AnswerPanel answer={state.answer} folded={folded} onFold={foldAnswer} out={answerOut} onOut={moveAnswer} keys={state.settings.loneKeys} busy={answerBusy && !summaryBusy} enabled={canAnswer} setup={setup} setupBusy={state.busy || changingSettings} blockedReason={answerBlockedReason} note={answerNote(state.answer, state.linkedChats, !setup)} contextStatus={state.contextStatus} onSetup={() => openModels(chosenService(state.settings))} onAnswer={() => requestAnswer()} onDetailed={() => requestAnswer(true)} onCancel={() => void run('cancel_answer')} />
             </div>
           </>}
       </main>

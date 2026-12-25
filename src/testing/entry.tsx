@@ -400,7 +400,8 @@ Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
   modelsRequest: async () => { state.modelsRequestId = ++menuRequestSequence; await publish(); },
   // Ctrl or Alt in another program has opened that window.
   answerOut: async (out: boolean) => { state.settings.answerOut = out; await publish(); },
-  putAnswer: async (text: string) => { current().answer = { ...structuredClone(emptyState.answer), text, model: 'fixture-model' }; await publish(); },
+  // `leftOut`: what of the room its model did not see.
+  putAnswer: async (text: string, leftOut?: string) => { current().answer = { ...structuredClone(emptyState.answer), text, model: 'fixture-model', leftOut }; await publish(); },
   hotkeyNewRoom: async () => {
     if (state.listening || state.busy) state.error = 'Останови расшифровку и дождись окончания запроса';
     else { create(); Object.assign(state, { focusEntryId: null }); }

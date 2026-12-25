@@ -220,6 +220,24 @@ test('an answer on its way can be stopped, and its end stays in sight', async ({
   await expect(page.getByText('Строка 30: сроки остаются прежними.')).toBeInViewport();
 });
 
+test('an answer says under itself what its model did not see, in both windows', async ({ page }) => {
+  const unseen = 'Модель не видела часть разговора с 17:05 до 17:31: весь он не поместился.';
+  const note = page.locator('.answer-left-out');
+  for (const open of [mainWindow, answerWindow]) {
+    await open(page);
+    await act(page, 'putAnswer', LONG, unseen);
+    await expect(note).toHaveText(unseen);
+    await expect(note).toBeInViewport();
+    // It is about this answer, so it stays when there is nobody to ask for the next one.
+    await act(page, 'disconnectProviders');
+    await expect(page.getByRole('button', { name: /^Открыть модели/ })).toBeVisible();
+    await expect(note).toHaveText(unseen);
+    // The next answer saw everything.
+    await act(page, 'putAnswer', LONG);
+    await expect(note).toHaveCount(0);
+  }
+});
+
 test('without a model the window says so and leads to the models', async ({ page }) => {
   await answerWindow(page);
   await act(page, 'chooseNobody');

@@ -789,8 +789,8 @@ fn show_chat_rooms(view: &mut AppState) {
     let Some(provider) = chosen_service(&view.settings) else { return };
     // Only the list of models tells the window of the chosen one.
     let card = card_of(view, provider);
-    let Some(model) = card.models.iter().find(|model| Some(&model.id) == card.selected_model.as_ref()) else { return };
-    let share = chats_share(&view.room_prep, view.history_total, providers::input_budget(model.context_window));
+    if !card.models.iter().any(|model| Some(&model.id) == card.selected_model.as_ref()) { return; }
+    let share = chats_share(&view.room_prep, view.history_total, budget_of(card, 0));
     let sizes: Vec<usize> = view.linked_chats.iter().map(|chat| chat.bytes).collect();
     for (chat, room) in view.linked_chats.iter_mut().zip(chats::section::rooms(&sizes, share)) { chat.room = Some(room); }
 }
@@ -799,16 +799,121 @@ fn card_of(view: &AppState, provider: ProviderId) -> &ProviderState {
     match provider { ProviderId::Chatgpt => &view.providers.chatgpt, ProviderId::Antigravity => &view.providers.antigravity, ProviderId::Claude => &view.providers.claude }
 }
 
+/// How long a request to the chosen model may be, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Budget {
+    /// The whole request, by what is known of the tokens of its text.
+    whole: usize,
+    /// What the linked chats take their share of: a byte for a token, so a better count does not double every request with a chat.
+    /// Never more than a whole request without pictures.
+    chats: usize,
+}
+
+/// The budget of a request with `pictures` to the model chosen on the card.
+fn budget_of(card: &ProviderState, pictures: usize) -> Budget {
+    let chosen = card.selected_model.as_ref();
+    let window = card.models.iter().find(|model| Some(&model.id) == chosen).and_then(|model| model.context_window);
+    let density = card.density.as_ref().filter(|density| Some(&density.model) == chosen).map(|density| density.bytes);
+    let whole = |pictures| providers::request_budget(window, density, pictures);
+    Budget { whole: whole(pictures), chats: providers::input_budget(window).min(whole(0)) }
+}
+
+/// What the service told about the tokens of a request of `bytes` bytes counts the next requests to the same model.
+fn learn_density(card: &mut ProviderState, model: Option<&str>, bytes: usize, usage: &serde_json::Value) {
+    let (Some(model), Some(density)) = (model, providers::measured_density(bytes, usage)) else { return };
+    if card.density.as_ref().is_some_and(|known| known.refused && known.model == model) { return; }
+    card.density = Some(providers::Density { model: model.into(), bytes: density, refused: false });
+}
+
+/// The service refused a request to `model` as too long, one with `pictures` under a budget of `limit` bytes. Until another
+/// model answers or the app is closed, a token is a byte for this one. When that makes a request no shorter, the window
+/// is smaller than the service told, and a token takes even less. True: a request is now shorter than the refused one,
+/// so it is worth asking again.
+fn shorten_requests(card: &mut ProviderState, model: Option<&str>, pictures: usize, limit: usize) -> bool {
+    let Some(model) = model else { return false };
+    let refused = |bytes| Some(providers::Density { model: model.into(), bytes, refused: true });
+    // A refusal that comes late, to a longer request, does not make the next ones longer again.
+    let known = card.density.as_ref().filter(|density| density.refused && density.model == model).map_or(1.0, |density| density.bytes);
+    for bytes in [1.0, 0.5, 0.25].into_iter().filter(|bytes| *bytes <= known) {
+        card.density = refused(bytes);
+        if budget_of(card, pictures).whole < limit { return true; }
+    }
+    card.density = refused(known);
+    false
+}
+
 /// The part of `budget` that the linked chats may take in a room with this preparation and this many entries.
-fn chats_share(prep: &RoomPrep, entries: usize, budget: usize) -> usize {
-    chats::section::share(compaction::free_space(prep, entries, budget))
+fn chats_share(prep: &RoomPrep, entries: usize, budget: Budget) -> usize {
+    chats::section::share(compaction::free_space(prep, entries, budget.chats))
 }
 
 /// What the linked chats of `room` add to an answer within `budget`, and what they leave of it for the rest.
-fn room_for_chats(chats: &Chats, room: &rooms::Room, budget: usize) -> (String, usize) {
+fn room_for_chats(chats: &Chats, room: &rooms::Room, budget: Budget) -> (String, usize) {
     let section = chats.section(&room.linked_chats, chats_share(&room.prep, room.entries.len(), budget));
-    let left = budget - section.len();
+    let left = budget.whole.saturating_sub(section.len());
     (section, left)
+}
+
+/// What an answer sends: the linked chats, then the room.
+#[derive(Debug, PartialEq, Eq)]
+struct AnswerRequest {
+    linked: String,
+    prompt: String,
+    /// The linked chats gave way to the conversation: less of them goes than their rows promise.
+    chats_gave_way: bool,
+    /// The first and the last entry that the model does not see whole.
+    missing: Option<(usize, usize)>,
+    /// Why the button could not compress the conversation.
+    failed: Option<Failure>,
+}
+
+/// The request of an answer within `budget`. Something always goes: the only refusal is a preparation longer than the model.
+/// When the conversation does not fit, the linked chats give way first, up to three quarters of what they usually take,
+/// while the first of them still goes.
+/// Then, with `may_compress`, the button compresses the conversation: `compress` gets the bytes left for the room and gives
+/// its prompt. Without it, or when it fails, the oldest entries stay out. `memory` is the memory of the room as saved now.
+async fn answer_request<F: std::future::Future<Output = Result<String, Failure>>>(chats: &Chats, room: &rooms::Room, budget: Budget,
+    memory: impl Fn() -> context::MemoryCheckpoint, may_compress: bool, compress: impl FnOnce(usize) -> F) -> Result<AnswerRequest, Failure> {
+    let (usual, left) = room_for_chats(chats, room, budget);
+    let least = (usual.len() / 4).max(chats::section::LEAST).min(usual.len());
+    let checkpoint = memory();
+    let whole = |left: usize| context::ready_prompt(&room.entries, &checkpoint, left, false, &room.prep);
+    if let Some(prompt) = whole(left) {
+        return Ok(AnswerRequest { linked: usual, prompt, chats_gave_way: false, missing: None, failed: None });
+    }
+    if let Some(prompt) = whole(budget.whole.saturating_sub(least)) {
+        // It did not fit beside the usual chats, so what is left for them is less than usual.
+        let linked = chats.section(&room.linked_chats, budget.whole - prompt.len());
+        return Ok(AnswerRequest { linked, prompt, chats_gave_way: true, missing: None, failed: None });
+    }
+    let mut failed = None;
+    if may_compress {
+        match compress(left).await {
+            Ok(prompt) => return Ok(AnswerRequest { linked: usual, prompt, chats_gave_way: false, missing: None, failed: None }),
+            // Without the compression the answer is worth asking for only while the service may still give one.
+            // A part that was too long goes again under a shorter budget, as an answer does.
+            Err(failure) if matches!(failure.kind, FailureKind::Unavailable | FailureKind::Refused) && !failure.is_too_long() => failed = Some(failure),
+            Err(failure) => return Err(failure),
+        }
+    }
+    let takes = usual.len();
+    let linked = if least < takes { chats.section(&room.linked_chats, least) } else { usual };
+    let newest = context::newest_prompt(&room.entries, &memory(), budget.whole.saturating_sub(linked.len()), &room.prep)
+        .ok_or_else(|| Failure::refused(context::PREP_TOO_LARGE))?;
+    Ok(AnswerRequest { chats_gave_way: linked.len() < takes, linked, prompt: newest.prompt, missing: newest.missing, failed })
+}
+
+/// What stands under an answer that went without a part of the conversation or with less of the linked chats than usual.
+/// `gave_up`: the button has failed to compress, now or for an answer before, and does not try again by itself.
+fn left_out(entries: &[core::TranscriptEntry], request: &AnswerRequest, gave_up: bool) -> Option<String> {
+    let mut words = Vec::new();
+    if let Some(missing) = request.missing {
+        words.push(context::missing_note(entries, missing, &chrono::Local));
+        // A summary always compresses, and with it the button may try again.
+        if gave_up { words.push("Сжать его не вышло. Чтобы попробовать ещё раз, нажми \"Подвести итог\".".into()); }
+    }
+    if request.chats_gave_way { words.push("Из привязанных чатов вошло меньше обычного: не хватило места.".into()); }
+    (!words.is_empty()).then(|| words.join(" "))
 }
 
 /// The service for «Получить ответ» and «Подвести итог», or what to say when nobody answers.
@@ -1290,13 +1395,13 @@ fn spawn_translation(this: Arc<Backend>, app: tauri::AppHandle) {
 /// The service for answers and the budget of its model, if a background compression may use it now: only a service
 /// that works. An answer on its way, the room and listening are not its business: the compression goes beside
 /// an answer, and `Compactor` knows about listening.
-fn compaction_service(view: &AppState) -> Option<(ProviderId, usize)> {
+fn compaction_service(view: &AppState) -> Option<(ProviderId, Budget)> {
     let provider = chosen_service(&view.settings)?;
     let card = card_of(view, provider);
     // A short change of connection would cancel it at once.
     if card.phase != Phase::Working || card.loading { return None; }
-    let model = card.selected_model.as_ref()?;
-    Some((provider, providers::input_budget(card.models.iter().find(|m| &m.id == model).and_then(|m| m.context_window))))
+    card.selected_model.as_ref()?;
+    Some((provider, budget_of(card, 0)))
 }
 
 /// Compresses the beginning of a long conversation in the background while listening runs, so «Получить ответ»
@@ -1309,16 +1414,16 @@ fn spawn_compaction(this: Arc<Backend>, app: tauri::AppHandle) {
             while !this.closing.load(Ordering::Acquire) {
                 let Some((provider, budget)) = compaction_service(&this.view.lock().unwrap()) else { break };
                 // An answer gives a part of the request to the linked chats, and the history gets the rest.
-                let budget = this.session.lock().unwrap().room.as_ref().map_or(budget, |room| room_for_chats(&this.chats, room, budget).1);
+                let left = this.session.lock().unwrap().room.as_ref().map_or(budget.whole, |room| room_for_chats(&this.chats, room, budget).1);
                 let chosen = || chosen_service(&this.view.lock().unwrap().settings) == Some(provider);
-                let Some((lane, job)) = this.turns.background_job(provider, budget, chosen) else { break };
+                let Some((lane, job)) = this.turns.background_job(provider, left, chosen) else { break };
                 // Only a job that began changes the footer.
                 this.sync_room(&this.session.lock().unwrap());
                 this.emit(&app);
                 let service = ("сервис", service_name(job.provider).to_string());
                 journal::write(journal::Part::Compression, "начато", &[service.clone()]);
                 let started = Instant::now();
-                let result = run_compaction(&this, &app, &job).await;
+                let result = run_compaction(&this, &app, &job, budget.whole).await;
                 let took = ("длительность", journal::seconds(started.elapsed()));
                 match &result {
                     Ok(()) => journal::write(journal::Part::Compression, "завершено", &[took]),
@@ -1338,13 +1443,35 @@ fn spawn_compaction(this: Arc<Backend>, app: tauri::AppHandle) {
     });
 }
 
+/// What the journal says about one request of a compression: sizes only, never the text.
+/// Two lines of one part: the retelling came out too long, and the second request shortened it.
+fn part_details(provider: ProviderId, chunk: &context::SummaryChunk, took: Duration, result: &Result<String, Failure>) -> Vec<(&'static str, String)> {
+    let last = (chunk.to_entry + usize::from(chunk.to_byte > 0)).saturating_sub(1);
+    let mut details = vec![
+        ("сервис", service_name(provider).to_string()), ("часть", chunk.id.to_string()), ("реплики", format!("{}-{last}", chunk.from_entry)),
+        ("запрос", format!("{}Б", chunk.prompt.len())), ("пересказ", result.as_ref().map_or("нет".into(), |text| format!("{}Б", text.len()))),
+        ("предел", format!("{}Б", chunk.limit)), ("длительность", journal::seconds(took)),
+    ];
+    details.extend(result.as_ref().err().map(failure_details).unwrap_or_default());
+    details
+}
+
 /// Compresses `job` with the service it was made for and shows each saved part in the window.
-async fn run_compaction(this: &Arc<Backend>, app: &tauri::AppHandle, job: &compaction::Job) -> Result<(), Failure> {
+/// `limit`: the whole budget of a request when the job began.
+async fn run_compaction(this: &Arc<Backend>, app: &tauri::AppHandle, job: &compaction::Job, limit: usize) -> Result<(), Failure> {
     compress_job(&this.session, job,
-        |prompt, cancel| {
+        |chunk, cancel| {
             let (this, app, provider) = (this.clone(), app.clone(), job.provider);
             async move {
-                let result = this.clients().compress(provider, &prompt, cancel.clone()).await;
+                let started = Instant::now();
+                let result = this.clients().compress(provider, &chunk.prompt, cancel.clone()).await;
+                journal::write(journal::Part::Compression, "часть", &part_details(provider, &chunk, started.elapsed(), &result));
+                if result.as_ref().is_err_and(Failure::is_too_long) {
+                    let mut view = this.view.lock().unwrap();
+                    let card = Backend::provider_ui(&mut view, provider);
+                    let model = card.selected_model.clone();
+                    shorten_requests(card, model.as_deref(), 0, limit);
+                }
                 // A part cancelled for a room, a connection or an answer says nothing about the service.
                 if result.is_ok() || !cancel.load(Ordering::Acquire) {
                     // An answer beside it may hold the client for long: then its end brings the catalog to the card.
@@ -1369,16 +1496,16 @@ async fn run_compaction(this: &Arc<Backend>, app: &tauri::AppHandle, job: &compa
 async fn compress_job<F: std::future::Future<Output = Result<String, Failure>>>(
     session: &Mutex<RoomSession>,
     job: &compaction::Job,
-    send: impl Fn(String, Arc<AtomicBool>) -> F,
+    send: impl Fn(context::SummaryChunk, Arc<AtomicBool>) -> F,
     show: impl Fn(&RoomSession, Result<(), Failure>) -> Result<(), Failure>,
     emit: impl Fn(),
     closing: impl Fn() -> bool,
 ) -> Result<(), Failure> {
-    context::compress_with(job.entries.clone(), job.checkpoint.clone(), job.target, job.budget,
+    context::compress_with(job.entries.clone(), job.checkpoint.clone(), job.target, job.limits,
         |chunk| {
             let go_on = session.lock().unwrap().compaction_may_go_on(job);
             if !go_on { job.cancel.store(true, Ordering::Release); }
-            let request = go_on.then(|| send(chunk.prompt, job.cancel.clone()));
+            let request = go_on.then(|| send(chunk, job.cancel.clone()));
             async move {
                 match request {
                     Some(request) => request.await,
@@ -1970,7 +2097,9 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
     tauri::async_runtime::spawn(async move {
         let mut started = Instant::now();
         // What the journal line of this request counts: sizes only, never the text.
-        let (mut request_bytes, mut picture_count, mut letters) = (0usize, 0usize, 0usize);
+        let (mut request_bytes, mut limit, mut picture_count, mut letters) = (0usize, 0usize, 0usize, 0usize);
+        // The entries the model did not see whole, and the tokens of the request by the count of the service.
+        let (mut missing, mut tokens) = (0usize, 0u64);
         // The same about the linked chats: how much of them went and how long the reading took.
         let mut chats_sent = None;
         let mut turn = None;
@@ -1986,16 +2115,14 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
             turn = Some(hold);
             started = Instant::now();
             // Only a check tells the models of a service and their windows.
-            let budget = {
+            {
                 let mut view = this.view.lock().unwrap();
                 let card = Backend::provider_ui(&mut view, provider);
                 if let Some(refusal) = not_ready(provider, phase, &card.status) { return Err(refusal); }
                 chosen_model = card.selected_model.clone();
-                let window = card.models.iter().find(|m| Some(&m.id) == chosen_model.as_ref()).and_then(|m| m.context_window);
                 view.context_status = gathering.into();
                 if !summary { view.answer.model = chosen_model.clone(); }
-                providers::input_budget(window)
-            };
+            }
             this.emit(&app);
             asked = true;
             let stream_app = app.clone(); let stream_this = this.clone(); let stream_cancel = cancel.clone();
@@ -2007,31 +2134,65 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
             });
             let (room, store) = { let session = this.session.lock().unwrap();
                 (session.room.clone().ok_or_else(|| Failure::refused("Комната не открыта"))?, session.store.clone()) };
+            // An answer shows the model the screenshots it has not seen; a summary works with the text.
+            let (images, note, seen) = if summary { (Vec::new(), String::new(), false) } else { screenshots_for(&store, &room, provider) };
+            let note = task_note(summary, detailed, &note);
             // The linked chats go on beside the room: an answer takes what was said there up to now. A summary is about the room alone.
-            let (linked, budget) = if summary || room.linked_chats.is_empty() { (String::new(), budget) } else {
+            if !summary && !room.linked_chats.is_empty() {
                 let reading = Instant::now();
                 let (backend, handle, links) = (this.clone(), app.clone(), room.linked_chats.clone());
                 // A chat that could not be read does not stop the answer: its row says so.
                 let _ = tauri::async_runtime::spawn_blocking(move || backend.refresh_chats(&handle, &links)).await;
                 check_generation(&this, &cancel)?;
-                let (linked, left) = room_for_chats(&this.chats, &room, budget);
-                chats_sent = Some((linked.len(), reading.elapsed()));
-                (linked, left)
+                chats_sent = Some((0, reading.elapsed()));
+            }
+            let (through, picture_total) = (room.entries.len(), images.len());
+            let (answer, unseen) = loop {
+                let attempt: Result<_, Failure> = async {
+                    let budget = budget_of(card_of(&this.view.lock().unwrap(), provider), picture_total);
+                    limit = budget.whole;
+                    // The budget counts the whole note.
+                    let budget = Budget { whole: budget.whole.saturating_sub(note.len() + 1), ..budget };
+                    let (linked, prompt, unseen) = if summary {
+                        (String::new(), prepare_context(&this, &app, provider, &cancel, budget.whole, true, &room).await?, None)
+                    } else {
+                        let may_compress = this.session.lock().unwrap().compactor.button_may_compress();
+                        let request = answer_request(&this.chats, &room, budget, || saved_memory(&this.session, &room), may_compress,
+                            |left| prepare_context(&this, &app, provider, &cancel, left, false, &room)).await?;
+                        if let Some(failure) = &request.failed {
+                            // The next answers do not wait for it again, even if this one never comes.
+                            this.session.lock().unwrap().compactor.button_failed();
+                            journal::write(journal::Part::Compression, "не удалось", &[vec![("сервис", service_name(provider).into())], failure_details(failure)].concat());
+                        }
+                        let unseen = left_out(&room.entries, &request, this.session.lock().unwrap().compactor.button_gave_up());
+                        missing = request.missing.map_or(0, |(first, last)| last + 1 - first);
+                        if let Some((bytes, _)) = &mut chats_sent { *bytes = request.linked.len(); }
+                        // The person reads the answer as it comes, so what it goes without stands under it from the start.
+                        { let mut view = this.view.lock().unwrap(); view.answer.left_out = unseen.clone(); view.context_status = gathering.into(); }
+                        this.emit(&app);
+                        (request.linked, request.prompt, unseen)
+                    };
+                    let prompt = linked + &context::with_task_note(&prompt, &note);
+                    check_generation(&this, &cancel)?;
+                    // Explicit room history is authoritative; CLI hidden history must not leak between tasks.
+                    this.clients().reset_context(provider).await?;
+                    check_generation(&this, &cancel)?;
+                    (request_bytes, picture_count) = (prompt.len(), picture_total);
+                    let answer = this.clients().answer(provider, &prompt, &images, on_delta.clone(), cancel.clone(), detailed).await?;
+                    Ok((answer, unseen))
+                }.await;
+                match attempt {
+                    // The service counts more tokens than the app, or its model takes less than it told: once more, shorter.
+                    // It may be a part of the compression, so the journal names the budget and not the size.
+                    Err(failure) if failure.is_too_long() && shorten_requests(Backend::provider_ui(&mut this.view.lock().unwrap(), provider), chosen_model.as_deref(), picture_total, limit) =>
+                        journal::write(journal::Part::Answer, "запрос слишком длинный", &[("сервис", service_name(provider).into()), ("предел", format!("{limit}Б"))]),
+                    attempt => break attempt?,
+                }
             };
-            // An answer shows the model the screenshots it has not seen; a summary works with the text.
-            let (images, note, seen) = if summary { (Vec::new(), String::new(), false) } else { screenshots_for(&store, &room, provider) };
-            // The budget counts the whole note.
-            let note = task_note(summary, detailed, &note);
-            let budget = budget.saturating_sub(images.len() * screenshot::BUDGET_PER_PICTURE + note.len() + 1);
-            let (prompt, through) = prepare_context(&this, &app, provider, &cancel, budget, summary, room).await?;
-            let prompt = linked + &context::with_task_note(&prompt, &note);
-            check_generation(&this, &cancel)?;
-            // Explicit room history is authoritative; CLI hidden history must not leak between tasks.
-            this.clients().reset_context(provider).await?;
-            check_generation(&this, &cancel)?;
-            (request_bytes, picture_count) = (prompt.len(), images.len());
-            let answer = this.clients().answer(provider, &prompt, &images, on_delta, cancel.clone(), detailed).await?;
             letters = answer.text.chars().count();
+            tokens = providers::input_tokens(&answer.usage);
+            // Pictures take tokens that are not of the text.
+            if images.is_empty() { learn_density(Backend::provider_ui(&mut this.view.lock().unwrap(), provider), chosen_model.as_deref(), request_bytes, &answer.usage); }
             check_generation(&this, &cancel)?;
             let mut session = this.session.lock().unwrap();
             check_generation(&this, &cancel)?;
@@ -2042,7 +2203,7 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
                 if seen { session.screenshots_shown(through); }
                 let first_ms = this.view.lock().unwrap().answer.first_token_ms;
                 session.add_answer(AnswerState { text: answer.text, model: Some(answer.model), streaming: false,
-                    first_token_ms: first_ms, total_ms: Some(started.elapsed().as_secs_f64() * 1000.0) })
+                    first_token_ms: first_ms, total_ms: Some(started.elapsed().as_secs_f64() * 1000.0), left_out: unseen })
             };
             let saved = this.sync_saved_room(&session, saved).map_err(Failure::refused);
             if !summary { if let Some(room) = &session.room { this.view.lock().unwrap().answer = room.answer.clone(); } }
@@ -2059,7 +2220,8 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
             let mut details = vec![("сервис", service_name(provider).to_string()), ("модель", chosen_model.unwrap_or_else(|| "нет".into()))];
             if !summary { details.push(("режим", if detailed { "подробный" } else { "быстрый" }.to_string())); }
             details.extend([
-                ("запрос", format!("{request_bytes}Б")), ("снимков", picture_count.to_string()),
+                ("запрос", format!("{request_bytes}Б")), ("предел", format!("{limit}Б")), ("токенов", if tokens > 0 { tokens.to_string() } else { "нет".into() }),
+                ("не_вошло_реплик", missing.to_string()), ("снимков", picture_count.to_string()),
                 ("первые_слова", first.map_or("нет".to_string(), |ms| journal::seconds(Duration::from_secs_f64(ms / 1000.0)))),
                 ("всего", journal::seconds(started.elapsed())), ("знаков", letters.to_string()),
                 ("исход", if cancelled { "отменён" } else if result.is_err() { "ошибка" } else { "готов" }.to_string()),
@@ -2110,25 +2272,26 @@ fn screenshots_for(store: &rooms::RoomStore, room: &rooms::Room, provider: Provi
     (images, note, true)
 }
 
+/// The memory of `room` as it is saved now: the background compression moves it on while a request is made.
+/// `room` is the copy taken when the request began, so a memory of another room or of later entries is not for it.
+fn saved_memory(session: &Mutex<RoomSession>, room: &rooms::Room) -> context::MemoryCheckpoint {
+    let session = session.lock().unwrap();
+    let saved = session.room.as_ref().filter(|open| open.id == room.id && open.memory_through <= room.entries.len()).unwrap_or(room);
+    context::MemoryCheckpoint { memory: saved.memory.clone(), through: saved.memory_through }
+}
+
+/// The prompt of an answer (with `summary`, of a summary) about the whole conversation: what does not fit `budget` the button compresses.
+/// `room` is the copy taken when the request began: a request already on its way keeps the preparation it started with.
 async fn prepare_context(this: &Arc<Backend>, app: &tauri::AppHandle, provider: ProviderId,
-    cancel: &Arc<AtomicBool>, budget: usize, summary: bool, room: rooms::Room) -> Result<(String, usize), Failure> {
+    cancel: &Arc<AtomicBool>, budget: usize, summary: bool, room: &rooms::Room) -> Result<String, Failure> {
     let entry_count = room.entries.len();
-    // `room` is the copy taken when the request began: an answer already on its way keeps the preparation it started with.
-    let checkpoint = context::MemoryCheckpoint { memory: room.memory.clone(), through: room.memory_through };
-    // The usual way during a call: the background compression already keeps the request within the window.
-    if let Some(prompt) = context::ready_prompt(&room.entries, &checkpoint, budget, summary, &room.prep) {
-        return Ok((prompt, entry_count));
+    if let Some(prompt) = context::ready_prompt(&room.entries, &saved_memory(&this.session, room), budget, summary, &room.prep) {
+        return Ok(prompt);
     }
     // The button compresses itself. It waits for a background compression on its way, and none begins until it ends.
     let _button = this.turns.await_compaction(provider, || cancel.load(Ordering::Acquire) || this.closing.load(Ordering::Acquire)).await?;
-    // Meanwhile the background compression may have moved the memory on: the fresh one, while it is still this room's.
-    let checkpoint = {
-        let session = this.session.lock().unwrap();
-        session.room.as_ref().filter(|open| open.id == room.id && open.memory_through <= entry_count)
-            .map(|open| context::MemoryCheckpoint { memory: open.memory.clone(), through: open.memory_through })
-            .unwrap_or(checkpoint)
-    };
-    let prepared = context::prepare_with(room.entries, checkpoint, budget, summary, &room.prep,
+    // Meanwhile the background compression may have moved the memory on.
+    context::prepare_with(room.entries.clone(), saved_memory(&this.session, room), budget, summary, &room.prep,
         |chunk| {
             let this = this.clone(); let app = app.clone(); let cancel = cancel.clone();
             async move {
@@ -2136,7 +2299,10 @@ async fn prepare_context(this: &Arc<Backend>, app: &tauri::AppHandle, provider: 
                 this.view.lock().unwrap().context_status = format!("Сжимаю историю · часть {}, реплика {} из {}", chunk.id,
                     (chunk.to_entry + usize::from(chunk.to_byte > 0)).min(entry_count), entry_count);
                 this.emit(&app);
-                this.clients().compress(provider, &chunk.prompt, cancel).await
+                let started = Instant::now();
+                let result = this.clients().compress(provider, &chunk.prompt, cancel).await;
+                journal::write(journal::Part::Compression, "часть", &part_details(provider, &chunk, started.elapsed(), &result));
+                result
             }
         },
         |checkpoint| {
@@ -2146,8 +2312,7 @@ async fn prepare_context(this: &Arc<Backend>, app: &tauri::AppHandle, provider: 
             this.sync_saved_room(&session, saved).map_err(Failure::refused)
         },
         || cancel.load(Ordering::Acquire) || this.closing.load(Ordering::Acquire),
-    ).await?;
-    Ok((prepared.prompt, prepared.through))
+    ).await
 }
 
 #[tauri::command]
@@ -3156,9 +3321,10 @@ mod close_tests {
         view.settings.provider = "claude".into();
         view.providers.claude = ProviderState { phase: Phase::Working, selected_model: Some("sonnet".into()),
             models: vec![UiModel { id: "sonnet".into(), name: "Sonnet".into(), context_window: Some(200_000) }], ..Default::default() };
-        assert_eq!(compaction_service(&view), Some((ProviderId::Claude, 160_000)));
+        let budget = Budget { whole: 320_000, chats: 160_000 };
+        assert_eq!(compaction_service(&view), Some((ProviderId::Claude, budget)));
         view.busy = true;
-        assert_eq!(compaction_service(&view), Some((ProviderId::Claude, 160_000)), "сжатие идёт и во время ответа");
+        assert_eq!(compaction_service(&view), Some((ProviderId::Claude, budget)), "сжатие идёт и во время ответа");
         view.providers.claude.loading = true;
         assert_eq!(compaction_service(&view), None);
         view.providers.claude.loading = false;
@@ -3169,7 +3335,73 @@ mod close_tests {
         view.settings.provider = "antigravity".into();
         view.providers.antigravity = ProviderState { phase: Phase::Working, selected_model: Some("agy".into()),
             models: vec![UiModel { id: "agy".into(), name: "Agy".into(), context_window: None }], ..Default::default() };
-        assert_eq!(compaction_service(&view), Some((ProviderId::Antigravity, 52_428)));
+        assert_eq!(compaction_service(&view), Some((ProviderId::Antigravity, Budget { whole: 52_428, chats: 52_428 })));
+    }
+    #[test]
+    fn the_tokens_told_for_one_model_do_not_count_for_another() {
+        let mut card = ProviderState { selected_model: Some("sonnet".into()),
+            models: ["sonnet", "opus"].map(|id| UiModel { id: id.into(), name: id.into(), context_window: Some(200_000) }).into(), ..Default::default() };
+        let told = |tokens: usize| serde_json::json!({ "input_tokens": tokens });
+        assert_eq!(budget_of(&card, 0), Budget { whole: 320_000, chats: 160_000 });
+        learn_density(&mut card, Some("sonnet"), 60_000, &told(15_000));
+        assert_eq!(budget_of(&card, 0), Budget { whole: 480_000, chats: 160_000 }, "доля чатов прежняя");
+        assert_eq!(budget_of(&card, 2).whole, (160_000 - 6_000) * 3);
+        // A request too short to learn from, or without the count, forgets nothing.
+        learn_density(&mut card, Some("sonnet"), 100, &told(90));
+        learn_density(&mut card, Some("sonnet"), 60_000, &serde_json::Value::Null);
+        assert_eq!(budget_of(&card, 0).whole, 480_000);
+        card.selected_model = Some("opus".into());
+        assert_eq!(budget_of(&card, 0).whole, 320_000);
+        // The catalog of a check leaves it on the card.
+        card.selected_model = Some("sonnet".into());
+        let models = vec![providers::ModelOption { id: "sonnet".into(), name: "Sonnet".into(), context_window: Some(200_000) }];
+        show_catalog(&mut card, Catalog { connected: true, selected: Some("sonnet".into()), models, ..Default::default() });
+        assert_eq!(budget_of(&card, 0).whole, 480_000);
+    }
+    fn told_window(context_window: Option<usize>) -> ProviderState {
+        ProviderState { selected_model: Some("sonnet".into()),
+            models: vec![UiModel { id: "sonnet".into(), name: "Sonnet".into(), context_window }], ..Default::default() }
+    }
+    #[test]
+    fn a_request_refused_as_too_long_makes_the_next_ones_shorter_for_good() {
+        let mut card = told_window(Some(200_000));
+        assert!(shorten_requests(&mut card, Some("sonnet"), 0, 320_000));
+        assert_eq!(budget_of(&card, 0).whole, 160_000, "байт за токен");
+        // Another request went under the old budget, and its refusal came later: it may go again too, no shorter than the first one.
+        assert!(shorten_requests(&mut card, Some("sonnet"), 0, 320_000));
+        assert_eq!(budget_of(&card, 0).whole, 160_000);
+        learn_density(&mut card, Some("sonnet"), 60_000, &serde_json::json!({ "input_tokens": 15_000 }));
+        assert_eq!(budget_of(&card, 0).whole, 160_000);
+        // Another model starts from what is usual.
+        learn_density(&mut card, Some("opus"), 60_000, &serde_json::json!({ "input_tokens": 15_000 }));
+        assert_eq!(budget_of(&card, 0).whole, 320_000);
+        assert!(!shorten_requests(&mut card, None, 0, 320_000));
+    }
+    #[test]
+    fn a_window_smaller_than_the_service_told_is_found_step_by_step() {
+        // The longest request is shorter than the window by any count, so the count is not to blame.
+        let mut card = told_window(Some(1_000_000));
+        for (limit, next) in [(800_000, 400_000), (400_000, 200_000)] {
+            assert_eq!(budget_of(&card, 0).whole, limit);
+            assert!(shorten_requests(&mut card, Some("sonnet"), 0, limit));
+            assert_eq!(budget_of(&card, 0), Budget { whole: next, chats: next }, "чатам не больше, чем всему запросу");
+        }
+        // Then it is about something else. The next request does not go the whole way again, and a late refusal changes nothing.
+        assert!(!shorten_requests(&mut card, Some("sonnet"), 0, 200_000));
+        assert_eq!(budget_of(&card, 0).whole, 200_000);
+        assert!(shorten_requests(&mut card, Some("sonnet"), 0, 800_000));
+        assert_eq!(budget_of(&card, 0).whole, 200_000);
+        // Pictures take their part of the window, and the chats promise the same with them and without.
+        let mut card = told_window(Some(200_000));
+        learn_density(&mut card, Some("sonnet"), 60_000, &serde_json::json!({ "input_tokens": 44_000 }));
+        let limit = budget_of(&card, 2).whole;
+        assert!((154_001..160_000).contains(&limit) && shorten_requests(&mut card, Some("sonnet"), 2, limit), "{limit}");
+        assert_eq!(budget_of(&card, 2), Budget { whole: 154_000, chats: 160_000 });
+        // A model that has not told its window gets the least at once. Once it tells, a byte is a token.
+        let mut card = told_window(None);
+        assert!(!shorten_requests(&mut card, Some("sonnet"), 0, 52_428));
+        card.models[0].context_window = Some(200_000);
+        assert_eq!(budget_of(&card, 0).whole, 160_000);
     }
     #[test]
     fn the_answer_button_says_what_is_missing() {
@@ -3241,6 +3473,8 @@ mod chat_tests {
     use chats::{ChatRow, ChatState, Homes};
 
     const ID: &str = "11111111-1111-4111-8111-111111111111";
+    /// The budget of a model that has not told its window.
+    const UNKNOWN: Budget = Budget { whole: 52_428, chats: 52_428 };
 
     /// Claude answers with a model of this window. The room has a small chat, a lost one and a big one.
     fn answering(window: Option<usize>) -> AppState {
@@ -3280,11 +3514,13 @@ mod chat_tests {
     }
 
     /// A folder with a chat of Claude Code of 200 KB, and a room linked to it.
-    fn linked_room() -> (PathBuf, Chats, RoomSession) {
+    fn linked_room() -> (PathBuf, Chats, RoomSession) { linked_room_of(200) }
+    /// The same with a chat of so many messages, a kilobyte each.
+    fn linked_room_of(messages: usize) -> (PathBuf, Chats, RoomSession) {
         let folder = std::env::temp_dir().join(format!("sobesednik-chats-{:032x}", rand::random::<u128>()));
         fs::create_dir_all(folder.join("claude/projects/shop")).unwrap();
         let line = |index: usize| serde_json::json!({"type": "user", "cwd": "/srv/shop", "message": {"content": format!("#{index} {}", "x".repeat(1_000))}});
-        fs::write(folder.join(format!("claude/projects/shop/{ID}.jsonl")), (0..200).map(|index| format!("{}\n", line(index))).collect::<String>()).unwrap();
+        fs::write(folder.join(format!("claude/projects/shop/{ID}.jsonl")), (0..messages).map(|index| format!("{}\n", line(index))).collect::<String>()).unwrap();
         let chats = Chats::new(Homes { claude_code: Some(folder.join("claude")), codex: None });
         let link = chats.find(Program::ClaudeCode, ID).unwrap();
         chats.refresh(std::slice::from_ref(&link));
@@ -3301,12 +3537,12 @@ mod chat_tests {
         for index in 0..30 { session.add_utterance("system", &format!("Реплика {index}"), Instant::now()).unwrap(); }
         let mut room = session.room.clone().unwrap();
         for window in [None, Some(200_000)] {
-            let budget = providers::input_budget(window);
+            let budget = budget_of(&answering(window).providers.claude, 0);
             let (section, left) = room_for_chats(&chats, &room, budget);
-            assert_eq!(section.len() + left, budget);
-            assert!(section.len() > budget / 5, "{}", section.len());
+            assert_eq!(section.len() + left, budget.whole);
+            assert!(section.len() > budget.chats / 5, "{}", section.len());
             let request = section + &context::answer_prompt(&room.entries, "", 0, left, &room.prep).unwrap();
-            assert!(request.len() <= budget);
+            assert!(request.len() <= budget.whole);
             let (before, after) = request.split_once("--- КОНЕЦ ЧАТОВ ---\n\n").unwrap();
             assert!(before.contains("#199 ") && after.starts_with("Задача: ") && after.contains("Реплика 29"));
         }
@@ -3315,11 +3551,11 @@ mod chat_tests {
         view.history_total = room.entries.len();
         view.linked_chats = vec![chats.row(&room.linked_chats[0])];
         show_chat_rooms(&mut view);
-        let section = room_for_chats(&chats, &room, providers::input_budget(Some(200_000))).0;
+        let section = room_for_chats(&chats, &room, budget_of(&view.providers.claude, 0)).0;
         let promised = view.linked_chats[0].room.unwrap();
         assert!(section.len() > promised - 1_500 && section.len() < promised + 1_500, "{} и {promised}", section.len());
         room.linked_chats.clear();
-        assert_eq!(room_for_chats(&chats, &room, 52_428), (String::new(), 52_428));
+        assert_eq!(room_for_chats(&chats, &room, UNKNOWN), (String::new(), 52_428));
         drop(session);
         fs::remove_dir_all(folder).unwrap();
     }
@@ -3329,7 +3565,7 @@ mod chat_tests {
         let (folder, chats, session) = linked_room();
         let mut room = session.room.clone().unwrap();
         room.prep.context = "x".repeat(26_000);
-        assert_eq!(room_for_chats(&chats, &room, 52_428), (String::new(), 52_428));
+        assert_eq!(room_for_chats(&chats, &room, UNKNOWN), (String::new(), 52_428));
         drop(session);
         fs::remove_dir_all(folder).unwrap();
     }
@@ -3339,10 +3575,205 @@ mod chat_tests {
         let (folder, chats, mut session) = linked_room();
         for index in 0..45 { session.add_utterance("user", &format!("{index}: {}", "слово ".repeat(25)), Instant::now()).unwrap(); }
         session.compactor.set_listening(true);
-        let budget = providers::input_budget(None);
-        assert!(session.next_compaction(ProviderId::Claude, budget).is_none(), "без чатов история ещё помещается");
-        let left = room_for_chats(&chats, session.room.as_ref().unwrap(), budget).1;
+        assert!(session.next_compaction(ProviderId::Claude, UNKNOWN.whole).is_none(), "без чатов история ещё помещается");
+        let left = room_for_chats(&chats, session.room.as_ref().unwrap(), UNKNOWN).1;
         assert!(session.next_compaction(ProviderId::Claude, left).is_some());
+        drop(session);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Adds entries until an answer of the whole conversation takes at least `bytes`.
+    fn talk(session: &mut RoomSession, bytes: usize) {
+        // Straight into the room: a write to the disk for each of hundreds of phrases takes seconds.
+        let entries = &mut session.room.as_mut().unwrap().entries;
+        loop {
+            let left = bytes.saturating_sub(context::fixed_len(&RoomPrep::default(), entries.len()) + context::history_len(entries, 0));
+            if left == 0 { break; }
+            // None of them takes 500 bytes, so the last ones go one by one.
+            for index in entries.len()..entries.len() + (left / 500).max(1) {
+                let source = if index % 2 == 0 { "user" } else { "system" }.into();
+                entries.push(core::TranscriptEntry { source, text: format!("<{index}> {}", "слово ".repeat(25)), at: "2026-12-25T10:00:00Z".into(), ..Default::default() });
+            }
+        }
+        session.conversation = core::Conversation::from_entries(entries.clone());
+    }
+    fn memory_of(session: &RoomSession) -> context::MemoryCheckpoint {
+        let room = session.room.as_ref().unwrap();
+        context::MemoryCheckpoint { memory: room.memory.clone(), through: room.memory_through }
+    }
+    /// The request of an answer in the room of `session`, and how many times the button compressed for it.
+    async fn asked(chats: &Chats, session: &RoomSession, budget: Budget, may_compress: bool, compressed: Result<String, Failure>) -> (Result<AnswerRequest, Failure>, Vec<usize>) {
+        let calls = Mutex::new(Vec::new());
+        let request = answer_request(chats, session.room.as_ref().unwrap(), budget, || memory_of(session), may_compress,
+            |budget| { calls.lock().unwrap().push(budget); std::future::ready(compressed) }).await;
+        (request, calls.into_inner().unwrap())
+    }
+    fn total(request: &AnswerRequest) -> usize { request.linked.len() + request.prompt.len() }
+    fn unused() -> Result<String, Failure> { Err(Failure::refused("Сжатие не нужно")) }
+
+    #[tokio::test]
+    async fn the_linked_chats_give_way_before_anything_is_compressed_or_left_out() {
+        let (folder, chats, mut session) = linked_room();
+        let usual = room_for_chats(&chats, session.room.as_ref().unwrap(), UNKNOWN).0.len();
+        talk(&mut session, 20_000);
+        let (request, calls) = asked(&chats, &session, UNKNOWN, true, unused()).await;
+        let request = request.unwrap();
+        assert!(!request.chats_gave_way && request.linked.len() + 200 > usual, "{} из {usual}", request.linked.len());
+        // The conversation takes a part of the room of the chats, and all of it goes.
+        talk(&mut session, 52_428 - usual / 2);
+        let last = session.room.as_ref().unwrap().entries.len() - 1;
+        let (shorter, more) = asked(&chats, &session, UNKNOWN, true, unused()).await;
+        let shorter = shorter.unwrap();
+        assert!(shorter.chats_gave_way && shorter.linked.len() * 4 >= usual && shorter.linked.len() < usual, "{} из {usual}", shorter.linked.len());
+        assert!(total(&shorter) <= UNKNOWN.whole && total(&shorter) + 3_000 > UNKNOWN.whole, "{}", total(&shorter));
+        assert!(shorter.linked.contains("#199 ") && shorter.prompt.contains("<0> ") && shorter.prompt.contains(&format!("<{last}> ")));
+        assert_eq!((shorter.missing, shorter.failed, calls.len() + more.len()), (None, None, 0));
+        drop(session);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn on_a_call_an_answer_goes_at_once_with_the_newest_entries() {
+        let (folder, chats, mut session) = linked_room();
+        let usual = room_for_chats(&chats, session.room.as_ref().unwrap(), UNKNOWN).0.len();
+        talk(&mut session, 100_000);
+        let last = session.room.as_ref().unwrap().entries.len() - 1;
+        let (request, calls) = asked(&chats, &session, UNKNOWN, false, unused()).await;
+        let request = request.unwrap();
+        assert!(calls.is_empty());
+        let (first, missing) = request.missing.unwrap();
+        assert_eq!(first, 0);
+        assert!(!request.prompt.contains(&format!("<{missing}> ")) && request.prompt.contains(&format!("<{}> ", missing + 1)) && request.prompt.contains(&format!("<{last}> ")));
+        assert!(request.chats_gave_way && request.linked.len() <= usual / 4 && request.linked.contains("#199 "), "{} из {usual}", request.linked.len());
+        assert!(total(&request) <= UNKNOWN.whole && total(&request) + 1_500 > UNKNOWN.whole, "{}", total(&request));
+        drop(session);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_small_chat_that_gives_way_does_not_vanish() {
+        let (folder, chats, mut session) = linked_room_of(5);
+        let usual = room_for_chats(&chats, session.room.as_ref().unwrap(), UNKNOWN).0;
+        assert!(usual.contains("#0 ") && usual.len() < 8_000, "{}", usual.len());
+        talk(&mut session, 100_000);
+        let request = asked(&chats, &session, UNKNOWN, false, unused()).await.0.unwrap();
+        // A quarter of it would be too little to send at all.
+        assert!(request.chats_gave_way && request.linked.contains("#4 ") && request.linked.len() < usual.len() / 2, "{}", request.linked.len());
+        assert!(request.missing.is_some() && total(&request) <= UNKNOWN.whole);
+        drop(session);
+        fs::remove_dir_all(folder).unwrap();
+        // One of a kilobyte goes whole.
+        let (folder, chats, mut session) = linked_room_of(1);
+        let usual = room_for_chats(&chats, session.room.as_ref().unwrap(), UNKNOWN).0;
+        talk(&mut session, 100_000);
+        let request = asked(&chats, &session, UNKNOWN, false, unused()).await.0.unwrap();
+        assert!(usual.contains("#0 ") && !request.chats_gave_way && request.linked == usual, "{}", request.linked.len());
+        drop(session);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_compression_that_fails_does_not_take_the_answer_away() {
+        let (folder, chats, mut session) = linked_room();
+        talk(&mut session, 100_000);
+        let (usual, left) = room_for_chats(&chats, session.room.as_ref().unwrap(), UNKNOWN);
+        // It works: its prompt goes with the usual chats.
+        let (request, calls) = asked(&chats, &session, UNKNOWN, true, Ok("Сжатый запрос".into())).await;
+        assert_eq!(request.unwrap(), AnswerRequest { linked: usual, prompt: "Сжатый запрос".into(), chats_gave_way: false, missing: None, failed: None });
+        assert_eq!(calls, [left]);
+        // It fails: the newest entries go with the memory that its first part has saved.
+        let failure = Failure::unavailable("OpenAI не ответила");
+        let compressed = Mutex::new(false);
+        let room = session.room.as_ref().unwrap();
+        let memory = || if *compressed.lock().unwrap() { context::MemoryCheckpoint { memory: "Первая часть".into(), through: 5 } } else { memory_of(&session) };
+        let request = answer_request(&chats, room, UNKNOWN, memory, true, |_| { *compressed.lock().unwrap() = true; std::future::ready(Err(failure.clone())) }).await.unwrap();
+        assert_eq!((request.missing.unwrap().0, request.failed.as_ref()), (5, Some(&failure)));
+        assert!(request.prompt.contains("Первая часть") && total(&request) <= UNKNOWN.whole);
+        // A cancelled one cancels the answer. A part too long goes again under a shorter budget, and so does the answer.
+        // Without a login or a program the answer would fail as well and hide the reason.
+        for failure in [Failure::cancelled(), Failure::too_long(), Failure::signed_out("Нужен вход"), Failure::missing("Нет программы"),
+            Failure::unsuitable("Не подходит"), Failure::account_changed()] {
+            let (request, _) = asked(&chats, &session, UNKNOWN, true, Err(failure.clone())).await;
+            assert_eq!(request, Err(failure));
+        }
+        drop(session);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn an_answer_says_what_the_model_did_not_see() {
+        let entries = [0, 1, 2].map(|_| core::TranscriptEntry { at: "2026-12-25T10:00:00Z".into(), ..Default::default() });
+        let said = |missing, gave_up, chats_gave_way| left_out(&entries, &AnswerRequest { linked: String::new(), prompt: String::new(), chats_gave_way, missing, failed: None }, gave_up);
+        let missing = context::missing_note(&entries, (0, 1), &chrono::Local);
+        assert_eq!(said(None, false, false), None);
+        assert_eq!(said(None, true, false), None, "всё вошло: сжимать было незачем");
+        assert_eq!(said(Some((0, 1)), false, false), Some(missing.clone()));
+        // Under the answer that went without a compression, and under the next ones, which do not try it again.
+        assert_eq!(said(Some((0, 1)), true, false), Some(format!("{missing} Сжать его не вышло. Чтобы попробовать ещё раз, нажми \"Подвести итог\".")));
+        assert_eq!(said(None, false, true).as_deref(), Some("Из привязанных чатов вошло меньше обычного: не хватило места."));
+        assert_eq!(said(Some((0, 1)), false, true), Some(format!("{missing} Из привязанных чатов вошло меньше обычного: не хватило места.")));
+    }
+
+    #[tokio::test]
+    async fn only_a_preparation_longer_than_the_model_refuses_an_answer() {
+        let (folder, chats, mut session) = linked_room();
+        talk(&mut session, 100_000);
+        session.room.as_mut().unwrap().prep.context = "x".repeat(40_000);
+        // The compression has no room for its memory, and the newest entries still have some.
+        let (request, _) = asked(&chats, &session, UNKNOWN, true, Err(Failure::refused(context::PREP_TOO_LARGE))).await;
+        let request = request.unwrap();
+        assert!(request.missing.is_some() && request.linked.is_empty() && total(&request) <= UNKNOWN.whole);
+        session.room.as_mut().unwrap().prep.context = "x".repeat(60_000);
+        for may_compress in [true, false] {
+            let (request, _) = asked(&chats, &session, UNKNOWN, may_compress, Err(Failure::unavailable("OpenAI не ответила"))).await;
+            assert_eq!(request, Err(Failure::refused(context::PREP_TOO_LARGE)));
+        }
+        drop(session);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn beside_the_chats_a_long_memory_is_shortened_and_never_covers_less() {
+        let (folder, chats, mut session) = linked_room();
+        for index in 0..60 { session.add_utterance("user", &format!("{index}: {}", "слово ".repeat(25)), Instant::now()).unwrap(); }
+        // The model retold more than it was asked for, and then the person linked a big chat.
+        session.set_memory("п".repeat(10_000), 52).unwrap();
+        session.compactor.set_listening(true);
+        assert!(session.next_compaction(ProviderId::Claude, UNKNOWN.whole).is_none());
+        let left = room_for_chats(&chats, session.room.as_ref().unwrap(), UNKNOWN).1;
+        let job = session.next_compaction(ProviderId::Claude, left).unwrap();
+        let (session, covered) = (Mutex::new(session), Mutex::new(Vec::new()));
+        compress_job(&session, &job, |_, _| std::future::ready(Ok("к".repeat(5_000))),
+            |session, saved| { covered.lock().unwrap().push(memory_of(session).through); saved }, || {}, || false).await.unwrap();
+        assert_eq!(covered.into_inner().unwrap(), [52]);
+        let mut session = session.into_inner().unwrap();
+        assert_eq!(memory_of(&session).memory.len(), 10_000);
+        session.finish_compaction(&job, Ok(()));
+        assert!(session.next_compaction(ProviderId::Claude, left).is_none(), "больше сжимать нечего");
+        drop(session);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_background_part_refused_as_too_long_goes_again_shorter() {
+        let (folder, chats, mut session) = linked_room();
+        talk(&mut session, 900_000);
+        session.compactor.set_listening(true);
+        let mut card = answering(Some(272_000)).providers.claude;
+        let job = |session: &mut RoomSession, card: &ProviderState| {
+            let budget = budget_of(card, 0);
+            let left = room_for_chats(&chats, session.room.as_ref().unwrap(), budget).1;
+            (session.next_compaction(ProviderId::Claude, left), budget.whole)
+        };
+        let (first, limit) = job(&mut session, &card);
+        let first = first.unwrap();
+        // An answer beside it met the same refusal, so the budget is less already.
+        let model = card.selected_model.clone();
+        for _ in 0..2 { assert!(shorten_requests(&mut card, model.as_deref(), 0, limit)); }
+        session.compactor.finish(&first, Err(Failure::too_long()), Instant::now() - connection::PAUSES[0]);
+        let (next, less) = job(&mut session, &card);
+        assert_eq!((limit, less), (435_200, 217_600));
+        assert!(next.unwrap().limits.request < first.limits.request / 2);
         drop(session);
         fs::remove_dir_all(folder).unwrap();
     }
@@ -3352,8 +3783,8 @@ mod chat_tests {
         let (folder, chats, mut session) = linked_room();
         for index in 0..60 { session.add_utterance("user", &format!("{index}: {}", "слово ".repeat(25)), Instant::now()).unwrap(); }
         for window in [None, Some(200_000)] {
-            let budget = providers::input_budget(window);
-            session.set_memory("п".repeat(context::memory_budget(budget) / 2), 52).unwrap();
+            let budget = budget_of(&answering(window).providers.claude, 0);
+            session.set_memory("п".repeat(context::memory_budget(budget.whole) / 2), 52).unwrap();
             session.compactor.set_listening(true);
             let left = room_for_chats(&chats, session.room.as_ref().unwrap(), budget).1;
             // The history after the memory is short: to start now is to start from the first entry.
@@ -3542,6 +3973,29 @@ mod turn_tests {
         session.lock().unwrap().finish_compaction(&job, Ok(()));
         drop(lane);
         tokio::time::timeout(Duration::from_secs(1), turns.compact.notified()).await.expect("конец сжатия будит цикл");
+        drop(turns); drop(session);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_part_of_a_compression_leaves_its_sizes_in_the_journal_and_no_text() {
+        let (directory, session, turns) = long_room();
+        let job = session.lock().unwrap().next_compaction(ProviderId::Claude, 30_000).expect("история перешла порог");
+        let written = Mutex::new(Vec::new());
+        let took = Duration::from_millis(58_140);
+        let _ = compress_job(&session, &job, |chunk, _| {
+            let mut written = written.lock().unwrap();
+            let reply = if written.is_empty() { Ok("Тайна".repeat(100)) } else { Err(Failure::unavailable("Нет связи с Claude").with_code("529")) };
+            written.push((part_details(ProviderId::Claude, &chunk, took, &reply), chunk));
+            std::future::ready(reply)
+        }, |_, saved| saved, || {}, || false).await;
+        let written = written.into_inner().unwrap();
+        let line = |index: usize| written[index].0.iter().map(|(name, value)| format!("{name}={value}")).collect::<Vec<_>>().join(" ");
+        let (first, second) = (&written[0].1, &written[1].1);
+        assert_eq!(line(0), format!("сервис=claude часть=1 реплики=0-{} запрос={}Б пересказ=1000Б предел={}Б длительность={}",
+            first.to_entry - 1, first.prompt.len(), job.limits.taken(), journal::seconds(took)));
+        assert_eq!(line(1), format!("сервис=claude часть=2 реплики={}-{} запрос={}Б пересказ=нет предел={}Б длительность={} код=529 ошибка=Нет связи с Claude",
+            second.from_entry, second.to_entry - 1, second.prompt.len(), job.limits.taken(), journal::seconds(took)));
         drop(turns); drop(session);
         fs::remove_dir_all(directory).unwrap();
     }

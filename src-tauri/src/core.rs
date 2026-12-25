@@ -183,6 +183,9 @@ pub struct ProviderState {
     pub app_name: Option<String>,
     /// ChatGPT: whose login it is. Only while signed in.
     pub account: Option<crate::providers::Account>,
+    /// How the tokens of its last model are counted, once the service has told.
+    #[serde(skip)]
+    pub density: Option<crate::providers::Density>,
 }
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct ProviderStates { pub chatgpt: ProviderState, pub antigravity: ProviderState, pub claude: ProviderState }
@@ -216,6 +219,9 @@ pub struct Levels { pub microphone: Option<f32>, pub system: Option<f32> }
 pub struct AnswerState {
     pub text: String, pub model: Option<String>, pub streaming: bool,
     pub first_token_ms: Option<f64>, pub total_ms: Option<f64>,
+    /// What the model did not see, in words for the person. None: it saw the whole conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub left_out: Option<String>,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TranscriptEntry {

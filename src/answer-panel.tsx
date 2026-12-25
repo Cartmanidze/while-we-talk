@@ -13,7 +13,7 @@ export function AnswerPanel({ answer, busy, enabled, setup, setupBusy, blockedRe
   answer: AppState['answer']; busy: boolean; enabled: boolean;
   /** What is missing for an answer: it stands in place of the buttons that ask for one. */
   setup: AnswerSetup | null; setupBusy: boolean;
-  blockedReason: string; /** What the answers go without; empty when there is nothing to say. */ note: string; contextStatus: string; folded: boolean; onFold: (folded: boolean) => void;
+  blockedReason: string; /** What the answer went without; empty when there is nothing to say. */ note: string; contextStatus: string; folded: boolean; onFold: (folded: boolean) => void;
   /** The answer is in a window of its own, and only a strip is left here. */
   out: boolean; onOut: (out: boolean) => void;
   /** Ctrl and Alt on their own ask for an answer. */
@@ -60,7 +60,7 @@ export function AnswerPanel({ answer, busy, enabled, setup, setupBusy, blockedRe
     <div className="answer-bottom">
       {(answer.firstTokenMs !== null || answer.totalMs !== null) && <details className="answer-timing"><summary>Время ответа</summary><div className="answer-metrics"><div><span>До первых слов</span><strong>{duration(answer.firstTokenMs)}</strong></div><div><span>До конца ответа</span><strong>{duration(answer.totalMs)}</strong></div></div></details>}
       {copyError && <p className="field-note error-text" role="status">Выдели ответ и скопируй его вручную.</p>}
-      {note && !setup && <p className="answer-left-out" role="status">{note}</p>}
+      {note && <p className="answer-left-out" role="status">{note}</p>}
       {busy ? <button className="button answer-action cancel-answer" type="button" onClick={onCancel}><Icon name="stop" size={17} /><span>Остановить ответ</span></button>
         : setup ? <>{answer.text && <p className="answer-setup-reason">{asSentence(setup.title)} {asSentence(setup.text)}</p>}
           <button className="button button-primary answer-action" type="button" disabled={setupBusy} onClick={onSetup}>{setup.action}<Icon name="arrow" size={17} /></button></>

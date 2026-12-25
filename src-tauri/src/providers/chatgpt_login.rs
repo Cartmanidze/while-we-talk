@@ -521,6 +521,7 @@ pub(super) fn refusal(purpose: Purpose, status: u16, body: &Value) -> Failure {
         (Purpose::Renewal, _) => Failure::unavailable("OpenAI не продлила вход"),
         // The login has been renewed just before.
         (_, 401) => Failure::unsuitable("OpenAI не принимает вход приложения. Проверь его доступ в настройках ChatGPT или войди снова"),
+        (Purpose::Model, 400) if code == failure::TOO_LONG => Failure::too_long(),
         (Purpose::Model, 400..=499) => Failure::refused("OpenAI отклонила запрос. Проверь выбранную модель"),
         (Purpose::Check, 400..=499) => Failure::refused("OpenAI отклонила запрос списка моделей"),
         _ => Failure::unavailable("OpenAI ответила непонятно"),

@@ -976,6 +976,14 @@ mod tests {
         assert_eq!(stream_failure(&code).text, CHATGPT_LIMIT);
     }
     #[test]
+    fn a_request_longer_than_the_model_takes_is_told_apart() {
+        let code = json!({"error": {"code": "context_length_exceeded"}});
+        assert_eq!(refusal(Purpose::Model, 400, &code), Failure::too_long());
+        assert_eq!(stream_failure(&code), Failure::too_long());
+        assert!(Failure::too_long().is_too_long());
+        assert!(!refusal(Purpose::Model, 400, &json!({})).is_too_long());
+    }
+    #[test]
     fn screenshots_go_to_chatgpt_as_pictures_after_the_text() {
         let body = request_body("gpt-test", "Вопрос", &["AAAA".into(), "BBBB".into()], ANSWER_INSTRUCTIONS);
         assert_eq!(body["input"], json!([{"role":"user","content":[

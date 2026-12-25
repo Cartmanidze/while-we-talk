@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { emptyState } from './types.ts';
-import { answerControls } from './answer-state.ts';
+import { answerControls, answerNote } from './answer-state.ts';
 
 /** An open room with a phrase, and a service that answers. */
 function ready(changes = {}) {
@@ -29,6 +29,17 @@ test('an answer on its way and a request just sent are the same', () => {
   state.answer.streaming = true;
   for (const controls of [answerControls(state, true, none), answerControls(ready(), true, new Set(['request_answer']))])
     assert.deepEqual([controls.answerBusy, controls.canAnswer], [true, false]);
+});
+test('the note under an answer tells what its model did not see and which chats the answers go without', () => {
+  const gone = { program: 'claudeCode', id: 'a', title: 'Оплата', project: 'shop', state: 'missing', bytes: 0, beginningLost: false, room: 0 };
+  const unseen = 'Модель не видела часть разговора с 17:05 до 17:31: весь он не поместился.';
+  const note = (leftOut, chats = [], canAsk = true) => answerNote({ ...emptyState.answer, leftOut }, chats, canAsk);
+  assert.equal(note(undefined), '');
+  assert.equal(note(unseen), unseen);
+  assert.equal(note(unseen, [gone]), `${unseen} Ответы идут без чата "Оплата": он не найден или не читается.`);
+  // Nobody to ask: no answers go, and the one on the screen stays as it was made.
+  assert.equal(note(unseen, [gone], false), unseen);
+  assert.equal(note(undefined, [gone], false), '');
 });
 test('before the app has answered nothing can be asked for', () => {
   assert.equal(answerControls(ready(), false, none).canAnswer, false);

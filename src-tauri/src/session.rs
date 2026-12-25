@@ -275,7 +275,10 @@ impl RoomSession {
         let room = self.room.as_mut().ok_or("Комната не открыта")?;
         if through > self.conversation.entries().len() { return Err("Изменились границы итога комнаты".into()); }
         room.summary = text; room.summary_through = through;
-        self.save()
+        self.save()?;
+        // The service works, so the button may try to compress again too.
+        self.compactor.start_anew();
+        Ok(())
     }
 }
 
@@ -651,8 +654,10 @@ mod tests {
         session.create().unwrap();
         let first = session.room.as_ref().unwrap().id.clone();
         for i in 0..40 { session.add_utterance("user", &format!("Вопрос {i}"), Instant::now()).unwrap(); }
-        session.add_answer(AnswerState { text: "Полный ответ".repeat(1000), ..Default::default() }).unwrap();
+        session.add_answer(AnswerState { text: "Полный ответ".repeat(1000), left_out: Some("Модель не видела часть разговора".into()), ..Default::default() }).unwrap();
+        session.compactor.button_failed();
         session.set_summary("Итог первой комнаты".into(), 41).unwrap();
+        assert!(session.compactor.button_may_compress(), "итог получился: сервис снова отвечает");
         session.create().unwrap();
         session.add_utterance("user", "Другая комната", Instant::now()).unwrap();
         session.open(&first).unwrap();
@@ -663,6 +668,7 @@ mod tests {
         let restored = RoomStore::open(path.clone()).unwrap().load(&first).unwrap();
         assert_eq!(restored.summary_through, 41);
         assert_eq!(restored.entries.len(), 41);
+        assert_eq!(restored.answer.left_out.as_deref(), Some("Модель не видела часть разговора"));
         cleanup(path);
     }
     #[test]

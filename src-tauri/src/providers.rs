@@ -544,9 +544,46 @@ pub fn accepts_images(provider: ProviderId) -> bool {
     provider != ProviderId::Antigravity
 }
 
-// UTF-8 bytes conservatively bound tokens; leave room for provider instructions and output.
+/// How many tokens of a window a request may take: the rest is for the words of the service and for the answer.
+/// Taken as bytes, it is the most careful measure: a token of text is never shorter than a byte.
 pub fn input_budget(window: Option<usize>) -> usize {
     window.unwrap_or(65536).min(2_000_000) * 4 / 5
+}
+/// How many bytes of text make a token while the service has not told: fewer than in any usual text.
+const USUAL_DENSITY: f64 = 2.0;
+/// No text is counted as thinner than that, whatever the service told about the last one.
+const MAX_DENSITY: f64 = 4.0;
+/// Requests grow no longer with a better count: a longer one is slow and spends the limit.
+const LONGEST_REQUEST: usize = 800_000;
+/// In a shorter request the words of the service itself weigh too much to learn from it.
+const LEARN_FROM: usize = 20_000;
+
+/// How many bytes of text a request may carry beside its `pictures`. `density`: the bytes of a token, as `measured_density`
+/// found them for this model. A model that has not told its window gets a byte for a token.
+pub fn request_budget(window: Option<usize>, density: Option<f64>, pictures: usize) -> usize {
+    let tokens = input_budget(window).saturating_sub(pictures * crate::screenshot::BUDGET_PER_PICTURE);
+    if window.is_none() {
+        return tokens;
+    }
+    ((tokens as f64 * density.unwrap_or(USUAL_DENSITY)) as usize).min(tokens.max(LONGEST_REQUEST))
+}
+/// How many bytes of a request to count for a token of a model: what its service told.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Density {
+    pub model: String,
+    pub bytes: f64,
+    /// The service refused a request as too long: `bytes` is what helped, whatever the next ones tell.
+    pub refused: bool,
+}
+/// The tokens of a request, as its service counted them. Claude Code counts apart what went into its cache and what came from there.
+pub fn input_tokens(usage: &Value) -> u64 {
+    ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"].iter().filter_map(|name| usage.get(name)?.as_u64()).sum()
+}
+/// How many bytes to count for a token from now on, by what the service told about a request of `bytes` bytes without
+/// pictures: three quarters of what it was, since the next text may be denser. `None`: nothing to learn from.
+pub fn measured_density(bytes: usize, usage: &Value) -> Option<f64> {
+    let tokens = input_tokens(usage);
+    (bytes >= LEARN_FROM && tokens > 0).then(|| (bytes as f64 / tokens as f64 * 0.75).clamp(1.0, MAX_DENSITY))
 }
 fn selected_window(catalog: &Catalog) -> Option<usize> {
     catalog
@@ -559,8 +596,8 @@ fn validate_prompt(prompt: &str, window: Option<usize>) -> Result<(), Failure> {
     if prompt.trim().is_empty() {
         return Err(Failure::refused("Вопрос пустой"));
     }
-    if prompt.len() > input_budget(window) {
-        return Err(Failure::refused("Контекст превышает рабочее окно модели. Требуется сжатие истории"));
+    if prompt.len() > request_budget(window, Some(MAX_DENSITY), 0) {
+        return Err(Failure::too_long());
     }
     Ok(())
 }
@@ -851,6 +888,7 @@ fn stream_failure(event: &Value) -> Failure {
     match code {
         "subscription_sharing_usage_limit_exceeded" => Failure::refused(CHATGPT_LIMIT),
         "subscription_sharing_usage_unavailable" => Failure::unavailable("Подписка ChatGPT сейчас недоступна"),
+        failure::TOO_LONG => Failure::too_long(),
         _ if event["type"] == "response.incomplete" => Failure::refused("Модель остановилась раньше конца ответа: сработало ограничение OpenAI"),
         _ => Failure::unavailable("OpenAI прервала ответ. Попробуй ещё раз"),
     }
@@ -923,6 +961,52 @@ mod tests {
         assert!(validate_prompt("   ", Some(272000)).is_err());
         assert_eq!(input_budget(Some(872000)), 697600);
         assert!(input_budget(None) >= 32000);
+    }
+
+    /// A real conversation in Russian: at 220 278 bytes the app took it for too long, and it was 39 621 tokens.
+    #[test]
+    fn a_long_conversation_fits_a_window_it_takes_a_seventh_of() {
+        let at_once = request_budget(Some(272_000), None, 0);
+        assert_eq!(at_once, 435_200);
+        assert!(at_once > 269_159, "и весь тот разговор до конца");
+        let told = measured_density(220_278, &json!({"input_tokens": 39_621, "output_tokens": 150, "total_tokens": 39_771}));
+        assert_eq!(request_budget(Some(272_000), told, 0), 800_000);
+    }
+
+    #[test]
+    fn the_tokens_a_service_counted_tell_how_long_the_next_request_may_be() {
+        let told = |bytes: usize, usage: Value| measured_density(bytes, &usage);
+        // Three quarters of what was measured: the next text may be denser.
+        assert_eq!(told(60_000, json!({"input_tokens": 20_000})), Some(2.25));
+        // Claude Code counts apart what went into its cache and what came from there.
+        assert_eq!(told(60_000, json!({"input_tokens": 2, "cache_creation_input_tokens": 14_998, "cache_read_input_tokens": 5_000})), Some(2.25));
+        assert_eq!(told(60_000, json!({"input_tokens": 60_000})), Some(1.0), "меньше байта на токен не бывает");
+        assert_eq!(told(60_000, json!({"input_tokens": 5_000})), Some(4.0), "следующий текст может быть плотнее");
+        // In a short request the words of the service itself weigh too much.
+        assert_eq!(told(19_999, json!({"input_tokens": 5_000})), None);
+        for nothing in [json!({}), json!({"input_tokens": 0}), json!({"output_tokens": 900}), Value::Null] {
+            assert_eq!(told(60_000, nothing), None);
+        }
+    }
+
+    #[test]
+    fn a_request_outgrows_neither_the_window_nor_the_longest_one() {
+        assert_eq!(request_budget(Some(4096), None, 0), 6_552);
+        // A window nobody named: a byte for a token, as before, whatever was measured.
+        assert_eq!(request_budget(None, Some(4.0), 0), 52_428);
+        // The longest request is the one a window of a million tokens has always had.
+        assert_eq!(request_budget(Some(1_000_000), Some(4.0), 0), 800_000);
+        assert_eq!(request_budget(Some(2_000_000), Some(4.0), 0), 1_600_000);
+        // A picture takes tokens, not bytes.
+        assert_eq!(request_budget(Some(272_000), None, 3), (217_600 - 9_000) * 2);
+        assert_eq!(request_budget(None, None, 1), 49_428);
+    }
+
+    #[test]
+    fn a_request_too_long_by_any_count_is_refused_in_plain_words() {
+        assert!(validate_prompt(&"a".repeat(26_212), Some(8192)).is_ok());
+        let refused = validate_prompt(&"a".repeat(26_213), Some(8192)).unwrap_err();
+        assert!(refused.is_too_long() && refused.text.contains("Выбери модель с большим окном"), "{refused}");
     }
 
     #[tokio::test]

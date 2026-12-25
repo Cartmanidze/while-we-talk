@@ -2,7 +2,7 @@
 //! lib.rs sends the parts to a service, and the room session saves the memory into the room.
 
 use crate::connection::PAUSES;
-use crate::context::{entry_cost, fixed_len, history_len, memory_budget, MemoryCheckpoint, KEEP_LAST};
+use crate::context::{entry_cost, fixed_len, history_len, memory_budget, shorter_memory, Limits, MemoryCheckpoint, KEEP_LAST};
 use crate::core::{RoomPrep, TranscriptEntry};
 use crate::providers::{Failure, FailureKind, ProviderId};
 use crate::screenshot::{BUDGET_PER_PICTURE, MAX_PER_REQUEST};
@@ -23,11 +23,18 @@ pub fn free_space(prep: &RoomPrep, entries: usize, budget: usize) -> usize {
 /// How many first entries the memory should cover after a background compression, or None when none should start now.
 /// It starts once the history after the memory takes sixty percent of the free space, and keeps verbatim
 /// the last entries that fit in a quarter of it, and never fewer than the last `KEEP_LAST`.
+/// As many as now: the memory itself is too long and only has to become shorter.
 pub fn target(entries: &[TranscriptEntry], memory: &MemoryCheckpoint, prep: &RoomPrep, budget: usize) -> Option<usize> {
-    // A memory too big for this model is rebuilt from the start, as the button does.
-    let through = if memory.memory.len() > memory_budget(budget) { 0 } else { memory.through };
-    let free = free_space(prep, entries.len(), budget);
-    if free < MIN_FREE || history_len(entries, through) * 5 < free * 3 {
+    let limits = Limits::of(prep, entries.len(), budget);
+    // A memory too long for this model is shortened first, one that no request carries is made anew: see `compress_with`.
+    let (long, shorten) = (memory.memory.len() > limits.longest, shorter_memory(memory, limits).is_some());
+    let through = if long && !shorten { 0 } else { memory.through };
+    // A memory longer than its usual room takes the rest from the history.
+    let extra = if long { 0 } else { memory.memory.len().saturating_sub(memory_budget(budget)) };
+    let free = free_space(prep, entries.len(), budget).saturating_sub(extra);
+    let crowded = |from: usize| history_len(entries, from) * 5 >= free * 3;
+    // While the whole history has enough room, an answer goes without a memory that is too long.
+    if free < MIN_FREE || !crowded(if long { 0 } else { through }) {
         return None;
     }
     let (mut start, mut tail) = (entries.len(), 0);
@@ -41,17 +48,18 @@ pub fn target(entries: &[TranscriptEntry], memory: &MemoryCheckpoint, prep: &Roo
     }
     let target = start.min(entries.len().saturating_sub(KEEP_LAST));
     // A compression that would not bring the history below the threshold does not begin at all.
-    (target > through && history_len(entries, target) * 5 < free * 3).then_some(target)
+    let further = crowded(through) && target > through && !crowded(target);
+    if further { Some(target) } else { shorten.then_some(through) }
 }
 
 /// One background compression of the open room.
 pub struct Job {
     pub provider: ProviderId,
     pub entries: Vec<TranscriptEntry>,
-    /// The memory of the room when the job began; `compress_with` sets an oversized one aside.
+    /// The memory of the room when the job began; `compress_with` shortens one that is too long.
     pub checkpoint: MemoryCheckpoint,
     pub target: usize,
-    pub budget: usize,
+    pub limits: Limits,
     /// Raised by a change of room or connection, by an answer on Antigravity and by a refused save.
     pub cancel: Arc<AtomicBool>,
     serial: u64,
@@ -87,6 +95,8 @@ pub struct Compactor {
     stopped: Option<String>,
     /// The button compresses itself: no job begins meanwhile.
     button: bool,
+    /// The button could not compress: the next answers go without it at once, until a stop would be lifted.
+    button_failed: bool,
     /// Changes of connection that hold each service.
     paused: HashMap<ProviderId, usize>,
     /// Changes with the room: a job of an older generation saves nothing.
@@ -115,6 +125,7 @@ impl Compactor {
     pub fn start_anew(&mut self) {
         self.failures = None;
         self.stopped = None;
+        self.button_failed = false;
     }
     /// Listening runs: background compression may spend the subscription.
     pub fn listening(&self) -> bool {
@@ -123,6 +134,19 @@ impl Compactor {
     /// The button compresses itself: no job begins while it does.
     pub fn set_button(&mut self, button: bool) {
         self.button = button;
+    }
+    /// Whether the button may compress itself: not on a call, where nobody waits a minute for it while the background
+    /// compression works beside the answer, and not again after it has failed.
+    pub fn button_may_compress(&self) -> bool {
+        !self.listening && !self.button_failed
+    }
+    /// The button could not compress, and the answer goes without it.
+    pub fn button_failed(&mut self) {
+        self.button_failed = true;
+    }
+    /// The button could not compress, and answers go without it until it may try again.
+    pub fn button_gave_up(&self) -> bool {
+        self.button_failed
     }
     /// The next job for `provider` in the room `room_id`, if one may start now.
     pub fn next_job(&mut self, room_id: &str, provider: ProviderId, entries: &[TranscriptEntry], memory: MemoryCheckpoint,
@@ -138,7 +162,8 @@ impl Compactor {
         self.serial += 1;
         self.running = Some(Running { serial: self.serial, generation: self.generation, provider, cancel: cancel.clone(),
             room_id: room_id.to_owned(), expected: memory.clone() });
-        Some(Job { provider, entries: entries.to_vec(), checkpoint: memory, target, budget, cancel, serial: self.serial })
+        let limits = Limits::of(prep, entries.len(), budget);
+        Some(Job { provider, entries: entries.to_vec(), checkpoint: memory, target, limits, cancel, serial: self.serial })
     }
     /// Whether a part of `job` may become the memory of the room `room_id`, whose memory is now `memory_now`:
     /// only over the memory the job began with or its own last part. No: the job is cancelled.
@@ -158,8 +183,8 @@ impl Compactor {
         }
     }
     /// The end of `job`. A refusal stops background compression. After a silence of the service it goes again, with the
-    /// pauses of the connection, and one more silence after the last of them stops it. A job cancelled for a room,
-    /// a connection or an answer goes again later.
+    /// pauses of the connection, and one more silence after the last of them stops it. So does a part refused as too long:
+    /// the next one is shorter. A job cancelled for a room, a connection or an answer goes again later.
     pub fn finish(&mut self, job: &Job, result: Result<(), Failure>, now: Instant) {
         // The job leaves even from an older generation: otherwise no new one would ever start.
         let Some(running) = self.running.take_if(|running| running.serial == job.serial) else { return };
@@ -168,8 +193,9 @@ impl Compactor {
         }
         let Err(failure) = result else { return };
         let count = self.failures.as_ref().filter(|failures| failures.provider == job.provider).map_or(0, |failures| failures.count);
+        let passing = failure.kind == FailureKind::Unavailable || failure.is_too_long();
         match (failure.kind, PAUSES.get(count)) {
-            (FailureKind::Unavailable, Some(pause)) => self.failures = Some(Failures { provider: job.provider, count: count + 1, until: now + *pause }),
+            (_, Some(pause)) if passing => self.failures = Some(Failures { provider: job.provider, count: count + 1, until: now + *pause }),
             (FailureKind::Unavailable | FailureKind::Refused, _) => self.stopped = Some(format!("Сжатие заранее остановлено: {failure}")),
             // A lost login and the like: no request goes until the connection works again.
             _ => {}
@@ -266,13 +292,32 @@ mod tests {
         assert_eq!(target(&entries, &none(), &prep, BUDGET), Some(41));
     }
     #[test]
-    fn a_memory_too_big_for_a_smaller_model_is_rebuilt_from_the_start() {
+    fn a_memory_too_big_for_a_smaller_model_is_shortened_and_loses_no_entry() {
         let prep = RoomPrep::default();
         let entries: Vec<_> = (0..200).map(|index| said(index, 150)).collect();
-        let big = MemoryCheckpoint { memory: "п".repeat(5_000), through: 190 }; // 10 000 байт
-        assert!(target(&entries, &big, &prep, 29_000).is_some());
-        assert_eq!(target(&entries, &big, &prep, 29_000), target(&entries, &none(), &prep, 29_000));
-        assert_eq!(target(&entries, &big, &prep, BUDGET), None, "под большой бюджет память помещается, а после неё лишь 10 реплик");
+        let memory = |bytes: usize, through: usize| MemoryCheckpoint { memory: "x".repeat(bytes), through };
+        assert_eq!(target(&entries, &memory(14_000, 190), &prep, BUDGET), None, "под большой бюджет память помещается, а после неё лишь 10 реплик");
+        // Only the memory is too long: it is shortened, and no entry is compressed again.
+        for through in [190, 200] { assert_eq!(target(&entries, &memory(14_000, through), &prep, 29_000), Some(through)); }
+        // The entries after it take too much room as well: they go into it too, as into a usual one.
+        let usual = target(&entries, &memory(1_000, 100), &prep, 29_000);
+        assert!(usual.is_some_and(|target| target > 100));
+        assert_eq!(target(&entries, &memory(14_000, 100), &prep, 29_000), usual);
+        // While the whole history has enough room, an answer goes without such a memory.
+        assert_eq!(target(&entries[..12], &memory(14_000, 5), &prep, 29_000), None);
+        // No request carries it to the model: it is made anew from the first entry.
+        assert!(target(&entries, &none(), &prep, 29_000).is_some());
+        assert_eq!(target(&entries, &memory(29_000, 190), &prep, 29_000), target(&entries, &none(), &prep, 29_000));
+    }
+    #[test]
+    fn a_memory_longer_than_usual_leaves_less_room_before_the_next_compression() {
+        let prep = RoomPrep::default();
+        let entries: Vec<_> = (0..200).map(|index| said(index, 150)).collect();
+        let starts = |bytes: usize| (0..200).rev().find(|through| target(&entries, &MemoryCheckpoint { memory: "x".repeat(bytes), through: *through }, &prep, BUDGET).is_some()).unwrap();
+        let (usual, long) = (starts(memory_budget(BUDGET)), starts(memory_budget(BUDGET) + 10_000));
+        let taken = |through: usize| history_len(&entries, through);
+        // Ten thousand bytes of memory more, and it starts six thousand bytes of history sooner: sixty percent of them.
+        assert!((5_500..6_500).contains(&(taken(usual) - taken(long))), "{} и {}", taken(usual), taken(long));
     }
     #[test]
     fn no_compression_when_the_preparation_leaves_no_room() {
@@ -436,5 +481,35 @@ mod tests {
         compactor.finish(&running, Ok(()), Instant::now());
         assert_eq!(compactor.view(), None);
         assert!(job(&mut compactor, &entries, ProviderId::Claude).is_some(), "конец старого задания освобождает место новому");
+    }
+    #[test]
+    fn a_part_refused_as_too_long_does_not_stop_the_background() {
+        let (mut compactor, entries) = listening();
+        let running = job(&mut compactor, &entries, ProviderId::Chatgpt).unwrap();
+        compactor.finish(&running, Err(Failure::too_long()), Instant::now());
+        assert_eq!(compactor.view(), None, "следующая часть будет короче");
+        pause_over(&mut compactor);
+        assert!(job(&mut compactor, &entries, ProviderId::Chatgpt).is_some());
+    }
+
+    #[test]
+    fn the_button_compresses_only_without_listening_and_not_again_after_a_failure() {
+        let mut compactor = Compactor::default();
+        assert!(compactor.button_may_compress());
+        // On a call nobody waits a minute for a compression: the background one works beside the answer.
+        compactor.set_listening(true);
+        assert!(!compactor.button_may_compress());
+        compactor.set_listening(false);
+        assert!(compactor.button_may_compress());
+        // Whatever makes background compression start anew lets the button try again.
+        let anew: [fn(&mut Compactor); 3] = [Compactor::reset, Compactor::start_anew, |compactor| { compactor.set_listening(true); compactor.set_listening(false); }];
+        for lift in anew {
+            compactor.button_failed();
+            assert!(!compactor.button_may_compress());
+            compactor.set_listening(false);
+            assert!(!compactor.button_may_compress(), "конец расшифровки ничего не меняет");
+            lift(&mut compactor);
+            assert!(compactor.button_may_compress());
+        }
     }
 }

@@ -1,9 +1,8 @@
 import { useCallback, useEffect } from 'react';
-import { answerControls } from './answer-state';
+import { answerControls, answerNote } from './answer-state';
 import { ErrorBanner } from './error-banner';
 import { windowShortcut } from './hotkeys';
 import { Icon } from './icons';
-import { leftOutNote } from './linked-chats';
 import { MarkdownContent } from './markdown-content';
 import { answerSetup, asSentence } from './model-choice';
 import { chatgptLimit } from './provider-connection';
@@ -41,7 +40,7 @@ export function AnswerWindow() {
   }, [ask]);
 
   const limits = chatgptLimit(error, state.limitText) ? () => void run('open_provider_usage', { provider: 'chatgpt' }) : null;
-  const leftOut = leftOutNote(state.linkedChats);
+  const note = answerNote(answer, state.linkedChats, !setup);
   const reason = setup ? `${asSentence(setup.title)} ${asSentence(setup.text)}` : blockedReason;
   const hint = keys ? 'Ctrl - быстрый ответ, Alt - подробный.' : 'Нажми "Ответ" или "Подробно".';
   return <main className="answer-window" aria-labelledby="answer-title">
@@ -69,7 +68,7 @@ export function AnswerWindow() {
           </>}
         {copyError && <p className="error-text" role="status">Выдели ответ и скопируй его вручную.</p>}
         {!busy && answer.text && reason && <p role="status">{reason}</p>}
-        {leftOut && !setup && <p className="answer-left-out" role="status">{leftOut}</p>}
+        {note && <p className="answer-left-out" role="status">{note}</p>}
       </div>
     </>}
   </main>;

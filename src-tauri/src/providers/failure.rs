@@ -19,6 +19,9 @@ pub enum FailureKind {
     AccountChanged,
 }
 
+/// How OpenAI names a request longer than its model takes. The same refusal of Claude Code goes under it too.
+pub(super) const TOO_LONG: &str = "context_length_exceeded";
+
 /// There is no way to make it from bare text: every place says which kind it is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
@@ -50,6 +53,13 @@ impl Failure {
     }
     pub fn missing(text: impl Into<String>) -> Self {
         Self::new(FailureKind::Missing, text)
+    }
+    /// The request was longer than the model takes: a shorter one may go.
+    pub fn too_long() -> Self {
+        Self::refused("Разговор не помещается в эту модель. Выбери модель с большим окном или начни новую комнату").with_code(TOO_LONG)
+    }
+    pub fn is_too_long(&self) -> bool {
+        self.code.as_deref() == Some(TOO_LONG)
     }
     pub fn account_changed() -> Self {
         Self::new(FailureKind::AccountChanged, "Аккаунт Claude изменился. Проверяю его, попробуй ещё раз")

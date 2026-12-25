@@ -36,6 +36,9 @@ fn overage() -> Failure {
 /// Claude Code calls both a lost login and a refusal by the place of the network `authentication_failed`:
 /// only the status 401 and its own request to sign in again mean that the login is gone.
 fn reply_failure(error: Option<&str>, status: Option<u64>, text: &str) -> Failure {
+    if error == Some("invalid_request") && text.contains("Prompt is too long") {
+        return Failure::too_long();
+    }
     let asks_to_sign_in = error == Some("authentication_failed")
         && ["login again", "/login", "could not be refreshed"].iter().any(|words| text.contains(words));
     let failure = match (status, error) {
@@ -2057,6 +2060,14 @@ mod tests {
             assert_eq!((failure.kind, failure.code), (kind, status.map(|status| status.to_string())), "{status:?} {text}");
             assert!(!failure.text.contains("API Error"), "человек видит наш текст: {}", failure.text);
         }
+    }
+    #[test]
+    fn a_request_longer_than_claude_takes_is_told_apart() {
+        // Claude Code says so with the status of the service, and without it when it counts by itself.
+        for status in [Some(400), None] {
+            assert_eq!(reply_failure(Some("invalid_request"), status, "Prompt is too long"), Failure::too_long());
+        }
+        assert!(!reply_failure(Some("invalid_request"), Some(400), "API Error: 400").is_too_long());
     }
     #[test]
     fn only_a_lost_network_or_a_broken_server_is_reported_while_claude_repeats() {
