@@ -1,10 +1,12 @@
 use crate::{core::{recognition_hint, AnswerState, Conversation, RoomPrep, SpeechLanguage}, rooms::{Room, RoomRecoveryResult, RoomStore}};
 use crate::{providers::{Failure, ProviderId}, translation::{Batch, Outcome, TranslationView, Translator}};
-use crate::{compaction::{Compactor, Job}, context::MemoryCheckpoint};
+use crate::{chats::{LinkedChat, Program}, compaction::{Compactor, Job}, context::MemoryCheckpoint};
 use std::{sync::Arc, time::Instant};
 
 /// A room command arrived for a room that is no longer open.
 const ROOM_CHANGED: &str = "Комната уже сменилась. Повтори действие в открытой комнате.";
+/// How many chats a room may be linked to.
+const MAX_LINKED_CHATS: usize = 5;
 
 pub struct RoomSession {
     pub store: Arc<RoomStore>,
@@ -58,12 +60,12 @@ impl RoomSession {
         self.activate(room);
         Ok(())
     }
-    /// A new room with the preparation and speech language of the open room `room_id`, and nothing else from it.
+    /// A new room with the preparation, linked chats and speech language of the open room `room_id`, and nothing else from it.
     pub fn create_like(&mut self, room_id: &str) -> Result<(), String> {
         let room = self.open_room(room_id)?;
-        let (prep, language) = (room.prep.clone(), room.language);
+        let (prep, language, linked_chats) = (room.prep.clone(), room.language, room.linked_chats.clone());
         self.save()?;
-        let room = self.store.create_with(prep, language)?;
+        let room = self.store.create_with(prep, language, linked_chats)?;
         self.activate(room);
         Ok(())
     }
@@ -147,6 +149,20 @@ impl RoomSession {
         let room = self.open_room(room_id)?;
         prep.validate()?;
         room.prep = prep;
+        self.save()
+    }
+    /// Links a chat to the open room `room_id`. A chat that is there already only gets its name of today.
+    pub fn link_chat(&mut self, room_id: &str, chat: LinkedChat) -> Result<(), String> {
+        let chats = &mut self.open_room(room_id)?.linked_chats;
+        match chats.iter().position(|linked| (linked.program, &linked.id) == (chat.program, &chat.id)) {
+            Some(linked) => chats[linked] = chat,
+            None if chats.len() < MAX_LINKED_CHATS => chats.push(chat),
+            None => return Err(format!("К комнате можно привязать до {MAX_LINKED_CHATS} чатов. Отвяжи лишний и попробуй ещё раз.")),
+        }
+        self.save()
+    }
+    pub fn unlink_chat(&mut self, room_id: &str, program: Program, id: &str) -> Result<(), String> {
+        self.open_room(room_id)?.linked_chats.retain(|linked| (linked.program, linked.id.as_str()) != (program, id));
         self.save()
     }
     /// Whether new phrases of speech in the open room `room_id` wait for a translation.
@@ -710,20 +726,62 @@ mod tests {
         assert_eq!(RoomStore::open(path.clone()).unwrap().load(&id).unwrap().prep,prep);
         cleanup(path);
     }
+    fn chat(number: u8) -> LinkedChat {
+        LinkedChat { program: Program::ClaudeCode, id: format!("{number:08}-0000-4000-8000-000000000000"), title: format!("Чат {number}"), project: "shop".into() }
+    }
     #[test]
-    fn a_room_like_the_open_one_takes_its_preparation_and_language_only() {
+    fn linked_chats_belong_to_the_open_room_and_survive_a_restart() {
+        let path = std::env::temp_dir().join(format!("sobesednik-chats-{:032x}", rand::random::<u128>()));
+        let mut session = RoomSession::new(RoomStore::open(path.clone()).unwrap());
+        session.create().unwrap();
+        let first = session.room.as_ref().unwrap().id.clone();
+        session.link_chat(&first, chat(1)).unwrap();
+        // Another room opened while the first one was on the screen.
+        session.create().unwrap();
+        assert_eq!(session.link_chat(&first, chat(2)).unwrap_err(), ROOM_CHANGED);
+        assert_eq!(session.unlink_chat(&first, Program::ClaudeCode, &chat(1).id).unwrap_err(), ROOM_CHANGED);
+        assert!(session.room.as_ref().unwrap().linked_chats.is_empty());
+        drop(session);
+        assert_eq!(RoomStore::open(path.clone()).unwrap().load(&first).unwrap().linked_chats, [chat(1)]);
+        cleanup(path);
+    }
+    #[test]
+    fn a_chat_is_linked_once_and_no_more_than_five() {
+        let path = std::env::temp_dir().join(format!("sobesednik-chats-{:032x}", rand::random::<u128>()));
+        let mut session = RoomSession::new(RoomStore::open(path.clone()).unwrap());
+        session.create().unwrap();
+        let id = session.room.as_ref().unwrap().id.clone();
+        let titles = |session: &RoomSession| session.room.as_ref().unwrap().linked_chats.iter().map(|chat| chat.title.clone()).collect::<Vec<_>>();
+        for number in 1..=5 { session.link_chat(&id, chat(number)).unwrap(); }
+        session.link_chat(&id, LinkedChat { title: "Новое имя".into(), ..chat(2) }).unwrap();
+        assert_eq!(titles(&session), ["Чат 1", "Новое имя", "Чат 3", "Чат 4", "Чат 5"]);
+        assert_eq!(session.link_chat(&id, chat(6)).unwrap_err(), "К комнате можно привязать до 5 чатов. Отвяжи лишний и попробуй ещё раз.");
+        // A chat of the other program is another chat, whatever its id is.
+        assert!(session.link_chat(&id, LinkedChat { program: Program::Codex, ..chat(1) }).is_err());
+        session.unlink_chat(&id, Program::Codex, &chat(3).id).unwrap();
+        assert_eq!(titles(&session).len(), 5);
+        session.unlink_chat(&id, Program::ClaudeCode, &chat(3).id).unwrap();
+        session.link_chat(&id, chat(6)).unwrap();
+        assert_eq!(titles(&session), ["Чат 1", "Новое имя", "Чат 4", "Чат 5", "Чат 6"]);
+        assert_eq!(session.store.load(&id).unwrap().linked_chats, session.room.as_ref().unwrap().linked_chats);
+        drop(session);
+        cleanup(path);
+    }
+    #[test]
+    fn a_room_like_the_open_one_takes_its_preparation_chats_and_language_only() {
         let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
         let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());session.create().unwrap();
         let id=session.room.as_ref().unwrap().id.clone();
         let prep=RoomPrep{goal:"Собеседование".into(),context:"Резюме".into(),answer_style:"По-английски".into(),terms:"Kafka, Иванов".into()};
         session.add_utterance("user","Первый вопрос",Instant::now()).unwrap();
         session.set_language(&id,SpeechLanguage::En).unwrap();session.set_translate(&id,true).unwrap();
-        session.set_prep(&id,prep.clone()).unwrap();session.set_summary("Итог".into(),1).unwrap();
+        session.set_prep(&id,prep.clone()).unwrap();session.set_summary("Итог".into(),1).unwrap();session.link_chat(&id,chat(1)).unwrap();
         assert!(session.create_like("0123456789abcdef0123456789abcdef").unwrap_err().contains("Комната уже сменилась"));
         session.create_like(&id).unwrap();
         let copy=session.room.clone().unwrap();
         assert_ne!(copy.id,id);
         assert_eq!((copy.prep.clone(),copy.language,copy.translate),(prep.clone(),SpeechLanguage::En,false));
+        assert_eq!(copy.linked_chats,[chat(1)]);
         assert!(copy.entries.is_empty()&&copy.summary.is_empty()&&copy.memory.is_empty()&&!copy.pinned);
         assert!(session.conversation.entries().is_empty());
         let original=session.store.load(&id).unwrap();

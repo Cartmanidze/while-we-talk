@@ -22,8 +22,10 @@ mod graphics_card;
 mod turbo_files;
 mod turbo_install;
 mod turbo;
+mod chats;
 
 use crate::core::*;
+use chats::{ChatInfo, Chats, LinkedChat, Program};
 use connection::{service_title, Check, Link, Links, Phase, Wait};
 use providers::{Catalog, Failure, FailureKind, ProviderEvent, ProviderId, Providers};
 use recognition::StartFailure;
@@ -42,6 +44,7 @@ struct Backend {
     /// Who talks to each service now: an answer, a change of connection or translation.
     turns: Turns,
     providers: Arc<Providers>,
+    chats: Arc<Chats>,
     /// What is known about the connection of each service. Locked after `view`, never before it.
     links: Mutex<Links>,
     /// Wakes the background checks of a service: the time of the next one may have changed.
@@ -73,8 +76,9 @@ struct Backend {
 impl Backend {
     fn snapshot(&self) -> AppState {
         let mut state = self.view.lock().unwrap().clone();
-        // It follows from the rest of the state, so it is worked out for each snapshot.
+        // Both follow from the rest of the state, so they are worked out for each snapshot.
         state.turbo = self.turbo.view(&state);
+        show_chat_rooms(&mut state);
         state
     }
     fn emit(&self, app: &tauri::AppHandle) {
@@ -98,15 +102,22 @@ impl Backend {
             view.room_language = room.language; view.room_translate = room.translate;
             view.translation = session.translation_view();
             view.room_prep = room.prep.clone();
+            view.linked_chats = room.linked_chats.iter().map(|chat| self.chats.row(chat)).collect();
         } else {
             view.active_room_id = None; view.room_title.clear(); view.room_summary.clear();
             view.summary_stale = false; view.history_total = 0; view.history_limit = 200;
             view.transcript.clear(); view.answer = AnswerState::default(); view.focus_entry_id = None;
             view.room_language = SpeechLanguage::default(); view.room_translate = false;
             view.translation = TranslationView::default();
-            view.room_prep = RoomPrep::default();
+            view.room_prep = RoomPrep::default(); view.linked_chats.clear();
         }
         view.compaction = session.compaction_view();
+    }
+    /// Reads those of `links` that have changed and shows them. Takes a while: never in the thread of the window.
+    fn refresh_chats(&self, app: &tauri::AppHandle, links: &[LinkedChat]) {
+        self.chats.refresh(links);
+        self.sync_room(&self.session.lock().unwrap());
+        self.emit(app);
     }
     fn sync_saved_room<T, E>(&self, session: &RoomSession, result: Result<T, E>) -> Result<T, E> {
         self.sync_room(session);
@@ -686,6 +697,33 @@ fn chosen_service(settings: &Settings) -> Option<ProviderId> {
     if settings.only_transcription { None } else { provider_id(&settings.provider).ok() }
 }
 
+/// Says in the rows of the linked chats how much of each goes with the next answer.
+fn show_chat_rooms(view: &mut AppState) {
+    let Some(provider) = chosen_service(&view.settings) else { return };
+    // Only the list of models tells the window of the chosen one.
+    let card = card_of(view, provider);
+    let Some(model) = card.models.iter().find(|model| Some(&model.id) == card.selected_model.as_ref()) else { return };
+    let share = chats_share(&view.room_prep, view.history_total, providers::input_budget(model.context_window));
+    let sizes: Vec<usize> = view.linked_chats.iter().map(|chat| chat.bytes).collect();
+    for (chat, room) in view.linked_chats.iter_mut().zip(chats::section::rooms(&sizes, share)) { chat.room = Some(room); }
+}
+
+fn card_of(view: &AppState, provider: ProviderId) -> &ProviderState {
+    match provider { ProviderId::Chatgpt => &view.providers.chatgpt, ProviderId::Antigravity => &view.providers.antigravity, ProviderId::Claude => &view.providers.claude }
+}
+
+/// The part of `budget` that the linked chats may take in a room with this preparation and this many entries.
+fn chats_share(prep: &RoomPrep, entries: usize, budget: usize) -> usize {
+    chats::section::share(compaction::free_space(prep, entries, budget))
+}
+
+/// What the linked chats of `room` add to an answer within `budget`, and what they leave of it for the rest.
+fn room_for_chats(chats: &Chats, room: &rooms::Room, budget: usize) -> (String, usize) {
+    let section = chats.section(&room.linked_chats, chats_share(&room.prep, room.entries.len(), budget));
+    let left = budget - section.len();
+    (section, left)
+}
+
 /// The service for «Получить ответ» and «Подвести итог», or what to say when nobody answers.
 fn service_to_ask(settings: &Settings, summary: bool) -> Result<ProviderId, String> {
     let purpose = if summary { "итога" } else { "ответа" };
@@ -1151,11 +1189,7 @@ fn spawn_translation(this: Arc<Backend>, app: tauri::AppHandle) {
 /// an answer, and `Compactor` knows about listening.
 fn compaction_service(view: &AppState) -> Option<(ProviderId, usize)> {
     let provider = chosen_service(&view.settings)?;
-    let card = match provider {
-        ProviderId::Chatgpt => &view.providers.chatgpt,
-        ProviderId::Antigravity => &view.providers.antigravity,
-        ProviderId::Claude => &view.providers.claude,
-    };
+    let card = card_of(view, provider);
     // A short change of connection would cancel it at once.
     if card.phase != Phase::Working || card.loading { return None; }
     let model = card.selected_model.as_ref()?;
@@ -1171,6 +1205,8 @@ fn spawn_compaction(this: Arc<Backend>, app: tauri::AppHandle) {
             this.turns.compact.notified().await;
             while !this.closing.load(Ordering::Acquire) {
                 let Some((provider, budget)) = compaction_service(&this.view.lock().unwrap()) else { break };
+                // An answer gives a part of the request to the linked chats, and the history gets the rest.
+                let budget = this.session.lock().unwrap().room.as_ref().map_or(budget, |room| room_for_chats(&this.chats, room, budget).1);
                 let chosen = || chosen_service(&this.view.lock().unwrap().settings) == Some(provider);
                 let Some((lane, job)) = this.turns.background_job(provider, budget, chosen) else { break };
                 // Only a job that began changes the footer.
@@ -1288,6 +1324,37 @@ fn set_room_translation(room_id: String, translate: bool, app: tauri::AppHandle,
 #[tauri::command]
 fn set_room_prep(room_id: String, prep: RoomPrep, app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
     change_room(&app, &backend, |session| session.set_prep(&room_id, prep))
+}
+
+/// The chats a room can be linked to, the newest first.
+#[tauri::command]
+async fn list_chats(backend: State<'_, Arc<Backend>>) -> Result<Vec<ChatInfo>, String> {
+    let chats = backend.chats.clone();
+    tauri::async_runtime::spawn_blocking(move || chats.list()).await.map_err(|_| "Не удалось прочитать список чатов".to_string())
+}
+
+/// From now on the answers in the open room `room_id` take this chat into account. Allowed during capture and answers.
+#[tauri::command]
+async fn link_chat(room_id: String, program: Program, id: String, app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
+    let (this, chats) = (backend.inner().clone(), backend.chats.clone());
+    let chat = tauri::async_runtime::spawn_blocking(move || chats.find(program, &id)).await.ok().flatten()
+        .ok_or("Этого чата больше нет на компьютере. Закрой список и открой его заново.")?;
+    change_room(&app, &this, |session| session.link_chat(&room_id, chat))?;
+    read_chats(&this, &app);
+    Ok(())
+}
+
+#[tauri::command]
+fn unlink_chat(room_id: String, program: Program, id: String, app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
+    change_room(&app, &backend, |session| session.unlink_chat(&room_id, program, &id))
+}
+
+/// Reads the linked chats of the open room beside everything else: a long one takes a while.
+fn read_chats(this: &Arc<Backend>, app: &tauri::AppHandle) {
+    let links = this.session.lock().unwrap().room.as_ref().map(|room| room.linked_chats.clone()).unwrap_or_default();
+    if links.is_empty() { return; }
+    let (this, app) = (this.clone(), app.clone());
+    tauri::async_runtime::spawn_blocking(move || this.refresh_chats(&app, &links));
 }
 
 /// The person wants a translation now: the pauses of the service start anew, and a silent one is checked at once.
@@ -1801,6 +1868,8 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
         let mut started = Instant::now();
         // What the journal line of this request counts: sizes only, never the text.
         let (mut request_bytes, mut picture_count, mut letters) = (0usize, 0usize, 0usize);
+        // The same about the linked chats: how much of them went and how long the reading took.
+        let mut chats_sent = None;
         let mut turn = None;
         // The request itself began: from here on its end says whether the service works.
         let mut asked = false;
@@ -1835,13 +1904,24 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
             });
             let (room, store) = { let session = this.session.lock().unwrap();
                 (session.room.clone().ok_or_else(|| Failure::refused("Комната не открыта"))?, session.store.clone()) };
+            // The linked chats go on beside the room: an answer takes what was said there up to now. A summary is about the room alone.
+            let (linked, budget) = if summary || room.linked_chats.is_empty() { (String::new(), budget) } else {
+                let reading = Instant::now();
+                let (backend, handle, links) = (this.clone(), app.clone(), room.linked_chats.clone());
+                // A chat that could not be read does not stop the answer: its row says so.
+                let _ = tauri::async_runtime::spawn_blocking(move || backend.refresh_chats(&handle, &links)).await;
+                check_generation(&this, &cancel)?;
+                let (linked, left) = room_for_chats(&this.chats, &room, budget);
+                chats_sent = Some((linked.len(), reading.elapsed()));
+                (linked, left)
+            };
             // An answer shows the model the screenshots it has not seen; a summary works with the text.
             let (images, note, seen) = if summary { (Vec::new(), String::new(), false) } else { screenshots_for(&store, &room, provider) };
             // The budget counts the whole note.
             let note = task_note(summary, detailed, &note);
             let budget = budget.saturating_sub(images.len() * screenshot::BUDGET_PER_PICTURE + note.len() + 1);
             let (prompt, through) = prepare_context(&this, &app, provider, &cancel, budget, summary, room).await?;
-            let prompt = context::with_task_note(&prompt, &note);
+            let prompt = linked + &context::with_task_note(&prompt, &note);
             check_generation(&this, &cancel)?;
             // Explicit room history is authoritative; CLI hidden history must not leak between tasks.
             this.clients().reset_context(provider).await?;
@@ -1881,6 +1961,7 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
                 ("всего", journal::seconds(started.elapsed())), ("знаков", letters.to_string()),
                 ("исход", if cancelled { "отменён" } else if result.is_err() { "ошибка" } else { "готов" }.to_string()),
             ]);
+            if let Some((bytes, took)) = chats_sent { details.extend([("чаты", format!("{bytes}Б")), ("чтение_чатов", journal::seconds(took))]); }
             if let (false, Err(failure)) = (cancelled, &result) { details.extend(failure_details(failure)); }
             journal::write(journal::Part::Answer, if summary { "итог" } else { "ответ" }, &details);
         }
@@ -1991,7 +2072,7 @@ async fn open_room(room_id: String, entry_id: Option<String>, app: tauri::AppHan
 enum RoomTarget {
     /// An empty new room.
     New,
-    /// A new room with the preparation and speech language of the open room with this id.
+    /// A new room with the preparation, linked chats and speech language of the open room with this id.
     LikeOpen(String),
     /// A saved room, shown from the entry a search found.
     Saved { id: String, entry_id: Option<String> },
@@ -2020,7 +2101,9 @@ async fn switch_room(app: tauri::AppHandle, this: Arc<Backend>, target: RoomTarg
         Ok(())
     }.await;
     this.view.lock().unwrap().busy = false;
-    this.emit(&app); result
+    this.emit(&app);
+    read_chats(&this, &app);
+    result
 }
 
 #[tauri::command]
@@ -2187,7 +2270,9 @@ fn recover_room(room_id: String, app: tauri::AppHandle, backend: State<'_, Arc<B
         backend.sync_room(&session);
         Ok(())
     })();
-    backend.view.lock().unwrap().busy = false; backend.emit(&app); result
+    backend.view.lock().unwrap().busy = false; backend.emit(&app);
+    read_chats(backend.inner(), &app);
+    result
 }
 
 
@@ -2609,7 +2694,7 @@ pub fn run() {
             pin_room, add_message, load_more_history, export_room, read_screenshot, search_rooms, recover_room, trash_room, restore_room,
             connect_chatgpt, sign_out_chatgpt, connect_provider, cancel_provider_login, confirm_budget, confirm_claude_subscription, open_provider_usage,
             refresh_models, show_services, choose_service, select_model, update_settings, update_window_appearance,
-            set_room_language, set_room_translation, set_room_prep, continue_translation, translate_missed, select_translation_model,
+            set_room_language, set_room_translation, set_room_prep, list_chats, link_chat, unlink_chat, continue_translation, translate_missed, select_translation_model,
             open_journal_folder, retry_recognition, use_built_in_python, install_recognition, cancel_recognition_install,
             turbo_action, open_nvidia_license])
         .setup(|app| {
@@ -2666,7 +2751,7 @@ pub fn run() {
             let session = Arc::new(Mutex::new(RoomSession::new(room_store)));
             let backend = Arc::new(Backend {
                 view: Mutex::new(initial_view), emit_lock: Mutex::new(()), session: session.clone(), turns: Turns::new(session),
-                providers: clients, links: Mutex::default(), check_wakes: Default::default(), services_shown: AtomicBool::new(false), transcriber: Mutex::new(None), capture_stop: Mutex::new(None),
+                providers: clients, chats: Arc::new(Chats::new(chats::Homes::of_user())), links: Mutex::default(), check_wakes: Default::default(), services_shown: AtomicBool::new(false), transcriber: Mutex::new(None), capture_stop: Mutex::new(None),
                 capture_cancel: Mutex::new(None), answer_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
                 login_cancel: Mutex::new(HashMap::new()),
                 closing: Arc::new(AtomicBool::new(false)), close_requested: AtomicBool::new(false), menu_requests: AtomicU64::new(0), audio_generation: AtomicU64::new(0),
@@ -2992,6 +3077,135 @@ mod close_tests {
         assert_eq!(recovered.entries[1].text, "Готовый текст после ошибки записи");
         for entry in fs::read_dir(&directory).unwrap() { fs::remove_file(entry.unwrap().path()).unwrap(); }
         fs::remove_dir(directory).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::*;
+    use chats::{ChatRow, ChatState, Homes};
+
+    const ID: &str = "11111111-1111-4111-8111-111111111111";
+
+    /// Claude answers with a model of this window. The room has a small chat, a lost one and a big one.
+    fn answering(window: Option<usize>) -> AppState {
+        let mut view = AppState::new(Settings::defaults(Path::new("C:/test")));
+        view.settings.provider = "claude".into();
+        let opus = UiModel { id: "opus".into(), name: "Opus".into(), context_window: window };
+        view.providers.claude = ProviderState { selected_model: Some("opus".into()), models: vec![opus], ..Default::default() };
+        let link = LinkedChat { program: Program::ClaudeCode, id: ID.into(), title: "Чат".into(), project: "shop".into() };
+        view.linked_chats = [(ChatState::Ready, 10_000), (ChatState::Missing, 0), (ChatState::Ready, 500_000)]
+            .map(|(state, bytes)| ChatRow { chat: link.clone(), state, bytes, beginning_lost: false, room: None }).into();
+        view
+    }
+    fn shown(mut view: AppState) -> [Option<usize>; 3] {
+        show_chat_rooms(&mut view);
+        [0, 1, 2].map(|index| view.linked_chats[index].room)
+    }
+
+    #[test]
+    fn the_rows_say_how_much_of_each_chat_goes() {
+        // A window of 200 000 tokens is a budget of 160 KB; the task, the memory and the screenshots take 25 of them.
+        let [small, lost, big] = shown(answering(Some(200_000)));
+        assert_eq!((small, lost), (Some(10_000), Some(0)));
+        assert!(big.is_some_and(|room| (52_000..60_000).contains(&room)), "{big:?}");
+        // A long preparation takes the room of the chats.
+        let mut crowded = answering(Some(200_000));
+        crowded.room_prep.context = "x".repeat(20_000);
+        assert!(shown(crowded)[2].is_some_and(|room| room + 9_000 < big.unwrap()));
+        // The usual window of a model that does not name its own.
+        assert!(shown(answering(None))[2].is_some_and(|room| (2_000..15_000).contains(&room)));
+        // Nobody answers, or the models of the service are not known yet: nothing to promise.
+        let mut silent = answering(Some(200_000));
+        silent.settings.only_transcription = true;
+        assert_eq!(shown(silent), [None; 3]);
+        let mut unknown = answering(Some(200_000));
+        unknown.providers.claude.models.clear();
+        assert_eq!(shown(unknown), [None; 3]);
+    }
+
+    /// A folder with a chat of Claude Code of 200 KB, and a room linked to it.
+    fn linked_room() -> (PathBuf, Chats, RoomSession) {
+        let folder = std::env::temp_dir().join(format!("sobesednik-chats-{:032x}", rand::random::<u128>()));
+        fs::create_dir_all(folder.join("claude/projects/shop")).unwrap();
+        let line = |index: usize| serde_json::json!({"type": "user", "cwd": "/srv/shop", "message": {"content": format!("#{index} {}", "x".repeat(1_000))}});
+        fs::write(folder.join(format!("claude/projects/shop/{ID}.jsonl")), (0..200).map(|index| format!("{}\n", line(index))).collect::<String>()).unwrap();
+        let chats = Chats::new(Homes { claude_code: Some(folder.join("claude")), codex: None });
+        let link = chats.find(Program::ClaudeCode, ID).unwrap();
+        chats.refresh(std::slice::from_ref(&link));
+        let mut session = RoomSession::new(rooms::RoomStore::open(folder.join("rooms")).unwrap());
+        session.create().unwrap();
+        let id = session.room.as_ref().unwrap().id.clone();
+        session.link_chat(&id, link).unwrap();
+        (folder, chats, session)
+    }
+
+    #[test]
+    fn the_chats_stand_before_the_task_and_the_whole_request_fits() {
+        let (folder, chats, mut session) = linked_room();
+        for index in 0..30 { session.add_utterance("system", &format!("Реплика {index}"), Instant::now()).unwrap(); }
+        let mut room = session.room.clone().unwrap();
+        for window in [None, Some(200_000)] {
+            let budget = providers::input_budget(window);
+            let (section, left) = room_for_chats(&chats, &room, budget);
+            assert_eq!(section.len() + left, budget);
+            assert!(section.len() > budget / 5, "{}", section.len());
+            let request = section + &context::answer_prompt(&room.entries, "", 0, left, &room.prep).unwrap();
+            assert!(request.len() <= budget);
+            let (before, after) = request.split_once("--- КОНЕЦ ЧАТОВ ---\n\n").unwrap();
+            assert!(before.contains("#199 ") && after.starts_with("Задача: ") && after.contains("Реплика 29"));
+        }
+        // The row promises what goes.
+        let mut view = answering(Some(200_000));
+        view.history_total = room.entries.len();
+        view.linked_chats = vec![chats.row(&room.linked_chats[0])];
+        show_chat_rooms(&mut view);
+        let section = room_for_chats(&chats, &room, providers::input_budget(Some(200_000))).0;
+        let promised = view.linked_chats[0].room.unwrap();
+        assert!(section.len() > promised - 1_500 && section.len() < promised + 1_500, "{} и {promised}", section.len());
+        room.linked_chats.clear();
+        assert_eq!(room_for_chats(&chats, &room, 52_428), (String::new(), 52_428));
+        drop(session);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_preparation_that_takes_the_whole_model_leaves_the_chats_out() {
+        let (folder, chats, session) = linked_room();
+        let mut room = session.room.clone().unwrap();
+        room.prep.context = "x".repeat(26_000);
+        assert_eq!(room_for_chats(&chats, &room, 52_428), (String::new(), 52_428));
+        drop(session);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_history_is_compressed_sooner_when_chats_take_their_part() {
+        let (folder, chats, mut session) = linked_room();
+        for index in 0..45 { session.add_utterance("user", &format!("{index}: {}", "слово ".repeat(25)), Instant::now()).unwrap(); }
+        session.compactor.set_listening(true);
+        let budget = providers::input_budget(None);
+        assert!(session.next_compaction(ProviderId::Claude, budget).is_none(), "без чатов история ещё помещается");
+        let left = room_for_chats(&chats, session.room.as_ref().unwrap(), budget).1;
+        assert!(session.next_compaction(ProviderId::Claude, left).is_some());
+        drop(session);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_memory_made_without_the_chats_is_not_made_again_with_them() {
+        let (folder, chats, mut session) = linked_room();
+        for index in 0..60 { session.add_utterance("user", &format!("{index}: {}", "слово ".repeat(25)), Instant::now()).unwrap(); }
+        for window in [None, Some(200_000)] {
+            let budget = providers::input_budget(window);
+            session.set_memory("п".repeat(context::memory_budget(budget) / 2), 52).unwrap();
+            session.compactor.set_listening(true);
+            let left = room_for_chats(&chats, session.room.as_ref().unwrap(), budget).1;
+            // The history after the memory is short: to start now is to start from the first entry.
+            assert!(session.next_compaction(ProviderId::Claude, left).is_none(), "{window:?}: {left}");
+        }
+        drop(session);
+        fs::remove_dir_all(folder).unwrap();
     }
 }
 

@@ -322,13 +322,27 @@ input::placeholder, textarea::placeholder { color: var(--subtle); }
 .answer-metrics strong { color: var(--text); font-family: Consolas, monospace; font-size: 13px; font-weight: 400; }
 .answer-metrics .icon-button { margin-left: auto; }
 .answer-timing .answer-metrics { margin-bottom: 0; }
-.answer-setup-reason { margin: 0 0 9px; color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.answer-setup-reason, .answer-left-out { margin: 0 0 9px; color: var(--muted); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.answer-left-out { max-height: 72px; overflow-y: auto; color: var(--danger); }
 .summary-bottom { flex-shrink: 0; padding: 14px; border-top: 1px solid var(--line); }
 .summary-bottom .field-note { margin: 0 0 11px; }
 .summary-bottom .button { width: 100%; }
 .summary-bottom .button + .field-note { margin: 10px 0 0; }
 .prep-scroll { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 12px 18px 18px; }
 .prep-scroll > .field-note { margin: 0; max-width: 560px; }
+.linked-chats { margin-bottom: 16px; padding-bottom: 14px; border-bottom: 1px solid var(--line); }
+.linked-chats-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
+.linked-chats-heading h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.linked-chats-heading .button { min-height: 34px; padding: 6px 12px; }
+.linked-chats .field-note { max-width: 560px; margin: 6px 0 0; }
+.linked-chats ul { margin: 10px 0 0; padding: 0; list-style: none; }
+.linked-chats li { display: flex; align-items: center; gap: 14px; padding: 8px 0; border-top: 1px solid var(--line); }
+.linked-chats li:last-child { padding-bottom: 0; }
+.linked-chats li > div { flex: 1; min-width: 0; }
+.linked-chats strong, .chat-option strong { display: block; overflow: hidden; font-size: 13px; font-weight: 500; line-height: 1.45; text-overflow: ellipsis; white-space: nowrap; }
+.linked-chats strong + span, .chat-option strong + span { display: block; margin-top: 2px; color: var(--muted); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
+.linked-chats .left-out strong + span { color: var(--danger); }
+.linked-chats .text-button { flex-shrink: 0; }
 .prep-field .input-label { margin: 14px 0 6px; }
 .prep-input { min-height: 0; }
 .prep-field-footer { display: flex; align-items: baseline; gap: 12px; margin-top: 5px; }
@@ -414,6 +428,18 @@ option { color: var(--text); background: var(--surface); }
 .budget-confirmation > input { margin: 3px 0 0; accent-color: var(--accent); }
 .translation-choice { display: grid; grid-template-columns: minmax(0, 1fr) 196px 34px; align-items: center; column-gap: 10px; margin-bottom: 12px; color: var(--muted); }
 .service-links { display: flex; flex-wrap: wrap; gap: 2px 18px; }
+.link-chat-dialog { width: min(620px, calc(100vw - 40px)); }
+.link-chat-dialog[open] { display: flex; flex-direction: column; height: min(680px, calc(100vh - 40px)); overflow: hidden; }
+.link-chat-dialog > .error-banner { margin-bottom: 12px; }
+.link-chat-intro { margin: 10px 0 14px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.chat-options { flex: 1; min-height: 0; margin-top: 12px; overflow-y: auto; overscroll-behavior: contain; border-block: 1px solid var(--line); }
+.chat-options-note { margin: 0; padding: 14px 4px; color: var(--muted); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.chat-options-note > p { margin: 0 0 6px; color: var(--danger); }
+.chat-option { display: grid; grid-template-columns: 16px minmax(0, 1fr); column-gap: 12px; padding: 8px 8px 8px 4px; cursor: pointer; }
+.chat-option + .chat-option { border-top: 1px solid var(--line); }
+.chat-option:hover { background: var(--bg); }
+.chat-option > input { width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--accent); }
+.chat-option:has(:disabled) { color: var(--subtle); cursor: default; }
 .room-delete-confirm { flex-shrink: 0; display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px 18px; border: 1px solid var(--accent-text); border-radius: 5px; background: var(--accent-soft); padding: 13px; margin-bottom: 14px; }
 .room-delete-confirm h3 { font-size: 14px; font-weight: 500; margin: 0; overflow-wrap: anywhere; }
 .room-delete-confirm p { font-size: 12px; color: var(--muted); line-height: 1.6; margin: 6px 0 0; }
