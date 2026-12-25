@@ -509,6 +509,25 @@ option { color: var(--text); background: var(--surface); }
 .recovery-notice > svg { margin-top: 2px; flex-shrink: 0; }.recovery-notice > div { min-width: 0; flex: 1; }
 .recovery-notice strong { font-size: 13px; font-weight: 500; }.recovery-notice p { margin: 5px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .recovery-notice .icon-button { margin: -5px -4px 0 0; }.recovery-notice + .recovery-heading { margin-top: 14px; }
+.recognition-card { flex-shrink: 0; display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 18px; padding: 12px 14px; border: 1px solid var(--control-line); border-radius: 5px; margin-bottom: 14px; background: var(--surface); }
+.recognition-card.trouble { border-color: var(--accent-text); background: var(--accent-soft); }
+.recognition-words { flex: 1 1 290px; min-width: 0; align-self: center; }
+.recognition-words strong { display: block; font-size: 14px; font-weight: 600; line-height: 1.45; }
+.recognition-card.trouble strong { color: var(--danger); }
+.recognition-words p { max-width: 92ch; margin: 4px 0 0; color: var(--muted); font-size: 13px; line-height: 1.5; text-wrap: pretty; overflow-wrap: anywhere; }
+.recognition-card.trouble p { color: var(--text); }
+.recognition-progress { display: flex; align-items: center; gap: 12px; margin-top: 8px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.recognition-progress > span { min-width: 12ch; text-align: right; }
+/* The divisions are those of the sound levels in the head of a room. */
+.recognition-progress > div { flex: 1; height: 8px; background: var(--line); mask: repeating-linear-gradient(90deg, black 0 5px, transparent 5px 7px); }
+.recognition-progress > div > span { display: block; height: 100%; background: var(--heard); transition: width .5s linear; }
+.recognition-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-left: auto; }
+.recognition-actions .button[aria-disabled="true"] { cursor: default; opacity: .45; pointer-events: none; }
+.recognition-words .text-button { display: inline; padding: 0; color: var(--accent-text); font-size: inherit; text-decoration: underline; text-underline-offset: 3px; }
+/* In the settings the card stands among the fields, and its buttons under its words. */
+.turbo-panel .recognition-card { margin-bottom: 0; background: var(--bg); }
+.turbo-panel .recognition-words { flex-basis: 100%; }
+.turbo-panel .recognition-actions { margin-left: 0; }
 
 
 @media (max-width: 1100px) {

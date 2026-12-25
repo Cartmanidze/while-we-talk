@@ -1,0 +1,8 @@
+Сцены показывают на пирамидах, и разные пирамиды освещаются.
+
+По этой записи приложение проверяет, верно ли видеокарта расшифровывает речь.
+
+Откуда: набор FLEURS, раздел ru_ru, часть test, https://huggingface.co/datasets/google/fleurs
+Кто сделал: Alexis Conneau, Min Ma, Simran Khanuja, Yu Zhang, Vera Axelrod, Siddharth Dalmia, Jason Riesa, Clara Rivera, Ankur Bapna, "FLEURS: Few-shot Learning Evaluation of Universal Representations of Speech", 2022, https://arxiv.org/abs/2205.12446
+Лицензия: CC BY 4.0, https://creativecommons.org/licenses/by/4.0/
+Что изменено: вырезана одна фраза, 16 кГц, 16 бит, один канал.

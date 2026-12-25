@@ -1,5 +1,6 @@
 import { chosenService } from './model-choice.ts';
 import { connectionPhase } from './provider-connection.ts';
+import { recognitionLine } from './recognition.ts';
 import type { AppState, AudioSource, ProviderId, ProviderState } from './types';
 
 export function providerReady(id: ProviderId, provider: ProviderState): boolean {
@@ -60,11 +61,11 @@ export function sourceNote(state: AppState, source: AudioSource): string | null 
 export function canStartListening(state: AppState): boolean {
   return Boolean(state.activeRoomId) && state.audioReady && !state.listening && (!state.busy || (state.answer.streaming && !state.summaryBusy)) && !state.summaryBusy && hasAudioSource(state);
 }
-/** The line under the listening button. `trouble`: shown in the colour of errors. */
-export function soundStatus(state: AppState): { text: string; trouble: boolean } {
+/** The line under the listening button. `percent`: of a download, see recognitionLine. `trouble`: shown in the colour of errors. */
+export function soundStatus(state: AppState): { text: string; percent?: string; trouble: boolean } {
   // A notice left from the last listening is not shown once it has ended.
   if (state.listening) return state.listeningNotice ? { text: state.listeningNotice.text, trouble: state.listeningNotice.trouble } : { text: 'Слушаю', trouble: false };
-  const text = !state.audioReady ? (state.audioStatus === 'Не удалось запустить распознавание' ? 'Не удалось включить распознавание' : 'Подготовка звука…')
-    : !hasAudioSource(state) ? 'Выбери источник звука' : 'Можно начинать';
+  if (!state.audioReady && state.recognition) return { ...recognitionLine(state.recognition), trouble: false };
+  const text = !state.audioReady ? 'Подготовка звука…' : !hasAudioSource(state) ? 'Выбери источник звука' : 'Можно начинать';
   return { text, trouble: false };
 }

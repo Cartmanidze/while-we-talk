@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/graphics_card.py": "resources/graphics_card.py",
+      "resources/probe_phrase.txt": "resources/probe_phrase.txt",
+      "resources/probe_phrase.wav": "resources/probe_phrase.wav"
+    }
+  }
+}

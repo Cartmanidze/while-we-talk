@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, path::Path, time::Instant};
+use crate::recognition::{Card, AUTO};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -16,7 +17,9 @@ pub struct Settings {
     pub antigravity_path: String,
     #[serde(default = "default_claude_path")]
     pub claude_path: String,
+    /// The Python that runs Whisper. In Windows "auto" is the one that came with the app.
     pub python_path: String,
+    /// The folder with the NVIDIA libraries. In Windows "auto" leaves recognition to the processor.
     pub cuda_lib_path: String,
     #[serde(default)]
     pub chatgpt_model: Option<String>,
@@ -51,6 +54,10 @@ pub struct Settings {
 const SERVICES: [&str; 3] = ["chatgpt", "antigravity", "claude"];
 const DEVICE_CHOICE_VERSION: u8 = 1;
 const MAX_HINT_CHARS: usize = 400;
+/// What versions up to 0.10.0 wrote as the Python and as the end of the folder with the NVIDIA libraries without
+/// asking anyone. Both were true only on the computer of the developer.
+const OLD_PYTHON: &str = r"C:\Python314\python.exe";
+const OLD_NVIDIA: &str = "identityproxy-feasibility-check/whisper/cuda-libs";
 
 fn default_hide_from_capture() -> bool { cfg!(windows) }
 fn default_window_opacity() -> u8 { 100 }
@@ -80,12 +87,12 @@ impl Settings {
             antigravity_path: linux_cli("agy"),
             claude_path: default_claude_path(),
             #[cfg(windows)]
-            python_path: r"C:\Python314\python.exe".into(),
+            python_path: AUTO.into(),
             #[cfg(target_os = "linux")]
             python_path: std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
                 .join(".local/share/while-we-talk/whisper/bin/python").to_string_lossy().into(),
             #[cfg(windows)]
-            cuda_lib_path: workspace.join("identityproxy-feasibility-check/whisper/cuda-libs").to_string_lossy().into(),
+            cuda_lib_path: AUTO.into(),
             #[cfg(target_os = "linux")]
             cuda_lib_path: String::new(),
             chatgpt_model: None, antigravity_model: None, claude_model: None,
@@ -123,6 +130,17 @@ impl Settings {
             settings.device_choice_version = DEVICE_CHOICE_VERSION;
         }
         Some(settings)
+    }
+    /// Paths the app once wrote by itself give way to `auto` where nothing lies behind them. True: something changed.
+    pub fn forget_old_paths(&mut self, is_file: impl Fn(&Path) -> bool, has_nvidia: impl Fn(&Path) -> bool) -> bool {
+        if !cfg!(windows) { return false; }
+        let (python, nvidia) = (Path::new(&self.python_path), Path::new(&self.cuda_lib_path));
+        // Windows takes `/` and `\` for the same, and so does the comparison of paths.
+        let lost_python = python == Path::new(OLD_PYTHON) && !is_file(python);
+        let lost_nvidia = nvidia.ends_with(OLD_NVIDIA) && !has_nvidia(nvidia);
+        if lost_python { self.python_path = AUTO.into(); }
+        if lost_nvidia { self.cuda_lib_path = AUTO.into(); }
+        lost_python || lost_nvidia
     }
     pub fn validate(&self) -> Result<(), String> {
         if !(30..=100).contains(&self.window_opacity) {
@@ -275,6 +293,7 @@ pub fn recognition_hint(room: &str, global: &str) -> String {
     }
     items.join(", ")
 }
+const STARTING: &str = "Готовлю Whisper…";
 /// Starts a phrase whose sound may have lost words.
 pub const UNRELIABLE_MARK: &str = "[Возможен пропуск речи]";
 /// What a screenshot says in the history, in the copied text and in the request to a model.
@@ -292,6 +311,10 @@ pub struct AppState {
     pub focus_entry_id: Option<String>,
     pub window_appearance_applied: bool,
     pub platform: &'static str,
+    /// Why recognition does not work yet and what to do about it. None: no card.
+    pub recognition: Option<Card>,
+    /// What there is to say about Turbo. `Backend::snapshot` puts it here anew for every look at the state.
+    pub turbo: Option<crate::turbo::View>,
     /// What each source listens to while a capture runs, or what it is waiting for.
     pub microphone_status: Option<String>,
     pub system_output_status: Option<String>,
@@ -317,7 +340,7 @@ pub struct AppState {
 }
 impl AppState {
     pub fn new(settings: Settings) -> Self {
-        Self { listening: false, audio_ready: false, audio_status: "Готовлю Whisper…".into(),
+        Self { listening: false, audio_ready: false, audio_status: STARTING.into(), recognition: None, turbo: None,
             busy: false, providers: ProviderStates::default(), settings, devices: Devices::default(),
             levels: Levels::default(), transcript: vec![], answer: AnswerState::default(), error: None,
             rooms: vec![], active_room_id: None, room_title: String::new(), room_summary: String::new(),
@@ -364,12 +387,36 @@ impl AppState {
         self.audio_status = status;
         if let Some(bar) = bar { self.warn_listening(bar); }
     }
+    /// Recognition starts. A card that is shown says so; without one nothing appears: most starts simply work.
+    pub fn recognition_starts(&mut self) {
+        self.audio_ready = false;
+        self.audio_status = STARTING.into();
+        if self.recognition.is_some() { self.recognition = Some(Card::Starting); }
+    }
+    /// The app itself wants recognition to start anew. False: a talk goes on and comes first, its end is the time for it.
+    /// True: listening cannot begin any more until the new start is over.
+    pub fn recognition_may_restart(&mut self) -> bool {
+        if self.listening { return false; }
+        self.audio_ready = false;
+        true
+    }
+    /// Recognition did not start. The card says why, the red bar stays out of it.
+    pub fn recognition_failed(&mut self, card: Card) {
+        self.audio_ready = false;
+        self.audio_status = "Не удалось включить распознавание".into();
+        self.forget_processor_notice();
+        self.recognition = Some(card);
+    }
+    /// The notice from an earlier start must not outlive the fix.
+    fn forget_processor_notice(&mut self) {
+        if self.error.as_deref().is_some_and(|error| error.starts_with(crate::transcription::PROCESSOR_NOTICE)) { self.error = None; }
+    }
     /// Recognition has started. `processor_notice` explains why it runs without the graphics card.
     pub fn recognition_ready(&mut self, model: &str, processor_notice: Option<String>) {
         self.audio_ready = true;
+        self.recognition = None;
         self.audio_status = if model.is_empty() { "Распознавание готово".into() } else { format!("Распознавание готово · модель {model}") };
-        // The notice from an earlier start must not outlive the fix.
-        if self.error.as_deref().is_some_and(|error| error.starts_with(crate::transcription::PROCESSOR_NOTICE)) { self.error = None; }
+        self.forget_processor_notice();
         if let Some(notice) = processor_notice {
             self.audio_status.push_str(" · на процессоре");
             self.error = Some(notice);
@@ -505,6 +552,7 @@ mod tests {
         assert_eq!(state["limitText"], crate::providers::CHATGPT_LIMIT);
     }
     use std::time::Duration;
+    use crate::recognition::Card;
     #[test]
     fn only_an_answer_lets_listening_start_while_the_app_is_busy() {
         let mut state = AppState::new(Settings::defaults(Path::new("C:/test")));
@@ -745,10 +793,49 @@ mod tests {
     fn why_listening_stopped_stays_in_the_red_bar_through_the_next_request() {
         let mut state = AppState::new(Settings::defaults(Path::new("C:/test")));
         state.listening = true;
-        state.listening_ended("Расшифровка прервалась".into(), Some("Whisper не запускается: нет памяти. Слушание остановлено.".into()));
+        state.listening_ended("Расшифровка прервалась".into(), Some(crate::listening::RECOGNITION_LOST.into()));
         assert_eq!((state.listening, state.audio_status.as_str()), (false, "Расшифровка прервалась"));
         state.clear_error_for_request();
-        assert_eq!(state.error.as_deref(), Some("Whisper не запускается: нет памяти. Слушание остановлено."));
+        assert_eq!(state.error.as_deref(), Some("Слушание остановлено: распознавание перестало работать."));
+    }
+    #[test]
+    fn a_failed_start_is_told_by_the_card_alone() {
+        let mut view = AppState::new(Settings::defaults(Path::new("C:/test")));
+        let card = Card::StartFailed { reason: "Распознавание не ответило вовремя.".into(), remedy: None };
+        assert!(serde_json::to_value(&view).unwrap()["recognition"].is_null());
+        view.recognition_starts();
+        assert_eq!(view.recognition, None, "при обычном запуске карточка не мелькает");
+        view.recognition_failed(card.clone());
+        assert_eq!((view.audio_ready, view.error.clone(), view.recognition.clone()), (false, None, Some(card)));
+        assert_eq!(serde_json::to_value(&view).unwrap()["recognition"]["stage"], "startFailed");
+        view.recognition_starts();
+        assert_eq!(view.recognition, Some(Card::Starting));
+        assert_eq!(view.audio_status, "Готовлю Whisper…", "the old failure is no longer told");
+        view.recognition_ready("small", None);
+        assert_eq!((view.audio_ready, view.recognition.clone()), (true, None));
+        // A new start of what works shows no card either.
+        view.recognition_starts();
+        assert_eq!((view.audio_ready, view.recognition.clone()), (false, None));
+    }
+    #[test]
+    fn recognition_starts_anew_by_itself_only_between_talks() {
+        let mut view = AppState::new(Settings::defaults(Path::new("C:/test")));
+        view.recognition_ready("small", None);
+        view.listening = true;
+        assert!(!view.recognition_may_restart() && view.audio_ready);
+        view.listening = false;
+        assert!(view.recognition_may_restart() && !view.audio_ready, "listening must not begin before the new start");
+    }
+    #[test]
+    fn a_failed_start_takes_the_notice_about_the_processor_back_and_no_other_error() {
+        let mut view = AppState::new(Settings::defaults(Path::new("C:/test")));
+        let card = Card::StartFailed { reason: "Распознавание не ответило вовремя.".into(), remedy: None };
+        view.recognition_ready("small", Some(format!("{} Библиотеки NVIDIA не найдены в папке C:/test.", crate::transcription::PROCESSOR_NOTICE)));
+        view.recognition_failed(card.clone());
+        assert_eq!(view.error, None);
+        view.error = Some("Не удалось войти в Claude".into());
+        view.recognition_failed(card);
+        assert_eq!(view.error.as_deref(), Some("Не удалось войти в Claude"));
     }
     #[test]
     fn recognition_without_the_graphics_card_says_so_until_the_folder_is_fixed() {
@@ -816,6 +903,51 @@ mod tests {
         assert!(settings.validate().is_err());
         settings.whisper_hint.clear();
         for model in ["", "  ", "small\nlarge"] { settings.whisper_model = model.into(); assert!(settings.validate().is_err(), "{model:?}"); }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_starts_with_the_built_in_python_and_without_a_graphics_card() {
+        let settings = Settings::defaults(Path::new("C:/test"));
+        assert_eq!((settings.python_path.as_str(), settings.cuda_lib_path.as_str()), ("auto", "auto"));
+        assert!(settings.validate().is_ok());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn only_paths_the_app_wrote_itself_give_way() {
+        const PYTHON: &str = r"C:\Python314\python.exe";
+        const NVIDIA: &str = r"D:\work\identityproxy-feasibility-check/whisper/cuda-libs"; // the app mixed the slashes
+        let after = |python: &str, nvidia: &str, there: bool| {
+            let mut settings = Settings::defaults(Path::new("C:/test"));
+            (settings.python_path, settings.cuda_lib_path) = (python.into(), nvidia.into());
+            let changed = settings.forget_old_paths(|_| there, |_| there);
+            (changed, settings.python_path, settings.cuda_lib_path)
+        };
+        assert_eq!(after(PYTHON, NVIDIA, false), (true, "auto".into(), "auto".into()));
+        assert_eq!(after(PYTHON, NVIDIA, true), (false, PYTHON.into(), NVIDIA.into()));
+        // One of the two is enough to save the file.
+        assert_eq!(after(PYTHON, r"D:\nvidia", false), (true, "auto".into(), r"D:\nvidia".into()));
+        assert_eq!(after(r"D:\my\python.exe", NVIDIA, false), (true, r"D:\my\python.exe".into(), "auto".into()));
+        let own = (r"D:\my\python.exe", r"D:\nvidia");
+        assert_eq!(after(own.0, own.1, false), (false, own.0.into(), own.1.into()));
+        assert!(!after("auto", "auto", false).0);
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_keeps_its_paths_whatever_lies_behind_them() {
+        let mut settings = Settings::defaults(Path::new("/test"));
+        let before = settings.python_path.clone();
+        assert!(before.ends_with(".local/share/while-we-talk/whisper/bin/python"), "{before}");
+        assert!(!settings.forget_old_paths(|_| false, |_| false));
+        assert_eq!((settings.python_path, settings.cuda_lib_path), (before, String::new()));
+    }
+    #[cfg(windows)]
+    #[test]
+    fn version_0_10_0_reads_the_new_file() {
+        let file = serde_json::to_value(Settings::defaults(Path::new("C:/test"))).unwrap();
+        // An empty path makes it drop every setting.
+        for field in ["pythonPath", "cudaLibPath", "antigravityPath", "claudePath"] {
+            assert!(file[field].as_str().is_some_and(|path| !path.is_empty()), "{field}");
+        }
     }
     #[test]
     fn the_device_list_shows_what_the_automatic_choice_uses() {

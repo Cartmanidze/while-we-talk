@@ -3,7 +3,7 @@ import ReactDOM from 'react-dom/client';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { App } from '../app';
-import { emptyState, type AppState, type ExtraUsage, type Phase, type ProviderId, type ProviderState, type RoomInfo, type RoomPrep, type SpeechLanguage, type TranscriptEntry, type TranslationState } from '../types';
+import { emptyState, type AppState, type ExtraUsage, type Phase, type ProviderId, type ProviderState, type RecognitionCard, type RoomInfo, type RoomPrep, type SpeechLanguage, type TranscriptEntry, type TranslationState, type TurboView } from '../types';
 import { providerIds } from '../provider-connection';
 import { translationModelKey } from '../room-helpers';
 import { fieldsOverLimit } from '../room-prep';
@@ -55,6 +55,12 @@ function hearExtraUsage(provider: ProviderState) {
   if (claudeExtraUsage !== 'unknown') { provider.extraUsage = claudeExtraUsage; provider.budgetConfirmed = claudeExtraUsage === 'off'; }
   else if (provider.extraUsage === 'on') provider.extraUsage = 'unknown';
 }
+/** Turbo as the checks put it, before the talk and the card of recognition have their say. */
+let turbo: TurboView | null = null;
+const TURBO_SIZE = 2174828879;
+/** The states that are worth a card in the main window: Turbo::stage in turbo.rs. */
+const TURBO_CARDS = ['offer', 'downloading', 'checking', 'checkingCard', 'downloadFailed', 'refused', 'starting', 'failed'];
+const turboState = (state: Record<string, unknown>) => ({ card: TURBO_CARDS.includes(String(state.stage)), locked: false, ...state }) as TurboView;
 let generation = 0;
 let menuRequestSequence = 0;
 let deviceRefreshes = 0;
@@ -63,7 +69,7 @@ const commandDelays = new Map<string, number>();
 const authDelays = new Map<ProviderId, number>();
 function reset() {
   state = { ...structuredClone(emptyState), limitText: LIMIT_TEXT }; rooms = []; trashed = []; calls.length = 0; serial = 0; generation++; deviceRefreshes = 0;
-  searchDelays.clear(); commandDelays.clear(); authDelays.clear(); checking.clear(); forced.clear(); failCommand = null; claudeExtraUsage = 'unknown';
+  searchDelays.clear(); commandDelays.clear(); authDelays.clear(); checking.clear(); forced.clear(); failCommand = null; claudeExtraUsage = 'unknown'; turbo = null;
   authGenerations.chatgpt++; authGenerations.antigravity++; authGenerations.claude++;
   state.audioReady = true; state.audioStatus = 'Тестовый звук · оборудование не используется';
   const initialMenuId = Number(new URLSearchParams(location.search).get('menuRequestId') ?? 0);
@@ -72,7 +78,7 @@ function reset() {
   state.windowAppearanceApplied = true;
   state.platform = 'windows';
   state.settings.provider = 'antigravity';
-  Object.assign(state.settings, { whisperModel: 'auto', whisperHint: '' });
+  Object.assign(state.settings, { whisperModel: 'auto', whisperHint: '', pythonPath: 'auto', cudaLibPath: 'auto' });
   state.devices = { microphones: [{ id: 'test-mic', name: 'Тестовый микрофон' }], system: [{ id: 'test-system', name: 'Тестовый системный звук' }], defaultMicrophoneId: 'test-mic', defaultSystemId: 'test-system' };
   Object.assign(state.providers.antigravity, { connected: true, models: [{ id: 'fixture-model', name: 'Тестовая модель' }], selectedModel: 'fixture-model' });
 }
@@ -84,6 +90,8 @@ function sync() {
     const provider = state.providers[id]; const phase = phaseOf(id, provider);
     Object.assign(provider, forced.get(id) ?? { phase, status: phase === 'extraUsage' ? paidUse(provider) : '' });
   }
+  // As Turbo::view in turbo.rs.
+  state.turbo = turbo && { ...turbo, card: turbo.card && !state.listening && !state.recognition, locked: turbo.locked || state.listening || !state.audioReady };
   if (state.activeRoomId) {
     const room = current(); state.roomTitle = room.info.title; state.roomSummary = room.info.summary;
     state.summaryStale = room.info.summaryStale; state.historyTotal = room.entries.length;
@@ -267,6 +275,35 @@ mockIPC(async (command, payload) => {
       checking.delete(id);
       break;
     }
+    // As the commands of recognition in lib.rs: the card changes at once, the rest comes later through `recognition`.
+    case 'install_recognition': {
+      const saved = state.recognition && 'saved' in state.recognition ? state.recognition.saved : 0;
+      state.recognition = { stage: 'downloading', saved: args.fresh ? 0 : saved, total: 486212372, retrying: false };
+      break;
+    }
+    case 'cancel_recognition_install':
+      if (state.recognition?.stage === 'downloading') state.recognition = { stage: 'offer', unopened: null, saved: state.recognition.saved, total: state.recognition.total };
+      break;
+    case 'retry_recognition':
+    case 'use_built_in_python': state.recognition = { stage: 'starting' }; break;
+    // As Turbo::press in turbo.rs, with what the app does next.
+    case 'turbo_action': {
+      const saved = turbo && 'saved' in turbo ? turbo.saved : 0;
+      const downloading = turboState({ stage: 'downloading', saved, total: TURBO_SIZE, retrying: false });
+      switch (args.action) {
+        case 'install': case 'downloadAgain': turbo = downloading; break;
+        case 'cancel': turbo = turboState({ stage: 'offer', saved, total: TURBO_SIZE }); break;
+        case 'dismiss': turbo = turbo && { ...turbo, card: false }; break;
+        case 'retry': turbo = turbo?.stage === 'failed' ? turboState({ stage: 'starting' }) : downloading; break;
+        case 'switchOn': turbo = turboState({ stage: 'starting' }); break;
+        case 'switchOff': turbo = turboState({ stage: 'off' }); break;
+        case 'remove': turbo = turboState({ stage: 'offer', saved: 0, total: TURBO_SIZE, card: false }); break;
+        default: throw new Error(`Unknown button of Turbo: ${String(args.action)}`);
+      }
+      break;
+    }
+    case 'open_nvidia_license':
+    case 'open_journal_folder': break;
     case 'dismiss_error': state.error = null; break;
     case 'search_rooms': {
       const query = String(args.query).toLocaleLowerCase('ru').trim();
@@ -320,6 +357,11 @@ Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
     state.providers[state.settings.provider] = structuredClone(emptyState.providers.chatgpt);
     await publish();
   },
+  /** What the app says of recognition. null: it works. */
+  recognition: async (card: RecognitionCard | null) => { state.recognition = card; state.audioReady = card === null; await publish(); },
+  /** What the app says of Turbo. null: nothing. */
+  turbo: async (view: Record<string, unknown> | null) => { turbo = view && turboState(view); await publish(); },
+  platform: async (platform: AppState['platform']) => { state.platform = platform; await publish(); },
   clearAudioSources: async () => {
     state.settings.micEnabled = false; state.settings.systemEnabled = false;
     await publish();

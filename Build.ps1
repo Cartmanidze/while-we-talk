@@ -7,6 +7,7 @@ $cargoBin = Join-Path ([Environment]::GetFolderPath('UserProfile')) '.cargo\bin'
 $targetRoot = Join-Path $buildRoot 'src-tauri\target'
 $workerSource = Join-Path $buildRoot 'src-tauri\resources\whisper_worker.py'
 $agySource = Join-Path $buildRoot 'vendor\agy.exe'
+$whisperSource = Join-Path $buildRoot 'vendor\whisper'
 if (-not $OutputDirectory) { $OutputDirectory = if ($Installer) { 'installer-dist' } else { 'desktop-dist' } }
 $outputRoot = [IO.Path]::GetFullPath((Join-Path $buildRoot $OutputDirectory))
 if (-not $outputRoot.StartsWith($buildRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
@@ -48,6 +49,7 @@ try {
         if (-not (Test-Path -LiteralPath $agySource -PathType Leaf)) {
             throw 'Antigravity CLI is missing: vendor\agy.exe'
         }
+        & (Join-Path $buildRoot 'scripts\prepare-whisper.ps1')
         & $npmCommand run tauri -- build --bundles nsis --config src-tauri/tauri.installer.conf.json --ci
         if ($LASTEXITCODE -ne 0) { throw "Tauri installer build failed with exit code $LASTEXITCODE" }
 
@@ -72,7 +74,9 @@ try {
     $resourcesOutput = Join-Path $outputRoot 'resources'
     New-Item -ItemType Directory -Path $resourcesOutput -Force | Out-Null
     Copy-Item -LiteralPath $executableSource -Destination (Join-Path $outputRoot 'WhileWeTalk.exe') -Force
-    Copy-Item -LiteralPath $workerSource -Destination (Join-Path $resourcesOutput 'whisper_worker.py') -Force
+    foreach ($name in @('whisper_worker.py', 'graphics_card.py', 'probe_phrase.wav', 'probe_phrase.txt')) {
+        Copy-Item -LiteralPath (Join-Path $buildRoot "src-tauri\resources\$name") -Destination (Join-Path $resourcesOutput $name) -Force
+    }
     foreach ($guideName in @('README.md', 'README-build.md')) {
         $guideSource = Join-Path $buildRoot $guideName
         if (Test-Path -LiteralPath $guideSource -PathType Leaf) {
@@ -88,8 +92,23 @@ try {
         Write-Warning 'Antigravity CLI was not copied. Set the path to an installed official client in the app.'
     }
 
+    # prepare-whisper.ps1 leaves set.json in the folders it makes. A folder without this mark is somebody else's.
+    $whisperOutput = Join-Path $outputRoot 'whisper'
+    if (-not (Test-Path -LiteralPath (Join-Path $whisperSource 'set.json') -PathType Leaf)) {
+        Write-Warning 'The built-in Python was not copied. Run scripts\prepare-whisper.ps1 and build again, or set the path to your own Python in the app.'
+    } elseif ((Test-Path -LiteralPath $whisperOutput) -and -not (Test-Path -LiteralPath (Join-Path $whisperOutput 'set.json') -PathType Leaf)) {
+        Write-Warning "The built-in Python was not copied: this folder was not made by the build. Move it away: $whisperOutput"
+    } else {
+        if (Test-Path -LiteralPath $whisperOutput) { Remove-Item -LiteralPath $whisperOutput -Recurse -Force }
+        Copy-Item -LiteralPath $whisperSource -Destination $whisperOutput -Recurse
+    }
+
     Write-Host "Build ready: $(Join-Path $outputRoot 'WhileWeTalk.exe')"
-    Write-Host 'This folder still requires the configured local Python and Whisper model. Without the CUDA libraries Whisper runs on the processor.'
+    if (Test-Path -LiteralPath (Join-Path $whisperOutput 'python.exe') -PathType Leaf) {
+        Write-Host 'This folder has a Python of its own. The app itself offers to download the Whisper model.'
+    } else {
+        Write-Host 'This folder has no Python of its own: set the path to yours in the app.'
+    }
 } finally {
     $env:PATH = $originalPath
     $env:CARGO_TARGET_DIR = $originalCargoTarget

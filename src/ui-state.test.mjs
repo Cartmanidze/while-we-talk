@@ -153,8 +153,10 @@ test('the line under the button shows what troubles listening instead of «Сл�
   assert.deepEqual(ui.soundStatus(s({ listening: true })), { text: 'Слушаю', trouble: false });
   assert.deepEqual(ui.soundStatus(s({ listening: true, listeningNotice: { text: 'Перезапускаю Whisper…', trouble: true } })), { text: 'Перезапускаю Whisper…', trouble: true });
   assert.deepEqual(ui.soundStatus(s({ listening: true, listeningNotice: { text: 'Дорасшифровываю: ждут 3 фразы', trouble: false } })), { text: 'Дорасшифровываю: ждут 3 фразы', trouble: false });
-  assert.equal(ui.soundStatus(s({ audioReady: false, audioStatus: 'Не удалось запустить распознавание' })).text, 'Не удалось включить распознавание');
-  assert.equal(ui.soundStatus(s({ audioReady: false, audioStatus: 'Перезапуск Whisper…' })).text, 'Подготовка звука…');
+  // While recognition does not work, the line says in short what the card at the top of the window says.
+  assert.deepEqual(ui.soundStatus(s({ audioReady: false, recognition: { stage: 'offer', unopened: null, saved: 0, total: 486212372 } })), { text: 'Расшифровка не установлена', trouble: false });
+  assert.equal(ui.soundStatus(s({ audioReady: false, recognition: { stage: 'startFailed', reason: 'Причина.', remedy: null } })).text, 'Не удалось включить распознавание');
+  assert.equal(ui.soundStatus(s({ audioReady: false, recognition: null })).text, 'Подготовка звука…');
   assert.equal(ui.soundStatus(s({ listeningNotice: { text: 'Перезапускаю Whisper…', trouble: true } })).text, 'Можно начинать');
   assert.equal(ui.soundStatus(s({ settings: { ...state().settings, micEnabled: false } })).text, 'Выбери источник звука');
 });

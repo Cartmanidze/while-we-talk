@@ -14,6 +14,9 @@ use std::{
 pub const KEEP_DAYS: i64 = 14;
 pub const DAY_LIMIT: u64 = 10 * 1024 * 1024;
 pub const FULL: &str = "журнал за день заполнен";
+/// Under this key stands what a program said about its own failure. It alone may be longer than the other values.
+pub const RAW: &str = "подробности";
+pub const RAW_LIMIT: usize = 2000;
 const VALUE_LIMIT: usize = 300;
 const FILE_PREFIX: &str = "while-we-talk-";
 const FILE_SUFFIX: &str = ".log";
@@ -93,20 +96,20 @@ fn home() -> Option<&'static str> {
     HOME.get_or_init(|| std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok()).as_deref()
 }
 
-/// `value` with the folder of the user `home` written as `~`, also where the folder is written with `/` for `\`.
+/// `value` with the folder of the user `home` written as `~`, also where the folder is written with `/` or `\\` for `\`.
 /// A folder shorter than 4 letters without its closing `\` and `/`, a root like `/` or `C:\`, is never replaced.
 fn hide_home(value: &str, home: Option<&str>) -> String {
     let Some(home) = home.map(|home| home.trim_end_matches(['\\', '/'])) else { return value.to_owned() };
     if home.chars().count() < 4 { return value.to_owned(); }
-    // In Windows the same folder may come with `/`; elsewhere the two are one and the same.
-    value.replace(home, "~").replace(&home.replace('\\', "/"), "~")
+    // In Windows the same folder may come with `/`, and in the errors of Python with `\\`; elsewhere all are one and the same.
+    value.replace(home, "~").replace(&home.replace('\\', "/"), "~").replace(&home.replace('\\', r"\\"), "~")
 }
 
-fn clean_value(value: &str) -> String {
+fn clean_value(value: &str, limit: usize) -> String {
     // The folder of the user carries the name of the user, and a journal may be sent to get help.
     let value = hide_home(value, home());
     let flat: String = value.chars().map(|letter| match letter { '"' => '\'', '\r' | '\n' | '\t' => ' ', other => other }).collect();
-    let flat = if flat.chars().count() > VALUE_LIMIT { format!("{}…", flat.chars().take(VALUE_LIMIT).collect::<String>()) } else { flat };
+    let flat = if flat.chars().count() > limit { format!("{}…", flat.chars().take(limit).collect::<String>()) } else { flat };
     if flat.is_empty() || flat.contains(' ') { format!("\"{flat}\"") } else { flat }
 }
 
@@ -116,7 +119,7 @@ pub fn format_line(now: DateTime<FixedOffset>, part: Part, event: &str, details:
         line.push(' ');
         line.push_str(key);
         line.push('=');
-        line.push_str(&clean_value(value));
+        line.push_str(&clean_value(value, if *key == RAW { RAW_LIMIT } else { VALUE_LIMIT }));
     }
     line.push('\n');
     line
@@ -246,6 +249,11 @@ mod tests {
         assert!(long.ends_with(&format!(" ошибка={}…\n", "я".repeat(300))));
     }
     #[test]
+    fn only_the_raw_text_may_be_long() {
+        let line = format_line(at("2026-12-24 20:42:09.418 +06:00"), Part::Whisper, "не запустился", &[("причина", "ж".repeat(400)), (RAW, "щ".repeat(2500))]);
+        assert_eq!((line.matches('ж').count(), line.matches('щ').count()), (300, 2000));
+    }
+    #[test]
     fn each_local_day_has_its_own_file() {
         let dir = folder("days");
         let journal = Journal::open(dir.clone(), day("2026-12-16"), DAY_LIMIT);
@@ -296,6 +304,9 @@ mod tests {
         let windows = Some(r"X:\Profiles\person");
         assert_eq!(hide_home(r"нет доступа к X:\Profiles\person\AppData\room.json", windows), r"нет доступа к ~\AppData\room.json");
         assert_eq!(hide_home("нет доступа к X:/Profiles/person/AppData/room.json", windows), "нет доступа к ~/AppData/room.json");
+        // Python doubles the slashes of a path in its errors.
+        assert_eq!(hide_home(r"[Errno 2] No such file or directory: 'X:\\Profiles\\person\\AppData\\model.bin'", windows),
+            r"[Errno 2] No such file or directory: '~\\AppData\\model.bin'");
         assert_eq!(hide_home("/srv/person/.config/room.json", Some("/srv/person")), "~/.config/room.json");
         assert_eq!(hide_home("/srv/person/.config/room.json", Some("/srv/person/")), "~/.config/room.json", "the folder without its closing /");
     }

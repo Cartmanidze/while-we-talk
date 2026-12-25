@@ -142,6 +142,10 @@ export interface AppState {
   listeningNotice: { text: string; trouble: boolean } | null;
   audioReady: boolean;
   audioStatus: string;
+  /** Why recognition does not work and what helps. null: it works, or its first start is not over yet. */
+  recognition: RecognitionCard | null;
+  /** Recognition on a graphics card of NVIDIA. null: there is nothing to say about it. */
+  turbo: TurboView | null;
   busy: boolean;
   providers: Record<ProviderId, ProviderState>;
   settings: Settings;
@@ -166,6 +170,38 @@ export interface AppState {
   error: string | null;
 }
 
+/** What the card about recognition shows: `Card` in recognition.rs. Sizes are in bytes. */
+export type RecognitionCard =
+  /** No model yet. `unopened`: a model is here, but this computer could not open it. */
+  | { stage: 'offer'; unopened: string | null; saved: number; total: number }
+  | { stage: 'downloading'; saved: number; total: number; retrying: boolean }
+  | { stage: 'checking' }
+  | { stage: 'starting' }
+  | { stage: 'downloadFailed'; reason: string; saved: number; total: number }
+  | { stage: 'startFailed'; reason: string; remedy: 'builtInPython' | 'settings' | 'downloadAgain' | 'journal' | null };
+
+/** How Turbo is: `View` in turbo.rs. Sizes are in bytes. */
+export type TurboView = {
+  /** The main window shows it now, not the settings alone. */
+  card: boolean;
+  /** Of its buttons only "Отменить" works now. */
+  locked: boolean;
+} & (
+  | { stage: 'offer'; saved: number; total: number }
+  | { stage: 'downloading'; saved: number; total: number; retrying: boolean }
+  | { stage: 'downloadFailed'; reason: string; saved: number; total: number }
+  /** The graphics card did not pass the check, so the model did not come. */
+  | { stage: 'refused'; reason: string }
+  /** `name`: of the graphics card, once its driver has told it. */
+  | { stage: 'working'; name: string | null }
+  /** Turbo is here, but the graphics card let it down. `again`: its files are to be downloaded anew. */
+  | { stage: 'failed'; reason: string; again: boolean }
+  /** The names of the fields that hold it off. */
+  | { stage: 'otherSettings'; fields: string[] }
+  | { stage: 'checking' | 'checkingCard' | 'waiting' | 'starting' | 'off' | 'oldDriver' | 'oldCard' }
+);
+export type TurboAction = 'install' | 'downloadAgain' | 'cancel' | 'dismiss' | 'retry' | 'switchOn' | 'switchOff' | 'remove';
+
 export type RunCommand = (command: string, args?: Record<string, unknown>) => Promise<boolean>;
 
 const emptyProvider = (): ProviderState => ({ connected: false, loading: false, models: [], selectedModel: null, phase: 'signedOut', status: '', budgetConfirmed: false, authPending: false });
@@ -177,7 +213,7 @@ export const emptyState: AppState = {
   roomLanguage: 'ru', roomTranslate: false, translation: { working: false, stopped: null, missed: 0, missedRunning: false, waiting: null },
   roomPrep: { goal: '', context: '', answerStyle: '', terms: '' },
   summaryBusy: false, historyTotal: 0, historyLimit: 200, contextStatus: '', limitText: '', compaction: null,
-  listening: false, listeningNotice: null, audioReady: false, audioStatus: 'Готовлю распознавание речи…', busy: false,
+  listening: false, listeningNotice: null, audioReady: false, audioStatus: 'Готовлю распознавание речи…', recognition: null, turbo: null, busy: false,
   providers: { chatgpt: emptyProvider(), antigravity: emptyProvider(), claude: emptyProvider() },
   settings: { micEnabled: true, systemEnabled: true, micDeviceId: null, systemDeviceId: null, provider: 'chatgpt', onlyTranscription: false, antigravityPath: '', hideFromCapture: true, windowOpacity: 100 },
   devices: { microphones: [], system: [], defaultMicrophoneId: null, defaultSystemId: null },

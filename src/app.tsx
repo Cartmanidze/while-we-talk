@@ -10,6 +10,7 @@ import { SettingsDialog } from './settings-dialog';
 import { ControlsDialog } from './controls-dialog';
 import { HotkeysDialog } from './hotkeys-dialog';
 import { ErrorBanner } from './error-banner';
+import { RecognitionCard } from './recognition-card';
 import { ModelSwitch } from './model-list';
 import { ModelsDialog } from './models-dialog';
 import { RoomsPanel } from './rooms-panel';
@@ -22,11 +23,13 @@ import { RoomRecoveryPanel } from './room-recovery-panel';
 import { RoomDeleteConfirm } from './room-delete-confirm';
 import { RoomTrashDialog } from './room-trash-dialog';
 import { RoomDeletionNotice } from './room-deletion-notice';
-import type { ProviderId, RoomInfo, Settings } from './types';
+import type { ProviderId, RoomInfo, Settings, TurboAction } from './types';
 import { nextRoomTab, type RoomTab } from './room-tabs';
 import { commandPending } from './command-pending';
 import { answerSetup, chosenService, summarySetup } from './model-choice';
 import { chatgptLimit } from './provider-connection';
+import { cardView, type CardAction } from './recognition';
+import { turboCard } from './turbo';
 
 // Saving the preparation is not here: like the language of a room, it may happen during listening and answers.
 const roomCommands = ['create_room', 'create_room_like', 'open_room', 'rename_room', 'pin_room', 'add_message', 'load_more_history', 'recover_room', 'trash_room', 'restore_room'];
@@ -35,6 +38,8 @@ export function App() {
   const { state, run, exportRoom, searchRooms, showServices, pending, connected, error, dismissError } = useAppState();
   const prepUnsaved = useRoomPrepUnsaved(state.activeRoomId ?? '', state.roomPrep);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  /** The card about recognition has opened the settings: they show the model at once. */
+  const [settingsOnModel, setSettingsOnModel] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   /** The service the window «Модели» is opened on. null: the chosen one. */
@@ -84,6 +89,7 @@ export function App() {
   const provider = state.providers[state.settings.provider];
   const hasSource = hasAudioSource(state);
   const sound = soundStatus(state);
+  const turbo = state.turbo && turboCard(state.turbo);
   const answerBlockedReason = summaryBusy ? 'Модель ещё подводит итог.' : state.busy || roomPending ? 'Дождись окончания текущего действия.' : 'Для ответа нужна хотя бы одна реплика. Включи расшифровку или добавь текст.';
   const trashRooms = state.trashRooms ?? [];
   const deletingRoom = deleteTarget && !trashRooms.some(room => room.id === deleteTarget.id) ? state.rooms.find(room => room.id === deleteTarget.id) ?? deleteTarget : null;
@@ -94,7 +100,20 @@ export function App() {
   const requestAnswer = useCallback((detailed = false) => { if (canAnswer) void run('request_answer', { detailed }); }, [canAnswer, run]);
   async function createRoom() { if (await run('create_room')) setFocusRequest(null); }
   function openModels(service: ProviderId | null) { setModelsListOpen(false); setControlsOpen(false); setSettingsOpen(false); setTrashOpen(false); setModelsFocus(service); setModelsOpen(true); }
-  function openComponents() { setControlsOpen(false); setModelsOpen(false); setTrashOpen(false); setSettingsOpen(true); }
+  function openComponents() { setControlsOpen(false); setModelsOpen(false); setTrashOpen(false); setSettingsOnModel(false); setSettingsOpen(true); }
+  function helpRecognition(action: CardAction) {
+    switch (action) {
+      case 'install': return void run('install_recognition', { fresh: false });
+      case 'downloadAgain': return void run('install_recognition', { fresh: true });
+      case 'cancel': return void run('cancel_recognition_install');
+      case 'retry': return void run('retry_recognition');
+      case 'builtInPython': return void run('use_built_in_python');
+      case 'journal': return void run('open_journal_folder');
+      case 'settings': setModelsListOpen(false); setSettingsOnModel(true); setSettingsOpen(true);
+    }
+  }
+  const pressTurbo = (action: TurboAction) => void run('turbo_action', { action });
+  const openLicense = () => void run('open_nvidia_license');
   async function deleteRoom() {
     if (deletingRoom && !roomLocked && await run('trash_room', { roomId: deletingRoom.id })) setDeleteTarget(null);
   }
@@ -149,6 +168,8 @@ export function App() {
       <RoomsPanel rooms={state.rooms} trashRooms={trashRooms} deletionNotice={state.deletionNotice ?? null} activeId={state.activeRoomId} locked={roomLocked} blockedReason={roomBlockedReason} creating={pending.has('create_room')} searchRooms={searchRooms} onCreate={() => void createRoom()} onOpen={(roomId, entryId) => void openRoom(roomId, entryId)} onPin={(roomId, pinned) => void run('pin_room', { roomId, pinned })} onDelete={setDeleteTarget} onOpenTrash={() => { setModelsListOpen(false); setTrashOpen(true); }} onModels={() => openModels(null)} onSettings={() => { setModelsListOpen(false); setControlsOpen(true); }} onHotkeys={() => { setModelsListOpen(false); setHotkeysOpen(true); }} />
       <main className="main-area rooms-main">
         <ErrorBanner error={error} limits={limits} onDismiss={dismissError} />
+        <RecognitionCard label="Распознавание речи" stage={state.recognition?.stage} view={state.recognition && cardView(state.recognition)} onAction={helpRecognition} />
+        <RecognitionCard label="Turbo" stage={turbo ? state.turbo?.stage : undefined} view={turbo} locked={state.turbo?.locked} onAction={pressTurbo} onLink={openLicense} />
         <RoomDeletionNotice room={trashRooms.find(room => room.id === state.deletionNotice)} locked={roomLocked} restoring={pending.has('restore_room')} onRestore={restoreRoom} />
         {deletingRoom && <RoomDeleteConfirm room={deletingRoom} locked={roomLocked} deleting={pending.has('trash_room')} onDelete={() => void deleteRoom()} onCancel={() => setDeleteTarget(null)} />}
         <RoomRecoveryPanel recoveries={state.roomRecoveries ?? []} notice={state.recoveryNotice ?? null} locked={roomLocked} recovering={pending.has('recover_room')} onRecover={recoverRoom} />
@@ -166,9 +187,9 @@ export function App() {
                 <RoomLanguageBar roomId={state.activeRoomId} language={state.roomLanguage} translate={state.roomTranslate} translation={state.translation} nobody={nobody} servicePhase={provider.phase} limits={chatgptLimit(state.translation.stopped, state.limitText) ? openLimits : null} locked={!connected || roomPending} pending={pending} run={run} />
               </div>
               <div className="recording-controls">
-                <span className={`listening-status${state.listening ? ' active' : ''}${sound.trouble ? ' trouble' : ''}`} role="status" title={state.audioStatus}><span className={`status-dot ${state.listening ? 'online' : ''}`} />{sound.text}</span>
+                <span className={`listening-status${state.listening ? ' active' : ''}${sound.trouble ? ' trouble' : ''}`} role="status" title={state.recognition ? undefined : state.audioStatus}><span className={`status-dot ${state.listening ? 'online' : ''}`} /><span>{sound.text}{sound.percent && <span aria-hidden="true">: {sound.percent}</span>}</span></span>
                 {state.listening && <LiveSources state={state} />}
-                <button className={`button listening-button ${state.listening ? 'button-stop' : 'button-primary'}`} type="button" title={!hasSource ? 'Выбери источник в настройках звука' : !state.audioReady ? state.audioStatus : undefined} disabled={!connected || listeningPending || (!state.listening && (!canStartListening(state) || changingSettings || roomPending || summaryBusy))} onClick={() => void run(state.listening ? 'stop_listening' : 'start_listening')}><Icon name={state.listening ? 'stop' : 'mic'} size={17} /><span>{listeningPending ? state.listening ? 'Останавливаю…' : 'Запускаю…' : state.listening ? 'Остановить расшифровку' : 'Начать расшифровку'}</span></button>
+                <button className={`button listening-button ${state.listening ? 'button-stop' : 'button-primary'}`} type="button" title={state.recognition ? 'Расшифровка пока не работает. Что сделать, написано вверху окна.' : !hasSource ? 'Выбери источник в настройках звука' : !state.audioReady ? state.audioStatus : undefined} disabled={!connected || listeningPending || (!state.listening && (!canStartListening(state) || changingSettings || roomPending || summaryBusy))} onClick={() => void run(state.listening ? 'stop_listening' : 'start_listening')}><Icon name={state.listening ? 'stop' : 'mic'} size={17} /><span>{listeningPending ? state.listening ? 'Останавливаю…' : 'Запускаю…' : state.listening ? 'Остановить расшифровку' : 'Начать расшифровку'}</span></button>
               </div>
             </header>
             <div className="room-navigation"><div className="room-tabs" role="tablist" aria-label="Раздел комнаты"><button id="tab-conversation" role="tab" tabIndex={view === 'conversation' ? 0 : -1} aria-selected={view === 'conversation'} aria-controls="panel-conversation" onClick={() => setView('conversation')} onKeyDown={event => handleTabKey(event, 'conversation')} type="button">Разговор</button><button id="tab-summary" role="tab" tabIndex={view === 'summary' ? 0 : -1} aria-selected={view === 'summary'} aria-controls="panel-summary" onClick={() => setView('summary')} onKeyDown={event => handleTabKey(event, 'summary')} type="button">Итог{state.summaryStale && state.roomSummary && <i className="stale-dot" title="Есть новые записи" />}</button><button id="tab-prep" role="tab" tabIndex={view === 'prep' ? 0 : -1} aria-selected={view === 'prep'} aria-controls="panel-prep" onClick={() => setView('prep')} onKeyDown={event => handleTabKey(event, 'prep')} type="button">Подготовка{prepUnsaved && <i className="stale-dot" title="Есть несохранённые изменения" />}</button></div><ModelSwitch state={state} connected={connected} open={modelsListOpen} pending={pending} run={run} onOpen={openModelsList} onClose={closeModelsList} onSetup={openModels} /></div>
@@ -190,7 +211,7 @@ export function App() {
     <ControlsDialog open={controlsOpen} state={state} connected={connected} pending={pending} run={run} changingSettings={changingSettings} error={error} limits={limits} onDismissError={dismissError} onChange={settings => void updateSettings(settings)} onClose={() => setControlsOpen(false)} onComponents={openComponents} onModels={() => openModels(null)} onHotkeys={() => setHotkeysOpen(true)} />
     <ModelsDialog open={modelsOpen} focus={modelsFocus} state={state} connected={connected} pending={pending} run={run} error={error} limits={limits} onDismissError={dismissError} onClose={() => setModelsOpen(false)} onPrograms={openComponents} />
     <RoomTrashDialog open={trashOpen} rooms={trashRooms} locked={roomLocked} lockedReason={roomBlockedReason} restoring={pending.has('restore_room')} error={error} limits={limits} onDismissError={dismissError} onRestore={restoreRoom} onClose={() => setTrashOpen(false)} />
-    <SettingsDialog linux={state.platform === 'linux'} open={settingsOpen} settings={state.settings} audioStatus={state.audioStatus} locked={!connected || state.listening || state.busy || state.summaryBusy || changingSettings} lockedReason={!connected ? 'Подожди, пока приложение откроется.' : 'Останови расшифровку и дождись окончания запроса.'} saving={pending.has('update_settings')} error={error} limits={limits} onDismissError={dismissError} onClose={() => setSettingsOpen(false)} onSave={updateSettings} />
+    <SettingsDialog turbo={state.turbo} onTurbo={pressTurbo} onLicense={openLicense} linux={state.platform === 'linux'} open={settingsOpen} onModel={settingsOnModel} settings={state.settings} audioStatus={state.audioReady ? state.audioStatus : undefined} locked={!connected || state.listening || state.busy || state.summaryBusy || changingSettings} lockedReason={!connected ? 'Подожди, пока приложение откроется.' : 'Останови расшифровку и дождись окончания запроса.'} saving={pending.has('update_settings')} error={error} limits={limits} onDismissError={dismissError} onClose={() => setSettingsOpen(false)} onSave={updateSettings} />
     <HotkeysDialog open={hotkeysOpen} hotkeyError={state.hotkeyError} onClose={() => setHotkeysOpen(false)} />
   </div>;
 }

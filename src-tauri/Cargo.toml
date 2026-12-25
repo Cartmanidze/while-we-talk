@@ -28,11 +28,13 @@ subtle = "2"
 chrono = { version = "0.4", features = ["serde"] }
 # Screenshots are saved as PNG. The same release already builds the application icons.
 png = "0.18"
+# The release reqwest builds on. It tells a bad certificate from other failures, and which certificates of Windows reqwest would refuse.
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.27"
 # The same release that wasapi builds on: its device handles are used directly to read properties.
-windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell_PropertiesSystem", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell_PropertiesSystem", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_Networking_WinHttp", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

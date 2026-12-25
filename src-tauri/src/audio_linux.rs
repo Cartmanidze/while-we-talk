@@ -226,12 +226,16 @@ mod tests {
             .loopbacks
             .iter()
             .any(|d| d.id == "wwt_test_output.monitor"));
-        let mut whisper = crate::transcription::Transcriber::new(
-            Path::new(&python),
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/whisper_worker.py"),
-            Path::new(""),
-            "auto",
-        )
+        let mut whisper = crate::transcription::Transcriber::new(&crate::transcription::Start {
+            python: Path::new(&python),
+            built_in: false,
+            cache: Path::new(""),
+            worker: &Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/whisper_worker.py"),
+            cuda: "",
+            graphics: None,
+            models: None,
+            model: "auto",
+        })
         .unwrap();
         whisper.warmup().unwrap();
         let mut session = start_capture(

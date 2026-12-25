@@ -11,9 +11,11 @@ import time
 import types
 import unittest
 from unittest import mock
+import weakref
 
-from whisper_worker import (WhisperInference, allowed_tokens, candidate_models, clean_text, pick_language, pick_model,
-                            read_audio, trim_repeats)
+from whisper_worker import (StartError, WhisperInference, allowed_tokens, candidate_models, card_failure, clean_text,
+                            model_failure, model_location, open_nvidia_library, pick_language, pick_model, probe_phrase,
+                            read_audio, reads_right, thread_count, trim_repeats)
 
 WORKER = Path(__file__).resolve().with_name('whisper_worker.py')
 
@@ -247,6 +249,356 @@ class ModelChoiceTests(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, 'large-v3-turbo'):
             pick_model(['large-v3-turbo'], load)
+
+    def test_the_folder_of_the_app_comes_before_the_common_one(self):
+        with tempfile.TemporaryDirectory(prefix='Анна Тест ') as models:
+            own = Path(models) / 'small'
+            own.mkdir()
+            self.assertEqual(model_location('small', models), 'small', 'an empty folder is no model')
+            (own / 'model.bin').touch()
+            self.assertEqual(model_location('small', models), str(own))
+            self.assertEqual(model_location('medium', models), 'medium')
+            self.assertEqual(model_location('small'), 'small')
+            # A folder the user named is not looked for among the models of the app.
+            self.assertEqual(model_location(str(own), models), str(own))
+
+    def test_with_the_libraries_of_the_app_turbo_is_the_only_choice(self):
+        self.assertEqual(candidate_models('auto', 'cuda', downloaded=True), ['large-v3-turbo-fast'])
+        self.assertEqual(candidate_models(' AUTO ', 'cuda', downloaded=True), ['large-v3-turbo-fast'])
+        # The check of a card runs on the model that works now.
+        self.assertEqual(candidate_models('small', 'cuda', downloaded=True), ['small'])
+
+    def test_turbo_of_the_app_changes_nothing_for_others(self):
+        with tempfile.TemporaryDirectory(prefix='Анна Тест ') as models:
+            turbo = Path(models) / 'large-v3-turbo'
+            turbo.mkdir()
+            (turbo / 'model.bin').touch()
+            # Both names of Turbo lie in one folder.
+            for name in ('large-v3-turbo-fast', 'large-v3-turbo'):
+                self.assertEqual(model_location(name, models), str(turbo))
+            self.assertEqual(candidate_models('auto', 'cuda')[0], 'large-v3-turbo')
+            self.assertEqual(candidate_models('auto', 'cpu')[0], 'small')
+
+    def test_one_word_tells_what_is_wrong_with_the_models(self):
+        absent = FileNotFoundError('no snapshot')
+        broken = RuntimeError("Unable to open file 'model.bin'")
+        memory = RuntimeError('mkl_malloc: failed to allocate memory')
+
+        def facts(errors, own=()):
+            def load(name):
+                raise errors[name]
+            with self.assertRaises(StartError) as caught:
+                pick_model(list(errors), load, own)
+            return caught.exception.facts
+
+        self.assertEqual(facts({'small': absent, 'medium': absent}), dict(code='no_model', model='small', own=False))
+        self.assertEqual(facts({'small': absent, 'medium': broken, 'large-v3': memory}),
+                         dict(code='model_broken', model='medium', own=False))
+        self.assertEqual(facts({'small': absent, 'large-v3': memory}), dict(code='no_memory', model='large-v3', own=False))
+        # The model the app downloaded decides, whatever else lies on the computer.
+        self.assertEqual(facts({'medium': broken, 'small': memory}, own={'small'}),
+                         dict(code='no_memory', model='small', own=True))
+        # What lies in the folder of the app is never "not downloaded".
+        self.assertEqual(facts({'small': absent}, own={'small'}), dict(code='model_broken', model='small', own=True))
+
+    def test_a_name_nobody_knows_is_not_found_and_a_torn_file_is_broken(self):
+        self.assertEqual(model_failure(ValueError("Invalid model size 'smal', expected one of: tiny"), False), 'no_model')
+        self.assertEqual(model_failure(json.JSONDecodeError('Expecting value', '', 0), False), 'model_broken')
+        # Windows tells about it in the language of the computer.
+        for error in (MemoryError(), RuntimeError('bad allocation'), RuntimeError('std::bad_alloc'),
+                      RuntimeError('CUDA failed with error out of memory'),
+                      ImportError('DLL load failed while importing _ext: The paging file is too small for this operation to complete.'),
+                      ImportError('DLL load failed while importing _ext: Файл подкачки слишком мал для завершения операции.')):
+            self.assertEqual(model_failure(error, False), 'no_memory', error)
+
+    def test_a_graphics_card_that_does_not_work_is_not_a_broken_model(self):
+        # Otherwise the app would offer to download a model again and again.
+        for text in ('CUDA failed with error no CUDA-capable device is detected',
+                     'Library cublas64_12.dll is not found or cannot be loaded',
+                     'parallel_for failed: cudaErrorNoKernelImageForDevice: no kernel image is available for execution on the device',
+                     'This CTranslate2 package was not compiled with CUDA support',
+                     'Requested float16 compute type, but the target device or backend do not support efficient float16 '
+                     'computation.'):
+            for own in (False, True):
+                self.assertEqual(model_failure(RuntimeError(text), own), 'other', text)
+        self.assertEqual(model_failure(RuntimeError(r"Unable to open file 'model.bin' in model 'D:\cuda\small'"), False),
+                         'model_broken')
+
+    def test_the_troubles_of_a_card_with_the_libraries_of_the_app_are_told_apart(self):
+        no_card = RuntimeError('CUDA failed with error no CUDA-capable device is detected')
+        no_driver = RuntimeError('CUDA failed with error CUDA driver version is insufficient for CUDA runtime version')
+        full = RuntimeError('CUDA failed with error out of memory')
+        full_too = RuntimeError('cuBLAS failed with status CUBLAS_STATUS_ALLOC_FAILED')
+        torn = RuntimeError("Unable to open file 'model.bin' in model 'D:\\cuda\\large-v3-turbo'")
+        other = RuntimeError('CUDA failed with error unknown error')
+        for error, code in ((no_card, 'no_card'), (no_driver, 'no_card'), (full, 'card_memory'), (full_too, 'card_memory'),
+                            (MemoryError(), 'no_memory'), (torn, 'model_broken'), (other, 'other')):
+            self.assertEqual(card_failure(error, True), code, error)
+        # With one's own folder of NVIDIA the words stay as they were.
+        self.assertEqual([model_failure(error, True) for error in (no_card, no_driver, full, MemoryError(), torn, other)],
+                         ['other', 'other', 'no_memory', 'no_memory', 'model_broken', 'other'])
+
+    def test_the_processor_gets_no_more_threads_than_it_has_cores(self):
+        self.assertEqual([thread_count(cores) for cores in (None, 1, 4, 8, 16)], [8, 1, 4, 8, 8])
+
+
+class ProbedModel:
+    """faster-whisper's model on a card that computes right or wrong, depending on the way. `texts`: what the first pass
+    reads with each way; an error is raised instead. Remembers how each model was asked for and how many lived then."""
+    texts, loads, sounds = {}, [], []
+    alive = weakref.WeakSet()
+
+    def __init__(self, location, device, compute_type, num_workers, **options):
+        ProbedModel.loads.append((location, device, compute_type, num_workers, len(ProbedModel.alive)))
+        ProbedModel.alive.add(self)
+        self.way = compute_type
+        self.model = types.SimpleNamespace(num_workers=num_workers)
+
+    def transcribe(self, audio, **options):
+        ProbedModel.sounds.append(audio)
+        text = self.texts[self.way]
+        if isinstance(text, Exception):
+            raise text
+        return iter([Segment(text)]), Info('ru', None)
+
+
+class ProbeTests(unittest.TestCase):
+    """The first pass on a card whose libraries the app has downloaded."""
+    WAYS = ('int8_float16', 'int8_float32')
+    RIGHT, WRONG = ' Сцены показывают на пирамидах, и разные пирамиды освещаются.', '!!!!!!!!!!!!!!!!'
+    UNKNOWN_WAY = ValueError('Requested int8_float16 compute type, but the target device or backend do not support '
+                             'efficient int8_float16 computation.')
+
+    def warmup(self, first, second='', ways=WAYS, choice='small', parallel=False):
+        """The worker and its answer. The two ways of computing read `first` and `second`."""
+        import faster_whisper
+        import whisper_worker
+        ProbedModel.texts = {'int8_float16': first, 'int8_float32': second, 'float16': first}
+        ProbedModel.loads, ProbedModel.sounds, ProbedModel.alive = [], [], weakref.WeakSet()
+        worker = WhisperInference(None, choice, None, ways)
+        worker.device = 'cuda'
+        with mock.patch.object(faster_whisper, 'WhisperModel', ProbedModel), \
+                mock.patch.object(whisper_worker, 'open_nvidia_library') as self.opened:
+            return worker, worker.warmup(parallel)
+
+    def loads(self):
+        """(way, lanes, models alive before it) of every load."""
+        return [load[2:] for load in ProbedModel.loads]
+
+    def test_the_first_way_that_reads_the_phrase_is_taken(self):
+        worker, answer = self.warmup(self.RIGHT, parallel=True)
+        self.assertEqual((answer['way'], answer['model']), ('int8_float16', 'small'))
+        self.assertEqual(self.loads(), [('int8_float16', 2, 0)])
+        self.assertEqual(len(ProbedModel.sounds[0]), 84960)
+        self.opened.assert_called_once_with(None, True)
+
+    def test_a_wrong_text_leads_to_the_second_way(self):
+        # Two models at once might not fit into a card of 4 GB. With one lane the text would be as wrong.
+        worker, answer = self.warmup(self.WRONG, self.RIGHT, parallel=True)
+        self.assertEqual(answer['way'], 'int8_float32')
+        self.assertEqual(self.loads(), [('int8_float16', 2, 0), ('int8_float32', 2, 0)])
+
+    def test_a_way_the_card_does_not_know_leads_to_the_second(self):
+        worker, answer = self.warmup(self.UNKNOWN_WAY, self.RIGHT)
+        self.assertEqual(answer['way'], 'int8_float32')
+
+    def test_the_way_that_worked_before_is_tried_first(self):
+        worker, answer = self.warmup(self.WRONG, self.RIGHT, ways=('int8_float32', 'int8_float16'))
+        self.assertEqual((answer['way'], len(self.loads())), ('int8_float32', 1))
+
+    def test_a_text_wrong_both_ways_is_named(self):
+        with self.assertRaises(StartError) as caught:
+            self.warmup(self.WRONG, self.WRONG, parallel=True)
+        self.assertEqual(caught.exception.facts, dict(code='wrong_text', model='small', own=False))
+        for way in self.WAYS:
+            self.assertIn(f'{way}: WrongText: !!!!', str(caught.exception))
+        self.assertEqual(self.loads(), [('int8_float16', 2, 0), ('int8_float32', 2, 0)])
+
+    def test_a_full_card_is_not_asked_for_the_way_that_needs_more(self):
+        full = RuntimeError('CUDA failed with error out of memory')
+        with self.assertRaises(StartError) as caught:
+            self.warmup(full, self.RIGHT, parallel=True)
+        self.assertEqual(caught.exception.facts['code'], 'card_memory')
+        # One lane instead of two may still fit.
+        self.assertEqual([load[:2] for load in self.loads()], [('int8_float16', 2), ('int8_float16', 1)])
+
+    def test_ones_own_folder_still_warms_up_on_silence(self):
+        worker, answer = self.warmup(self.WRONG, ways=())
+        self.assertNotIn('way', answer)
+        self.assertEqual(self.loads(), [('float16', 1, 0)])
+        self.assertEqual((len(ProbedModel.sounds[0]), abs(ProbedModel.sounds[0]).max()), (16000, 0))
+        self.opened.assert_called_once_with(None, False)
+
+    def test_half_of_the_words_is_enough(self):
+        for text, right in ((self.RIGHT, True), ('показывают на пирамидах и разные', True),
+                            ('Сцены показывали на пирамиде, и разный пирамиды освещается', True),
+                            ('Сцены на пирамидах', False), ('', False), (self.WRONG, False), ('Субтитры сделал и на и на', False)):
+            self.assertEqual(reads_right(text), right, text)
+
+    def test_the_phrase_is_speech_of_five_seconds(self):
+        sound = probe_phrase()
+        self.assertEqual((sound.dtype.str, len(sound)), ('<f4', 84960))
+        self.assertTrue(0.1 < abs(sound).max() < 1)
+
+
+class LibraryTests(unittest.TestCase):
+    """The library of NVIDIA is opened before the model. A process with two lanes would wait forever for a missing one."""
+
+    def folder(self, data=None):
+        place = tempfile.TemporaryDirectory(prefix='Анна Тест ', ignore_cleanup_errors=True)
+        self.addCleanup(place.cleanup)
+        if data is not None:
+            library = Path(place.name) / 'nvidia' / 'cublas' / 'bin' / 'cublas64_12.dll'
+            library.parent.mkdir(parents=True)
+            library.write_bytes(data)
+        return place.name
+
+    @unittest.skipUnless(sys.platform == 'win32', 'The libraries are those of Windows')
+    def test_a_broken_library_is_named_at_once(self):
+        for downloaded, code in ((True, 'library_broken'), (False, 'other')):
+            with self.subTest(downloaded):
+                worker = WhisperInference(self.folder(b'\0' * 100), 'small', None, ('int8_float16',) if downloaded else ())
+                started = time.perf_counter()
+                with self.assertRaises(StartError) as caught:
+                    open_nvidia_library(worker.cuda_lib_dir, downloaded)
+                self.assertEqual(caught.exception.facts['code'], code)
+                self.assertLess(time.perf_counter() - started, 1)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'The libraries are those of Windows')
+    def test_a_missing_library_is_a_broken_download_and_nothing_to_ones_own_folder(self):
+        with mock.patch.dict(os.environ, PATH=''):
+            with self.assertRaises(StartError) as caught:
+                open_nvidia_library(self.folder(), True)
+        self.assertEqual(caught.exception.facts['code'], 'library_broken')
+        # Another version of the libraries, for another version of the package: it worked before and goes on.
+        open_nvidia_library(self.folder(), False)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'The libraries are those of Windows')
+    def test_too_little_memory_for_the_library_is_not_a_broken_download(self):
+        import ctypes
+        # Windows says it in the language of the computer, the number is the same everywhere.
+        for number in (8, 14, 1455):
+            with mock.patch.object(ctypes, 'WinDLL', side_effect=OSError(22, 'Die Auslagerungsdatei ist zu klein', None, number)):
+                with self.assertRaises(StartError) as caught:
+                    open_nvidia_library(self.folder(), True)
+            self.assertEqual(caught.exception.facts['code'], 'no_memory', number)
+
+    def test_the_process_tells_the_trouble_of_a_phrase_in_one_word_only_with_the_libraries_of_the_app(self):
+        import whisper_worker
+        request = b'{"command": "transcribe", "samples": 0}\n'
+        full = 'CUDA failed with error out of memory'
+        for ways, text, facts in ((('int8_float16',), full, {'code': 'card_memory'}),
+                                  (('int8_float16',), 'nobody foresaw this', {'code': 'other'}), ((), full, {})):
+            told = []
+
+            class Engine:
+                def transcribe(self, *arguments):
+                    raise RuntimeError(text)
+
+            engine = Engine()
+            engine.ways = ways
+            with mock.patch.object(sys, 'stdin', types.SimpleNamespace(buffer=io.BytesIO(request))):
+                whisper_worker.serve(engine, [None], told.append, None, None)
+            self.assertEqual(told, [dict(facts, type='error', message=text)])
+
+    def test_each_of_two_lanes_tells_it_too(self):
+        import whisper_worker
+        requests = (b'{"command": "warmup", "parallel": true}\n{"command": "transcribe", "lane": 1, "samples": 0}\n'
+                    b'{"command": "shutdown"}\n')
+
+        class Engine:
+            device = 'cuda'
+            model = types.SimpleNamespace(model=types.SimpleNamespace(num_workers=2))
+
+            def warmup(self, parallel):
+                return {'type': 'warmup'}
+
+            def second_channel(self):
+                return self
+
+            def transcribe(self, *arguments):
+                raise RuntimeError('CUDA failed with error out of memory')
+
+        for options, facts in ((['--ways', 'int8_float16'], {'code': 'card_memory'}), ([], {})):
+            stdout = io.StringIO()
+            with mock.patch.object(sys, 'stdin', types.SimpleNamespace(buffer=io.BytesIO(requests))), \
+                    mock.patch.object(sys, 'stdout', stdout), mock.patch.object(sys, 'argv', [str(WORKER), *options]), \
+                    mock.patch.object(whisper_worker, 'WhisperInference', return_value=Engine()):
+                whisper_worker.main()
+            self.assertEqual(json.loads(stdout.getvalue().splitlines()[-1]),
+                             dict(facts, type='error', lane=1, message='CUDA failed with error out of memory'))
+
+
+class StartTests(unittest.TestCase):
+    """The real process, started as the app starts it, on a computer without a single Whisper model."""
+
+    def failure(self, *options, python=(), **variables):
+        """What the process answers to the first request of the app."""
+        with tempfile.TemporaryDirectory(prefix='Анна Тест ') as empty:
+            started = subprocess.run([sys.executable, *python, '-X', 'utf8', str(WORKER), '--model', 'auto', *options],
+                                     input=b'{"command": "warmup"}\n', capture_output=True, timeout=120,
+                                     env=dict(os.environ, HF_HUB_CACHE=empty, **variables))
+        messages = [json.loads(line) for line in started.stdout.splitlines()]
+        self.assertEqual([message['type'] for message in messages], ['ready', 'error'],
+                         started.stderr.decode(errors='replace'))
+        return messages[1]
+
+    def test_without_a_model_the_process_says_so(self):
+        told = self.failure()
+        self.assertEqual((told['code'], told['model'], told['own']), ('no_model', 'small', False), told)
+
+    def test_a_torn_model_in_the_folder_of_the_app_is_named(self):
+        with tempfile.TemporaryDirectory(prefix='Анна Тест ') as models:
+            (Path(models) / 'small').mkdir()
+            (Path(models) / 'small' / 'model.bin').write_bytes(b'junk')
+            told = self.failure('--models-dir', models)
+        self.assertEqual((told['code'], told['model'], told['own']), ('model_broken', 'small', True), told)
+
+    @unittest.skipUnless(sys.platform == 'win32', 'The libraries are those of Windows')
+    def test_the_libraries_of_the_app_are_told_from_ones_own(self):
+        with tempfile.TemporaryDirectory(prefix='Анна Тест ') as libraries:
+            library = Path(libraries) / 'nvidia' / 'cublas' / 'bin' / 'cublas64_12.dll'
+            library.parent.mkdir(parents=True)
+            library.write_bytes(b'junk')
+            told = self.failure('--cuda-lib-dir', libraries, '--ways', 'int8_float16,int8_float32')
+            self.assertEqual(told['code'], 'library_broken', told)
+            self.assertEqual(self.failure('--cuda-lib-dir', libraries)['code'], 'other')
+
+    def test_a_missing_package_is_named(self):
+        # Without the folder of packages.
+        told = self.failure(python=['-S'])
+        self.assertEqual((told['code'], told['package']), ('no_package', 'numpy'), told)
+
+    def test_a_library_that_does_not_load_is_told_before_the_search_for_a_model(self):
+        # The first phrase used to be the first to need this library: a person would have downloaded a model by then.
+        with tempfile.TemporaryDirectory() as packages:
+            (Path(packages) / 'onnxruntime').mkdir()
+            (Path(packages) / 'onnxruntime' / '__init__.py').write_text(
+                "raise ImportError('DLL load failed while importing onnxruntime_pybind11_state')", encoding='utf-8')
+            told = self.failure(PYTHONPATH=packages)
+        self.assertEqual(told['code'], 'no_library', told)
+        self.assertIn('DLL load failed', told['message'])
+
+    def test_too_little_memory_for_the_packages_is_not_a_broken_installation(self):
+        # The advice to install the app again would not help.
+        for error in ('MemoryError()', "ImportError('DLL load failed while importing _ext: Файл подкачки слишком мал для завершения операции.')"):
+            with tempfile.TemporaryDirectory() as packages:
+                (Path(packages) / 'onnxruntime').mkdir()
+                (Path(packages) / 'onnxruntime' / '__init__.py').write_text(f'raise {error}', encoding='utf-8')
+                self.assertEqual(self.failure(PYTHONPATH=packages)['code'], 'no_memory', error)
+
+    def test_a_failure_nobody_foresaw_keeps_a_long_text(self):
+        import whisper_worker
+        told = []
+
+        class Engine:
+            def warmup(self, parallel):
+                raise KeyError('x' * 3000)
+
+        with mock.patch.object(sys, 'stdin', types.SimpleNamespace(buffer=io.BytesIO(b'{"command": "warmup"}\n'))):
+            whisper_worker.serve(Engine(), [None], told.append, None, None)
+        self.assertEqual([(message['type'], message['code'], len(message['message'])) for message in told],
+                         [('error', 'other', 2000)])
 
 
 class Segment:

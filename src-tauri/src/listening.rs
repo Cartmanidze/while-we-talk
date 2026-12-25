@@ -42,7 +42,7 @@ pub trait Whisper {
     fn recovered(&self) -> bool { false }
     /// Whether the worker that runs now runs on the graphics card.
     fn on_graphics_card(&self) -> bool;
-    /// Closes the broken worker and starts a new one with the settings `prepare_audio` uses. Err: why it did not start.
+    /// Closes the broken worker and starts a new one with the settings `prepare_audio` uses. Err: why it did not start, for the journal.
     fn restart(&mut self) -> Result<(), String>;
     /// Waits before the next start. False when the app closes meanwhile: no more starts.
     fn wait(&mut self, pause: Duration) -> bool;
@@ -132,18 +132,20 @@ impl<W: Whisper> Decoder<W> {
     pub fn whisper(&self) -> &W { &self.whisper }
 }
 
+/// The message listening stops with when Whisper is lost for good. Why, the journal says; and once listening has ended the
+/// app prepares recognition anew: if that fails too, the card in the window has the cause.
+pub const RECOGNITION_LOST: &str = "Слушание остановлено: распознавание перестало работать.";
+
 /// Whisper failed on a job of `kind`: a new Whisper, within the limit of restarts. Err: the message listening stops with.
 fn recover_whisper(whisper: &mut impl Whisper, restarts: &Mutex<RestartLimit>, kind: &str, failure: &str) -> Result<(), String> {
     let mut restarts = restarts.lock().unwrap();
     if whisper.recovered() { return Ok(()); }
     journal::write(Part::Whisper, "сбой", &[("задание", kind.to_owned()), ("причина", failure.to_owned())]);
-    let started = if restarts.allow(Instant::now()) {
-        start_whisper(whisper).map_err(|error| format!("Whisper не запускается: {error}. Слушание остановлено."))
-    } else {
-        Err(format!("Whisper падает снова и снова: {failure}. Слушание остановлено."))
-    };
-    if let Err(message) = &started { journal::write(Part::Whisper, "остановка", &[("причина", message.clone())]); }
-    started
+    let lost = if !restarts.allow(Instant::now()) { "падает снова и снова" }
+        else if start_whisper(whisper).is_err() { "не запускается" }
+        else { return Ok(()); };
+    journal::write(Part::Whisper, "остановка", &[("причина", lost.to_owned())]);
+    Err(RECOGNITION_LOST.into())
 }
 
 /// Starts Whisper anew: three tries at most, `START_PAUSES` between them. Err: why the last try failed.
@@ -153,7 +155,7 @@ fn start_whisper(whisper: &mut impl Whisper) -> Result<(), String> {
     loop {
         journal::write(Part::Whisper, "запуск", &[("попытка", attempt.to_string())]);
         let error = match whisper.restart() { Ok(()) => return Ok(()), Err(error) => error };
-        journal::write(Part::Whisper, "не запустился", &[("причина", error.clone())]);
+        journal::write(Part::Whisper, "не запустился", &[(journal::RAW, error.clone())]);
         // No pause is left after the third try, and a refused pause means the app closes: no more starts.
         if !pauses.next().is_some_and(|pause| whisper.wait(pause)) { return Err(error); }
         attempt += 1;
@@ -353,7 +355,7 @@ mod tests {
     fn whisper_that_does_not_start_is_tried_three_times_then_listening_stops() {
         let (mut decoder, _) = decoder(Fake { replies: [Err("сбой")].into(), starts: [Err("нет CUDA"), Err("нет CUDA"), Err("нет памяти")].into(), ..Fake::default() });
         match decode(&mut decoder, Job::Phrase(phrase(AudioSource::System, false))) {
-            Outcome::Stop(message) => assert_eq!(message, "Whisper не запускается: нет памяти. Слушание остановлено."),
+            Outcome::Stop(message) => assert_eq!(message, "Слушание остановлено: распознавание перестало работать."),
             _ => panic!("listening goes on"),
         }
         assert_eq!(decoder.whisper().pauses, [Duration::from_secs(2), Duration::from_secs(5)]);
@@ -381,7 +383,7 @@ mod tests {
         let (mut decoder, _) = decoder(Fake { replies: replies.into(), starts: [Ok(()), Ok(()), Ok(())].into(), ..Fake::default() });
         for expected in ["1", "2", "3"] { assert_eq!(text(decode(&mut decoder, Job::Phrase(phrase(AudioSource::System, false)))), expected); }
         match decode(&mut decoder, Job::Phrase(phrase(AudioSource::System, false))) {
-            Outcome::Stop(message) => assert_eq!(message, "Whisper падает снова и снова: опять. Слушание остановлено."),
+            Outcome::Stop(message) => assert_eq!(message, RECOGNITION_LOST),
             _ => panic!("listening goes on"),
         }
         assert_eq!(decoder.whisper().restarts, 3);
@@ -412,7 +414,7 @@ mod tests {
     fn a_closing_app_gets_no_more_whisper_starts() {
         let (mut decoder, _) = decoder(Fake { replies: [Err("сбой")].into(), starts: [Err("Приложение закрывается")].into(), closing: true, ..Fake::default() });
         match decode(&mut decoder, Job::Phrase(phrase(AudioSource::System, false))) {
-            Outcome::Stop(message) => assert_eq!(message, "Whisper не запускается: Приложение закрывается. Слушание остановлено."),
+            Outcome::Stop(message) => assert_eq!(message, RECOGNITION_LOST),
             _ => panic!("listening goes on"),
         }
         assert_eq!(decoder.whisper().restarts, 1, "the pause refused at once: no second start");
@@ -423,7 +425,7 @@ mod tests {
         queue.push_phrase(phrase(AudioSource::Microphone, false));
         queue.push_phrase(phrase(AudioSource::System, false));
         match decode(&mut decoder, Job::Phrase(phrase(AudioSource::System, false))) {
-            Outcome::Stop(message) => assert_eq!(message, "Whisper не запускается: нет памяти. Слушание остановлено."),
+            Outcome::Stop(message) => assert_eq!(message, RECOGNITION_LOST),
             _ => panic!("listening goes on"),
         }
         assert_eq!(decoder.whisper().restarts, 4, "one start after the first failure, three after the second");
@@ -436,7 +438,7 @@ mod tests {
         let (mut decoder, _) = decoder(Fake { replies: replies.into(), starts: [Ok(()), Ok(()), Ok(())].into(), ..Fake::default() });
         for expected in ["1", "2"] { assert_eq!(text(decode(&mut decoder, Job::Phrase(phrase(AudioSource::System, false)))), expected); }
         match decode(&mut decoder, Job::Phrase(phrase(AudioSource::System, false))) {
-            Outcome::Stop(message) => assert_eq!(message, "Whisper падает снова и снова: опять. Слушание остановлено."),
+            Outcome::Stop(message) => assert_eq!(message, RECOGNITION_LOST),
             _ => panic!("listening goes on"),
         }
         assert_eq!(decoder.whisper().restarts, 3, "the third restart came after the first failure on this phrase");
@@ -518,13 +520,13 @@ mod tests {
         let end = |error: Option<&str>, unsaved: Option<&str>| end_of_listening(error.map(String::from), unsaved.map(String::from));
         assert_eq!(end(None, None), ("Расшифровка остановлена. Разговор сохранён.".into(), None));
         assert_eq!(end(None, Some("Диск заполнен")), ("Расшифровка остановлена. Последние фразы не сохранены на диск".into(), Some("Не удалось сохранить комнату: Диск заполнен".into())));
-        assert_eq!(end(Some("Whisper не запускается: x. Слушание остановлено."), None), ("Расшифровка прервалась".into(), Some("Whisper не запускается: x. Слушание остановлено.".into())));
+        assert_eq!(end(Some(RECOGNITION_LOST), None), ("Расшифровка прервалась".into(), Some(RECOGNITION_LOST.into())));
         assert_eq!(end(Some("сбой"), Some("Диск заполнен")), ("Расшифровка прервалась. Последние фразы не сохранены на диск".into(), Some("сбой. Не удалось сохранить комнату: Диск заполнен".into())));
     }
     #[test]
     fn a_stop_that_leaves_the_room_unsaved_shows_both_troubles_in_the_red_bar() {
-        assert_eq!(end_of_listening(Some("Whisper падает снова и снова: сбой. Слушание остановлено.".into()), Some("нет места".into())).1,
-            Some("Whisper падает снова и снова: сбой. Слушание остановлено. Не удалось сохранить комнату: нет места".into()));
+        assert_eq!(end_of_listening(Some(RECOGNITION_LOST.into()), Some("нет места".into())).1,
+            Some("Слушание остановлено: распознавание перестало работать. Не удалось сохранить комнату: нет места".into()));
         assert_eq!(end_of_listening(Some("Поток распознавания неожиданно завершился".into()), Some("нет места".into())).1,
             Some("Поток распознавания неожиданно завершился. Не удалось сохранить комнату: нет места".into()));
         // The spaces at the end of the error go: one space between the two.
@@ -538,7 +540,7 @@ mod tests {
         for _ in 0..3 { assert!(matches!(decode(&mut decoder, Job::Early(copy())), Outcome::Nothing)); }
         assert_eq!(decoder.whisper().restarts, 3, "Whisper started anew after each copy");
         match decode(&mut decoder, Job::Phrase(phrase(AudioSource::System, false))) {
-            Outcome::Stop(message) => assert!(message.starts_with("Whisper падает снова и снова:"), "{message}"),
+            Outcome::Stop(message) => assert_eq!(message, RECOGNITION_LOST),
             _ => panic!("listening goes on"),
         }
         assert_eq!((decoder.whisper().calls, decoder.whisper().restarts), (4, 3), "no fourth start");
