@@ -18,11 +18,13 @@ const commands = async page => (await inspect(page)).calls.map(call => call.comm
 const calls = async (page, command) => (await inspect(page)).calls.filter(call => call.command === command).map(call => call.args);
 const card = page => page.getByRole('region', { name: 'Распознавание речи', exact: true });
 const button = (page, name) => card(page).getByRole('button', { name, exact: true });
+const row = (page, name) => card(page).getByRole('region', { name, exact: true });
 const settings = page => page.getByRole('dialog', { name: 'Программы и распознавание', exact: true });
 const holdsFocus = page => page.evaluate(() => document.activeElement?.closest('[role="region"]')?.getAttribute('aria-label') === 'Распознавание речи');
 
 const TOTAL = 486212372;
-const offer = { stage: 'offer', unopened: null, saved: 0, total: TOTAL };
+const offer = { stage: 'offer', unopened: false, manual: false, saved: 0, total: TOTAL };
+const turboOffer = { stage: 'offer', name: 'NVIDIA GeForce RTX 5060', saved: 0, total: 2174828879 };
 const downloading = { stage: 'downloading', saved: 212000000, total: TOTAL, retrying: false };
 const NO_ANSWER = 'Сайт с моделью не отвечает. Проверь интернет. Если другие сайты открываются, включи или выключи VPN.';
 
@@ -73,27 +75,73 @@ test('a failed download tells why and goes on', async ({ page }) => {
   await expect(button(page, 'Отменить')).toBeVisible();
 });
 
+test('where Turbo can work the first card has a button for each model', async ({ page }) => {
+  await harness(page, 'firstRun');
+  await harness(page, 'turbo', turboOffer);
+  await show(page, offer);
+  await expect(card(page)).toContainText('Выбери модель для расшифровки');
+  await expect(row(page, 'Turbo')).toContainText('Работает на видеокарте NVIDIA GeForce RTX 5060.');
+  await expect(row(page, 'Обычная модель')).toContainText('Работает на любом компьютере, но ошибается в словах чаще.');
+  // No third button, and no second card about Turbo.
+  await expect(card(page).getByRole('button')).toHaveText(['лицензии NVIDIA', 'Установить Turbo · 2,7 ГБ', 'Установить обычную · 486 МБ']);
+  await expect(page.getByRole('region', { name: 'Turbo', exact: true })).toHaveCount(1);
+  await button(page, 'лицензии NVIDIA').click();
+  // The second press of a double click must not fall on "Отменить".
+  await button(page, 'Установить Turbo · 2,7 ГБ').dblclick();
+  await expect(card(page)).toContainText('Скачиваю обычную модель');
+  await expect(card(page)).toContainText('Turbo скачается сразу после неё: ещё 2,2 ГБ.');
+  expect(await commands(page)).toEqual(['open_nvidia_license', 'turbo_action']);
+  // The usual model works, and it is the turn of Turbo.
+  await harness(page, 'recognition', null);
+  await expect(card(page)).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Turbo', exact: true })).toContainText('Скачиваю Turbo');
+});
+
+test('whoever set an earlier version up by hand reads why there is something to install again', async ({ page }) => {
+  await show(page, { ...offer, manual: true });
+  await expect(card(page)).toContainText('Расшифровку нужно установить ещё раз');
+  await expect(card(page)).toContainText('Раньше модель ставили вручную.');
+  await button(page, 'Установить расшифровку · 486 МБ').click();
+  await expect(card(page)).toContainText('Скачиваю модель распознавания');
+});
+
+test('whoever chooses the usual model is not offered Turbo right after it', async ({ page }) => {
+  await harness(page, 'turbo', turboOffer);
+  await show(page, offer);
+  await button(page, 'Установить обычную · 486 МБ').click();
+  await expect(card(page)).toContainText('Скачиваю модель распознавания');
+  await expect(card(page)).not.toContainText('Turbo');
+  expect(await calls(page, 'install_recognition')).toEqual([{ fresh: false }]);
+  await harness(page, 'recognition', null);
+  await expect(card(page)).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Turbo', exact: true })).toHaveCount(0);
+});
+
+test('"Отменить" takes both models back, and the choice is there again', async ({ page }) => {
+  await harness(page, 'turbo', turboOffer);
+  await show(page, offer);
+  await button(page, 'Установить Turbo · 2,7 ГБ').focus();
+  await page.keyboard.press('Enter');
+  await expect(button(page, 'Отменить')).toBeFocused();
+  await page.waitForTimeout(450);
+  await page.keyboard.press('Enter');
+  await expect(button(page, 'Установить Turbo · 2,7 ГБ')).toBeVisible();
+  await expect(button(page, 'Установить обычную · 486 МБ')).toBeVisible();
+  expect(await holdsFocus(page)).toBe(true);
+  expect(await commands(page)).toEqual(['turbo_action', 'cancel_recognition_install']);
+});
+
 test('every remedy has its button', async ({ page }) => {
   const failed = remedy => ({ stage: 'startFailed', reason: 'Причина словами.', remedy });
-  await show(page, failed('settings'));
-  await button(page, 'Открыть настройки').click();
-  // The section is open, and the model, which this reason is about, is ready for typing.
-  await expect(settings(page).getByRole('combobox', { name: 'Модель распознавания', exact: true })).toBeFocused();
-  await settings(page).getByRole('button', { name: 'Закрыть', exact: true }).click();
-  await expect(settings(page)).toBeHidden();
-  expect(await commands(page)).toEqual([]);
   await show(page, failed('journal'));
   await button(page, 'Открыть журнал').click();
   expect(await commands(page)).toEqual(['open_journal_folder']);
   await button(page, 'Повторить').click();
   await expect(card(page)).toContainText('Включаю распознавание…');
-  await show(page, failed('builtInPython'));
-  await button(page, 'Включить встроенный Python').click();
-  await expect(card(page)).toContainText('Включаю распознавание…');
   await show(page, failed('downloadAgain'));
   await button(page, 'Скачать модель заново').click();
   await expect(card(page)).toContainText('Скачиваю модель распознавания');
-  expect(await commands(page)).toEqual(['open_journal_folder', 'retry_recognition', 'use_built_in_python', 'install_recognition']);
+  expect(await commands(page)).toEqual(['open_journal_folder', 'retry_recognition', 'install_recognition']);
   expect(await calls(page, 'install_recognition')).toEqual([{ fresh: true }]);
 });
 
@@ -209,43 +257,106 @@ test('the smallest window holds the card and the room', async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 650 });
   await createRoom(page);
   await harness(page, 'speech', 'system', 'Последняя фраза разговора.');
-  const long = `C:\\Users\\Человек\\AppData\\Local\\${'ОченьДлиннаяПапкаБезПробелов'.repeat(5)}\\python.exe`;
-  for (const state of [
-    { stage: 'startFailed', reason: `Python не найден: ${long}. Этот путь указан в настройках.`, remedy: 'builtInPython' },
+  await harness(page, 'turbo', { ...turboOffer, name: 'NVIDIA GeForce RTX 5060 Laptop GPU' });
+  const phrase = page.getByText('Последняя фраза разговора.', { exact: true });
+  const states = [
+    { stage: 'startFailed', reason: 'Windows не дала запустить распознавание. Проверь, не отправил ли антивирус файлы While We Talk в карантин.', remedy: 'journal' },
     { stage: 'downloadFailed', reason: 'Не удалось проверить защищённое соединение с сайтом. Проверь дату на компьютере. Иногда мешает антивирус, который проверяет трафик.', saved: 212000000, total: TOTAL },
-    { ...offer, unopened: 'large-v3-turbo', saved: 212000000 },
     downloading,
-  ]) {
+    // The two models take more room than any other card, so the talk moves out of sight.
+    { ...offer, unopened: true, manual: true, saved: 212000000 },
+  ];
+  for (const state of states) {
     await harness(page, 'recognition', state);
     await expect(card(page)).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(900);
     expect(await page.locator('main').evaluate(element => element.scrollWidth - element.clientWidth), state.stage).toBeLessThanOrEqual(0);
     expect(await card(page).evaluate(element => [element.scrollWidth - element.clientWidth, element.scrollHeight - element.clientHeight]), state.stage).toEqual([0, 0]);
     for (const one of await card(page).getByRole('button').all()) await expect(one).toBeInViewport({ ratio: 1 });
-    await expect(page.getByText('Последняя фраза разговора.', { exact: true })).toBeInViewport({ ratio: 1 });
+    if (state !== states.at(-1)) await expect(phrase).toBeInViewport({ ratio: 1 });
   }
   // What no longer fits under the card is a turn of the wheel away.
   const save = page.getByRole('button', { name: 'Сохранить реплику', exact: true });
   await page.mouse.move(700, 60);
   await page.mouse.wheel(0, 600);
   await expect(save).toBeInViewport({ ratio: 1 });
+  await expect(phrase).toBeInViewport({ ratio: 1 });
 });
 
-test('the settings explain auto', async ({ page }) => {
-  const python = '"auto" - встроенный, ставить ничего не нужно. Свой путь нужен, только если ты сам настроил Python с пакетом faster-whisper.';
-  const nvidia = '"auto" - распознавание на процессоре. Чтобы включить видеокарту NVIDIA, укажи папку, в которой есть nvidia\\cublas\\bin и nvidia\\cudnn\\bin.';
-  const open = async () => {
-    await page.getByRole('button', { name: 'Настройки', exact: true }).click();
-    await page.getByRole('dialog', { name: 'Настройки', exact: true }).getByRole('button', { name: 'Программы и распознавание' }).click();
-    if (!await settings(page).getByRole('textbox', { name: 'Python для Whisper', exact: true }).isVisible()) await settings(page).getByText('Распознавание речи', { exact: true }).click();
-    await expect(settings(page).getByRole('textbox', { name: 'Python для Whisper', exact: true })).toHaveValue('auto');
-  };
-  await open();
-  await expect(settings(page).getByRole('textbox', { name: 'Python для Whisper', exact: true })).toHaveAccessibleDescription(python);
-  await expect(settings(page).getByRole('textbox', { name: 'Папка с библиотеками NVIDIA', exact: true })).toHaveAccessibleDescription(nvidia);
+test('the first window of the settings says what transcribes and leads to the choice', async ({ page }) => {
+  await harness(page, 'turbo', turboOffer);
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  const first = page.getByRole('dialog', { name: 'Настройки', exact: true });
+  const block = first.getByRole('region', { name: 'Расшифровка', exact: true });
+  await expect(block).toContainText('Обычная модель');
+  await expect(block).toContainText('Можно поставить более точную, Turbo.');
+  await harness(page, 'turbo', { stage: 'working', name: 'NVIDIA GeForce RTX 5060' });
+  await expect(block).toContainText('Модель Turbo');
+  await expect(block).not.toContainText('Можно поставить');
+  await block.getByRole('button', { name: 'Выбрать модель', exact: true }).click();
+  for (const name of ['Turbo', 'Обычная модель']) await expect(settings(page).getByRole('region', { name, exact: true })).toBeVisible();
   await settings(page).getByRole('button', { name: 'Закрыть', exact: true }).click();
+  // In Linux there is one model, and a command brings it.
   await harness(page, 'platform', 'linux');
-  await open();
-  await expect(settings(page)).not.toContainText('встроенный');
-  await expect(settings(page)).not.toContainText('NVIDIA');
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await expect(first.getByRole('region', { name: 'Кто отвечает', exact: true })).toBeVisible();
+  await expect(block).toHaveCount(0);
+});
+
+test('a row of a model does not look like something to press', async ({ page }) => {
+  await harness(page, 'turbo', turboOffer);
+  await show(page, offer);
+  for (const name of ['Turbo', 'Обычная модель']) {
+    const looks = await row(page, name).evaluate(element => [getComputedStyle(element).cursor, getComputedStyle(element.parentElement).overflowY]);
+    expect(looks, name).toEqual(['auto', 'visible']);
+  }
+});
+
+test('Turbo names both downloads also after the usual model did not come', async ({ page }) => {
+  await harness(page, 'turbo', turboOffer);
+  await show(page, { stage: 'downloadFailed', reason: NO_ANSWER, saved: 212000000, total: TOTAL });
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Настройки', exact: true }).getByRole('button', { name: 'Выбрать модель', exact: true }).click();
+  const turbo = settings(page).getByRole('region', { name: 'Turbo', exact: true });
+  await expect(turbo).toContainText('Сначала скачается обычная модель');
+  await page.waitForTimeout(450);
+  await turbo.getByRole('button', { name: 'Установить Turbo · ещё 2,5 ГБ', exact: true }).click();
+  await expect(turbo).toContainText('Скачается сразу после обычной модели.');
+  await expect(settings(page).getByRole('region', { name: 'Обычная модель', exact: true })).toContainText('212 из 486 МБ');
+});
+
+test('the settings have both models with their buttons and nothing to type a path of recognition into', async ({ page }) => {
+  await harness(page, 'turbo', turboOffer);
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Настройки', exact: true }).getByRole('button', { name: 'Программы и распознавание' }).click();
+  const model = name => settings(page).getByRole('region', { name, exact: true });
+  await expect(model('Обычная модель')).toContainText('Работает');
+  await expect(model('Обычная модель')).toContainText('На процессоре этого компьютера.');
+  await expect(model('Turbo').getByRole('button', { name: 'Установить Turbo · 2,2 ГБ', exact: true })).toBeVisible();
+  // Of the fields only the words are in sight, and behind the fold there are only the programs that answer.
+  await expect(settings(page).getByRole('textbox')).toHaveCount(1);
+  await expect(settings(page).getByRole('textbox', { name: 'Имена и термины', exact: true })).toBeVisible();
+  await settings(page).getByText('Где лежат программы для ответов', { exact: true }).click();
+  await expect(settings(page).getByRole('textbox')).toHaveCount(3);
+  for (const name of ['Программа Antigravity', 'Программа Claude Code']) await expect(settings(page).getByRole('textbox', { name, exact: true })).toBeVisible();
+  await expect(settings(page).getByRole('combobox')).toHaveCount(0);
+});
+
+test('the settings install the usual model too', async ({ page }) => {
+  await show(page, { ...offer, saved: 212000000 });
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Настройки', exact: true }).getByRole('button', { name: 'Программы и распознавание' }).click();
+  const usual = settings(page).getByRole('region', { name: 'Обычная модель', exact: true });
+  await page.waitForTimeout(450);
+  await usual.getByRole('button', { name: 'Установить обычную · ещё 274 МБ', exact: true }).focus();
+  await page.keyboard.press('Enter');
+  await expect(usual).toContainText('212 из 486 МБ');
+  await expect(usual.getByRole('button', { name: 'Отменить', exact: true })).toBeFocused();
+  expect(await calls(page, 'install_recognition')).toEqual([{ fresh: false }]);
+  await harness(page, 'recognition', { stage: 'startFailed', reason: 'Файлы модели повреждены.', remedy: 'downloadAgain' });
+  await expect(usual).toContainText('Не удалось включить распознавание');
+  await expect(usual.getByRole('button')).toHaveText(['Скачать модель заново', 'Повторить']);
+  await harness(page, 'recognition', null);
+  await expect(usual).toContainText('Работает');
+  await expect(usual.getByRole('button')).toHaveCount(0);
 });

@@ -62,10 +62,6 @@ export interface Settings {
   claudeTranslationModel?: string | null;
   antigravityPath: string;
   claudePath?: string;
-  pythonPath?: string;
-  cudaLibPath?: string;
-  /** "auto", a Whisper model name or a folder with a model. */
-  whisperModel?: string;
   /** Names and terms the recogniser should expect. */
   whisperHint?: string;
   hideFromCapture: boolean;
@@ -190,13 +186,14 @@ export interface AppState {
 
 /** What the card about recognition shows: `Card` in recognition.rs. Sizes are in bytes. */
 export type RecognitionCard =
-  /** No model yet. `unopened`: a model is here, but this computer could not open it. */
-  | { stage: 'offer'; unopened: string | null; saved: number; total: number }
+  /** No model yet. `unopened`: a model is here, but this computer could not open it. `manual`: an earlier version worked
+      here with what the person had set up by hand. */
+  | { stage: 'offer'; unopened: boolean; manual: boolean; saved: number; total: number }
   | { stage: 'downloading'; saved: number; total: number; retrying: boolean }
   | { stage: 'checking' }
   | { stage: 'starting' }
   | { stage: 'downloadFailed'; reason: string; saved: number; total: number }
-  | { stage: 'startFailed'; reason: string; remedy: 'builtInPython' | 'settings' | 'downloadAgain' | 'journal' | null };
+  | { stage: 'startFailed'; reason: string; remedy: 'downloadAgain' | 'journal' | null };
 
 /** How Turbo is: `View` in turbo.rs. Sizes are in bytes. */
 export type TurboView = {
@@ -205,7 +202,10 @@ export type TurboView = {
   /** Of its buttons only "Отменить" works now. */
   locked: boolean;
 } & (
-  | { stage: 'offer'; saved: number; total: number }
+  /** `name`: of the graphics card. */
+  | { stage: 'offer'; name: string; saved: number; total: number }
+  /** Turbo comes right after the usual model. */
+  | { stage: 'queued'; saved: number; total: number }
   | { stage: 'downloading'; saved: number; total: number; retrying: boolean }
   | { stage: 'downloadFailed'; reason: string; saved: number; total: number }
   /** The graphics card did not pass the check, so the model did not come. */
@@ -214,9 +214,8 @@ export type TurboView = {
   | { stage: 'working'; name: string | null }
   /** Turbo is here, but the graphics card let it down. `again`: its files are to be downloaded anew. */
   | { stage: 'failed'; reason: string; again: boolean }
-  /** The names of the fields that hold it off. */
-  | { stage: 'otherSettings'; fields: string[] }
-  | { stage: 'checking' | 'checkingCard' | 'waiting' | 'starting' | 'off' | 'oldDriver' | 'oldCard' }
+  /** `resting`: Turbo is here, but recognition itself does not work. The last three: why Turbo cannot be installed here. */
+  | { stage: 'checking' | 'checkingCard' | 'waiting' | 'resting' | 'starting' | 'off' | 'noCard' | 'oldDriver' | 'oldCard' }
 );
 export type TurboAction = 'install' | 'downloadAgain' | 'cancel' | 'dismiss' | 'retry' | 'switchOn' | 'switchOff' | 'remove';
 

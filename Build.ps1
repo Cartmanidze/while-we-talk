@@ -95,7 +95,7 @@ try {
     # prepare-whisper.ps1 leaves set.json in the folders it makes. A folder without this mark is somebody else's.
     $whisperOutput = Join-Path $outputRoot 'whisper'
     if (-not (Test-Path -LiteralPath (Join-Path $whisperSource 'set.json') -PathType Leaf)) {
-        Write-Warning 'The built-in Python was not copied. Run scripts\prepare-whisper.ps1 and build again, or set the path to your own Python in the app.'
+        Write-Warning 'The built-in Python was not copied. Speech recognition will not start in this folder. Run scripts\prepare-whisper.ps1 and build again.'
     } elseif ((Test-Path -LiteralPath $whisperOutput) -and -not (Test-Path -LiteralPath (Join-Path $whisperOutput 'set.json') -PathType Leaf)) {
         Write-Warning "The built-in Python was not copied: this folder was not made by the build. Move it away: $whisperOutput"
     } else {
@@ -107,7 +107,7 @@ try {
     if (Test-Path -LiteralPath (Join-Path $whisperOutput 'python.exe') -PathType Leaf) {
         Write-Host 'This folder has a Python of its own. The app itself offers to download the Whisper model.'
     } else {
-        Write-Host 'This folder has no Python of its own: set the path to yours in the app.'
+        Write-Host 'This folder has no Python of its own, so speech recognition will not start here.'
     }
 } finally {
     $env:PATH = $originalPath

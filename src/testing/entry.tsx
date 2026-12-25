@@ -62,9 +62,26 @@ function hearExtraUsage(provider: ProviderState) {
 /** Turbo as the checks put it, before the talk and the card of recognition have their say. */
 let turbo: TurboView | null = null;
 const TURBO_SIZE = 2174828879;
-/** The states that are worth a card in the main window: Turbo::stage in turbo.rs. */
+/** The states that are worth a card in the main window: `stage` in turbo.rs. */
 const TURBO_CARDS = ['offer', 'downloading', 'checking', 'checkingCard', 'downloadFailed', 'refused', 'starting', 'failed'];
 const turboState = (state: Record<string, unknown>) => ({ card: TURBO_CARDS.includes(String(state.stage)), locked: false, ...state }) as TurboView;
+const turboOffer = (saved: number, card = true) => turboState({ stage: 'offer', name: 'NVIDIA GeForce RTX 5060 Laptop GPU', saved, total: TURBO_SIZE, card });
+const turboDownload = (saved: number) => turboState({ stage: 'downloading', saved, total: TURBO_SIZE, retrying: false });
+/** `Card::offers_download` in recognition.rs. */
+const offersDownload = (card: RecognitionCard | null, fresh: boolean) => card?.stage === 'offer' || card?.stage === 'downloadFailed' || fresh && card?.stage === 'startFailed' && card.remedy === 'downloadAgain';
+/** `Known::rests` in turbo.rs. */
+function turboRests({ stage }: TurboView) {
+  const card = state.recognition;
+  if (state.listening) return true;
+  if (!card) return !state.audioReady;
+  if (offersDownload(card, true)) return false;
+  return !(['waiting', 'starting', 'working', 'off', 'failed'].includes(stage) && card.stage === 'startFailed');
+}
+/** `Backend::install_usual` in lib.rs. */
+function installUsual(fresh: boolean) {
+  const card = state.recognition;
+  if (offersDownload(card, fresh)) state.recognition = { stage: 'downloading', saved: !fresh && card && 'saved' in card ? card.saved : 0, total: 486212372, retrying: false };
+}
 let generation = 0;
 let menuRequestSequence = 0;
 let deviceRefreshes = 0;
@@ -82,7 +99,7 @@ function reset() {
   state.windowAppearanceApplied = true;
   state.platform = 'windows';
   state.settings.provider = 'antigravity';
-  Object.assign(state.settings, { whisperModel: 'auto', whisperHint: '', pythonPath: 'auto', cudaLibPath: 'auto' });
+  Object.assign(state.settings, { whisperHint: '', claudePath: 'claude.exe' });
   state.devices = { microphones: [{ id: 'test-mic', name: 'Тестовый микрофон' }], system: [{ id: 'test-system', name: 'Тестовый системный звук' }], defaultMicrophoneId: 'test-mic', defaultSystemId: 'test-system' };
   Object.assign(state.providers.antigravity, { connected: true, models: [{ id: 'fixture-model', name: 'Тестовая модель' }], selectedModel: 'fixture-model' });
 }
@@ -95,7 +112,7 @@ function sync() {
     Object.assign(provider, forced.get(id) ?? { phase, status: phase === 'extraUsage' ? paidUse(provider) : '' });
   }
   // As Turbo::view in turbo.rs.
-  state.turbo = turbo && { ...turbo, card: turbo.card && !state.listening && !state.recognition, locked: turbo.locked || state.listening || !state.audioReady };
+  state.turbo = turbo && { ...turbo, card: turbo.card && !state.listening && !state.recognition, locked: turbo.locked || turboRests(turbo) };
   if (state.activeRoomId) {
     const room = current(); state.roomTitle = room.info.title; state.roomSummary = room.info.summary;
     state.summaryStale = room.info.summaryStale; state.historyTotal = room.entries.length;
@@ -294,28 +311,30 @@ mockIPC(async (command, payload) => {
       break;
     }
     // As the commands of recognition in lib.rs: the card changes at once, the rest comes later through `recognition`.
-    case 'install_recognition': {
-      const saved = state.recognition && 'saved' in state.recognition ? state.recognition.saved : 0;
-      state.recognition = { stage: 'downloading', saved: args.fresh ? 0 : saved, total: 486212372, retrying: false };
-      break;
-    }
+    case 'install_recognition':
+      // The person has chosen between the two models: Turbo is not offered right after that.
+      if (state.recognition?.stage === 'offer' && turbo && ['offer', 'downloadFailed', 'refused'].includes(turbo.stage)) turbo = { ...turbo, card: false };
+      installUsual(Boolean(args.fresh)); break;
     case 'cancel_recognition_install':
-      if (state.recognition?.stage === 'downloading') state.recognition = { stage: 'offer', unopened: null, saved: state.recognition.saved, total: state.recognition.total };
+      if (turbo?.stage === 'queued') turbo = turboOffer(turbo.saved);
+      if (state.recognition?.stage === 'downloading') state.recognition = { stage: 'offer', unopened: false, manual: false, saved: state.recognition.saved, total: state.recognition.total };
       break;
-    case 'retry_recognition':
-    case 'use_built_in_python': state.recognition = { stage: 'starting' }; break;
+    case 'retry_recognition': state.recognition = { stage: 'starting' }; break;
     // As Turbo::press in turbo.rs, with what the app does next.
     case 'turbo_action': {
       const saved = turbo && 'saved' in turbo ? turbo.saved : 0;
-      const downloading = turboState({ stage: 'downloading', saved, total: TURBO_SIZE, retrying: false });
+      function download() {
+        if (!offersDownload(state.recognition, true)) { turbo = turboDownload(saved); return; }
+        turbo = turboState({ stage: 'queued', saved, total: TURBO_SIZE }); installUsual(!offersDownload(state.recognition, false));
+      }
       switch (args.action) {
-        case 'install': case 'downloadAgain': turbo = downloading; break;
-        case 'cancel': turbo = turboState({ stage: 'offer', saved, total: TURBO_SIZE }); break;
+        case 'install': case 'downloadAgain': download(); break;
+        case 'cancel': turbo = turboOffer(saved); break;
         case 'dismiss': turbo = turbo && { ...turbo, card: false }; break;
-        case 'retry': turbo = turbo?.stage === 'failed' ? turboState({ stage: 'starting' }) : downloading; break;
+        case 'retry': if (turbo?.stage === 'failed') turbo = turboState({ stage: 'starting' }); else download(); break;
         case 'switchOn': turbo = turboState({ stage: 'starting' }); break;
         case 'switchOff': turbo = turboState({ stage: 'off' }); break;
-        case 'remove': turbo = turboState({ stage: 'offer', saved: 0, total: TURBO_SIZE, card: false }); break;
+        case 'remove': turbo = turboOffer(0, false); break;
         default: throw new Error(`Unknown button of Turbo: ${String(args.action)}`);
       }
       break;
@@ -382,8 +401,12 @@ Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
     state.providers[state.settings.provider] = structuredClone(emptyState.providers.chatgpt);
     await publish();
   },
-  /** What the app says of recognition. null: it works. */
-  recognition: async (card: RecognitionCard | null) => { state.recognition = card; state.audioReady = card === null; await publish(); },
+  /** What the app says of recognition. null: it works, and it is the turn of Turbo that was asked for. */
+  recognition: async (card: RecognitionCard | null) => {
+    state.recognition = card; state.audioReady = card === null;
+    if (!card && turbo?.stage === 'queued') turbo = turboDownload(turbo.saved);
+    await publish();
+  },
   /** What the app says of Turbo. null: nothing. */
   turbo: async (view: Record<string, unknown> | null) => { turbo = view && turboState(view); await publish(); },
   platform: async (platform: AppState['platform']) => { state.platform = platform; await publish(); },

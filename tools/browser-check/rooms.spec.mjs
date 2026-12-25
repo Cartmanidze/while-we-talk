@@ -133,19 +133,15 @@ test('while listening each source shows its device or the device it waits for', 
   await expect(dialog.getByRole('status').filter({ hasText: 'Микрофон «Гарнитура» пропущен' })).toBeVisible();
 });
 
-test('recognition model and terms are saved from the recognition section', async ({ page }) => {
+test('names and terms are saved from the recognition section', async ({ page }) => {
   await createRoom(page);
   await page.getByRole('button', { name: 'Настройки', exact: true }).click();
   await page.getByRole('button', { name: 'Программы и распознавание', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Программы и распознавание', exact: true });
-  await dialog.getByText('Распознавание речи', { exact: true }).click();
-  await expect(dialog.getByRole('combobox', { name: 'Модель распознавания', exact: true })).toHaveValue('auto');
-  await dialog.getByRole('combobox', { name: 'Модель распознавания', exact: true }).fill('large-v3-turbo');
   await dialog.getByRole('textbox', { name: 'Имена и термины', exact: true }).fill('SSR, метатеги, спринт');
   await dialog.getByRole('button', { name: 'Сохранить', exact: true }).click();
   await expect(dialog).toBeHidden();
-  const saved = (await inspected(page)).state.settings;
-  expect([saved.whisperModel, saved.whisperHint]).toEqual(['large-v3-turbo', 'SSR, метатеги, спринт']);
+  expect((await inspected(page)).state.settings.whisperHint).toBe('SSR, метатеги, спринт');
 });
 
 test('an error remains visible inside the open settings dialog', async ({ page }) => {

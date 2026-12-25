@@ -1,17 +1,18 @@
-import { useLayoutEffect, useRef } from 'react';
-import type { CardView } from './recognition';
+import { useLayoutEffect, useRef, type ReactNode } from 'react';
+import type { CardAction, CardView } from './card-view';
 
 /** For so long after a change, in milliseconds, the buttons do nothing: the second press of a double click on
     "Установить" would otherwise fall on "Отменить", which takes its place. */
 const SETTLE = 400;
 
-/** What recognition or Turbo has to say and what can be done about it, at the top of the window or in the settings.
-    Without a view it takes no place. `label`: its name for a screen reader. `stage`: tells one state from the next. */
-export function RecognitionCard<Action extends string>({ label, stage, view, locked = false, onAction, onLink }: {
-  label: string; stage: string | undefined; view: CardView<Action> | null;
-  /** Nothing but the way back works now: "Отменить" and "Отмена". */
+/** What recognition or one of its models has to say and what can be done about it: a card at the top of the window or the
+    row of a model. Without a view it takes no place. `label`: its name for a screen reader. `stage`: tells one state from
+    the next. */
+export function RecognitionCard({ label, stage, view, row = false, locked = false, onPress, onLink, children }: {
+  label: string; stage: string | undefined; view: CardView | null; row?: boolean;
+  /** Of the buttons of Turbo nothing but the way back works now: "Отменить" and "Отмена". */
   locked?: boolean;
-  onAction: (action: Action) => void; onLink?: () => void;
+  onPress: (action: CardAction) => void; onLink?: () => void; children?: ReactNode;
 }) {
   const panel = useRef<HTMLDivElement>(null);
   const leading = useRef<HTMLButtonElement>(null);
@@ -25,9 +26,9 @@ export function RecognitionCard<Action extends string>({ label, stage, view, loc
   const actions = view?.actions ?? [];
   const lead = actions.find(({ main }) => main) ?? actions[0];
   // Not `disabled`: such a button would lose the focus.
-  const rests = (action: Action) => locked && action !== 'cancel' && action !== 'keep';
-  const press = (action: Action) => { if (!rests(action) && performance.now() - changed.current >= SETTLE) onAction(action); };
-  return <div ref={panel} className={view ? `recognition-card${view.trouble ? ' trouble' : ''}` : undefined}
+  const rests = (action: CardAction) => locked && 'turbo' in action && action.turbo !== 'cancel' && action.turbo !== 'keep';
+  const press = (action: CardAction) => { if (!rests(action) && performance.now() - changed.current >= SETTLE) onPress(action); };
+  return <div ref={panel} className={view ? `recognition-card${row ? ' recognition-row' : ''}${view.trouble ? ' trouble' : ''}` : undefined}
     role={view ? 'region' : undefined} aria-label={view ? label : undefined} tabIndex={view ? -1 : undefined}
     onFocus={() => { focused.current = true; }}
     // When the whole window loses the focus, the button keeps its place, and a download is just the time to look elsewhere.
@@ -37,7 +38,7 @@ export function RecognitionCard<Action extends string>({ label, stage, view, loc
     <div className="recognition-words">
       {/* Here without a card too: a screen reader reads out changes only in a place it already knows. */}
       <div role="status">{view && <>
-        {view.title && <strong>{view.title}</strong>}
+        <strong>{view.title}{view.mark && <> <span className="service-state working"><span className="service-dot" />{view.mark}</span></>}</strong>
         {view.lines.map(line => <p key={line}>{line}</p>)}
         {view.link && <p>{view.link.before}<button className="text-button" type="button" onClick={onLink}>{view.link.text}</button>{view.link.after}</p>}
       </>}</div>
@@ -46,8 +47,9 @@ export function RecognitionCard<Action extends string>({ label, stage, view, loc
         <span>{view.progress.text}</span>
       </div>}
     </div>
+    {children}
     {lead && <div className="recognition-actions">
-      {actions.map(one => <button key={one.action} ref={one === lead ? leading : undefined} className={`button ${one.main ? 'button-primary' : 'button-secondary'}`} type="button" aria-disabled={rests(one.action) || undefined} onClick={() => press(one.action)}>{one.label}</button>)}
+      {actions.map(one => <button key={'turbo' in one ? one.turbo : one.usual} ref={one === lead ? leading : undefined} className={`button ${one.main ? 'button-primary' : 'button-secondary'}`} type="button" aria-disabled={rests(one) || undefined} onClick={() => press(one)}>{one.label}</button>)}
     </div>}
   </div>;
 }

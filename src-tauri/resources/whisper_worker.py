@@ -10,15 +10,12 @@ import sys
 import threading
 import time
 
-# "auto" loads the first of these that is already on this computer.
-AUTO_MODELS = {
-    # Best for live speech first: turbo is nearly as accurate as large-v3 and several times faster.
-    'cuda': ('large-v3-turbo', 'large-v3', 'medium', 'small'),
-    # Without a graphics card the larger models transcribe slower than people speak.
-    'cpu': ('small', 'medium', 'large-v3-turbo', 'large-v3'),
-}
+# The app starts one of two models: `small` on the processor or Turbo on a graphics card. Turbo in its fast mode lies in
+# the same folder as without it.
 TURBO = 'large-v3-turbo'
 FAST_TURBO = 'large-v3-turbo-fast'
+# The ways a card may calculate in, the better one first.
+WAYS = 'int8_float16', 'int8_float32'
 # The only library of NVIDIA that CTranslate2 for Windows needs. It opens a second one beside it by itself.
 NVIDIA_LIBRARY = 'cublas64_12.dll'
 # Shorter windows made Turbo repeat sentences. Keep at least 14 seconds in
@@ -316,24 +313,9 @@ def pair_language_model(base):
     return PairLanguageModel
 
 
-def candidate_models(choice, device, downloaded=False):
-    """`downloaded`: the app itself put the libraries of NVIDIA there. They came for Turbo. When it does not run, the
-    app starts again on the processor instead of trying the next model on the card."""
-    choice = (choice or 'auto').strip()
-    if choice.lower() != 'auto':
-        return [choice]
-    if downloaded:
-        return [FAST_TURBO]
-    names = list(AUTO_MODELS[device])
-    # A portable trial can carry its own Turbo weights without changing the user's cache.
-    if device == 'cuda' and (Path(__file__).with_name(TURBO) / 'model.bin').is_file():
-        names.insert(0, FAST_TURBO)
-    return names
-
-
 class StartError(RuntimeError):
     """Why recognition cannot start. The text is for the journal. `facts` go to the app beside it: one word for the
-    cause (`code`) and what it is about, a model or a package."""
+    cause (`code`) and what else the app has to know about it."""
 
     def __init__(self, text, code, **about):
         super().__init__(text)
@@ -346,70 +328,47 @@ def memory_ran_out(error):
         r'out of memory|failed to allocate|bad.alloc|paging file is too small|файл подкачки слишком мал', str(error), re.I))
 
 
-def model_failure(error, own):
-    """One word for a model that did not load. `own`: it lies in the folder of the app, so it was downloaded."""
-    if memory_ran_out(error):
-        return 'no_memory'
-    # The graphics card or its libraries: another copy of the model would not help.
-    if re.search(r'CUDA (failed|support)|cudaError|cublas|cudnn|compute type', str(error), re.I):
-        return 'other'
-    # A folder that is not there reaches the library as a name it does not know or cannot parse.
-    unknown = (isinstance(error, FileNotFoundError) or type(error).__name__ == 'HFValidationError'
-               or isinstance(error, ValueError) and 'Invalid model size' in str(error))
-    return 'no_model' if unknown and not own else 'model_broken'
-
-
 class WrongText(RuntimeError):
     """The card computes, but does not read what is said in the recording."""
 
 
-def card_failure(error, own):
-    """As model_failure, for a card whose libraries the app downloaded: it has words of its own for more troubles."""
+def start_failure(error, own):
+    """One word for a model that did not start. `own`: it lies in the folder of the app, so it was downloaded."""
     if isinstance(error, WrongText):
         return 'wrong_text'
     if re.search(r'CUDA failed with error out of memory|CUBLAS_STATUS_ALLOC_FAILED', str(error)):
         return 'card_memory'
     if re.search(r'no CUDA-capable device|driver version is insufficient', str(error)):
         return 'no_card'
-    return model_failure(error, own)
+    if memory_ran_out(error):
+        return 'no_memory'
+    # The graphics card or its libraries: another copy of the model would not help.
+    if re.search(r'CUDA (failed|support)|cudaError|cublas|cudnn|compute type', str(error), re.I):
+        return 'other'
+    # A model that is not here reaches the library as a name it does not know or cannot parse.
+    unknown = (isinstance(error, FileNotFoundError) or type(error).__name__ == 'HFValidationError'
+               or isinstance(error, ValueError) and 'Invalid model size' in str(error))
+    return 'no_model' if unknown and not own else 'model_broken'
 
 
-def phrase_facts(ways, error):
-    """What the app gets beside the text of an error in a phrase. On the libraries it downloaded it leaves the card
-    after that and tells a person why."""
-    if not ways:
-        return {}
-    code = card_failure(error, True)
-    return {'code': code if code in ('no_card', 'card_memory', 'no_memory') else 'other'}
+def phrase_code(error):
+    """One word for an error in a phrase. When it was the card, the app goes on without it and tells a person why."""
+    code = start_failure(error, True)
+    return code if code in ('no_card', 'card_memory', 'no_memory') else 'other'
 
 
-def pick_way(ways, load, own):
-    """Returns (way, model) for the first way of computing in which the card reads the recording. The next one is tried
-    only after a wrong text or a way the card does not know: it takes more memory of the card."""
+def pick_way(name, ways, load, own):
+    """Returns (way, model) for the first way of computing in which the model `name` starts and reads the recording. The
+    next one is tried only after a wrong text or a way the card does not know: it takes more memory of the card."""
     failures = []
     for way in ways:
         try:
             return way, load(way)
         except Exception as error:
             # The text only. The error itself would keep the model on the card beside the next one.
-            failures.append(f'{way}: {type(error).__name__}: {str(error)[:150]}')
+            failures.append(f'{way}: {type(error).__name__}: {str(error)[:400]}')
             if way == ways[-1] or not (isinstance(error, WrongText) or 'compute type' in str(error)):
-                raise StartError(' | '.join(failures), card_failure(error, own)) from error
-
-
-def pick_model(candidates, load, own=()):
-    """Returns (name, model) for the first candidate that `load` can open. `own`: the names of those that lie in the
-    folder of the app. When none opens, the error names the model to speak about: one the app downloaded, else
-    one that is on this computer, else the first."""
-    failures = []
-    for name in candidates:
-        try:
-            return name, load(name)
-        except Exception as error:
-            code = error.facts['code'] if isinstance(error, StartError) else model_failure(error, name in own)
-            failures.append((name, code, f'{name}: {type(error).__name__}: {str(error)[:400]}'))
-    name, code, _ = min(failures, key=lambda failure: (failure[0] not in own, failure[1] == 'no_model'))
-    raise StartError(' | '.join(text for _, _, text in failures), code, model=name, own=name in own)
+                raise StartError(f'{name}: ' + ' | '.join(failures), start_failure(error, own), own=own) from error
 
 
 def load_packages():
@@ -422,18 +381,15 @@ def load_packages():
         from faster_whisper.vad import get_vad_model
         get_vad_model()
     except ModuleNotFoundError as error:
-        raise StartError(str(error), 'no_package', package=(error.name or '').split('.')[0]) from error
+        raise StartError(str(error), 'no_package') from error
     except Exception as error:
         code = 'no_memory' if memory_ran_out(error) else 'no_library'
         raise StartError(f'{type(error).__name__}: {error}', code) from error
 
 
-def open_nvidia_library(folder, downloaded):
+def open_nvidia_library():
     """Opens the library of NVIDIA before the model needs it. Missing or cut short, it leaves a process with two lanes
-    waiting forever (24 December 2026); opened alone, it fails at once. `downloaded`: the app put it into `folder`.
-    One's own folder may hold another version, for another version of CTranslate2: that one is not looked at."""
-    if not downloaded and not (Path(folder or '') / 'nvidia' / 'cublas' / 'bin' / NVIDIA_LIBRARY).is_file():
-        return
+    waiting forever (24 December 2026); opened alone, it fails at once."""
     import ctypes
     try:
         # Without a window of Windows about a bad file: nobody would see it, and the process would wait for an answer.
@@ -441,8 +397,7 @@ def open_nvidia_library(folder, downloaded):
         # Looked for as CTranslate2 does it, by its name.
         ctypes.WinDLL(NVIDIA_LIBRARY, winmode=0)
     except OSError as error:
-        code = 'no_memory' if memory_ran_out(error) else 'library_broken' if downloaded else 'other'
-        raise StartError(f'{type(error).__name__}: {error}', code) from error
+        raise StartError(f'{type(error).__name__}: {error}', 'no_memory' if memory_ran_out(error) else 'library_broken') from error
 
 
 def probe_phrase():
@@ -469,50 +424,32 @@ def thread_count(cores):
 
 def own_folder(name, models_dir):
     """The folder of a model the app downloaded itself, or None."""
-    if not models_dir or re.search(r'[\\/:]', name):
-        return None
-    folder = Path(models_dir) / (TURBO if name == FAST_TURBO else name)
-    return folder if (folder / 'model.bin').is_file() else None
+    folder = Path(models_dir or '') / (TURBO if name == FAST_TURBO else name)
+    return folder if models_dir and (folder / 'model.bin').is_file() else None
 
 
 def model_location(name, models_dir=None):
-    """A model name, a folder, or "owner/repository::folder" for a model kept in a subfolder of a downloaded repository.
-    A model in the folder of the app goes before one of the same name anywhere else."""
-    own = own_folder(name, models_dir)
-    if own:
-        return str(own)
-    if name in (TURBO, FAST_TURBO):
-        portable = Path(__file__).with_name(TURBO)
-        return str(portable) if (portable / 'model.bin').is_file() else TURBO
-    if '::' in name:
-        from huggingface_hub import snapshot_download
-        repository, folder = name.split('::', 1)
-        return str(Path(snapshot_download(repository, local_files_only=True)) / folder)
-    return name
+    """The folder of a model the app downloaded. Without one the name: whoever has set `small` up by hand has it where
+    every program looks."""
+    return str(own_folder(name, models_dir) or name)
 
 
 class WhisperInference:
-    def __init__(self, cuda_lib_dir, choice='auto', models_dir=None, ways=()):
-        """`ways`: the app downloaded the libraries in `cuda_lib_dir` itself, and these are the ways of computing to try
-        on the card, in this order. Empty: one's own folder of NVIDIA, or the processor."""
+    def __init__(self, cuda_lib_dir, name, models_dir=None, ways=WAYS):
+        """`cuda_lib_dir`: the libraries of NVIDIA the app has downloaded; without them the model runs on the processor.
+        `ways`: the ways of computing to try on the card, in this order."""
         self.model = None
-        self.model_name = None
-        self.choice = choice
+        self.model_name = name
         self.models_dir = models_dir
-        self.cuda_lib_dir = cuda_lib_dir
-        self.ways = ways
+        self.device = 'cuda' if sys.platform == 'win32' and cuda_lib_dir else 'cpu'
+        self.ways = ways if self.device == 'cuda' else ('int8',)
         # The way that worked.
         self.way = None
-        self.dll_handles = []
-        # The app passes the folder only when it holds the NVIDIA libraries.
-        self.device = 'cuda' if sys.platform == 'win32' and cuda_lib_dir else 'cpu'
-        for name in ('cublas', 'cudnn'):
-            if self.device != 'cuda' or not cuda_lib_dir:
-                break
-            directory = Path(cuda_lib_dir) / 'nvidia' / name / 'bin'
+        if self.device == 'cuda':
+            directory = Path(cuda_lib_dir) / 'nvidia' / 'cublas' / 'bin'
             if directory.is_dir():
                 os.environ['PATH'] = str(directory) + os.pathsep + os.environ.get('PATH', '')
-                self.dll_handles.append(os.add_dll_directory(str(directory)))
+                self.dll_handle = os.add_dll_directory(str(directory))
         os.environ['HF_HUB_OFFLINE'] = '1'
         os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
 
@@ -527,7 +464,7 @@ class WhisperInference:
         return other
 
     def warmed(self, load_seconds, warmup_seconds):
-        way = {'way': self.way} if self.ways else {}
+        way = {'way': self.way} if self.device == 'cuda' else {}
         return {'type': 'warmup', 'load_seconds': load_seconds, 'warmup_seconds': warmup_seconds,
                 'model': self.model_name, **way}
 
@@ -536,53 +473,44 @@ class WhisperInference:
             return self.warmed(0.0, 0.0)
         started = time.perf_counter()
         load_packages()
-        if self.device == 'cuda':
-            open_nvidia_library(self.cuda_lib_dir, bool(self.ways))
+        on_card = self.device == 'cuda'
+        if on_card:
+            open_nvidia_library()
         import numpy as np
         from faster_whisper import WhisperModel
         loaded = started
         PairLanguageModel = pair_language_model(WhisperModel)
+        location = model_location(self.model_name, self.models_dir)
         # Silence does not show that a card computes wrong.
-        sound = probe_phrase() if self.ways else np.zeros(16000, dtype=np.float32)
+        sound = probe_phrase() if on_card else np.zeros(16000, dtype=np.float32)
 
-        def load_one(name, workers, compute):
+        def load_one(workers, way):
             nonlocal loaded
-            model = PairLanguageModel(model_location(name, self.models_dir), device=self.device, compute_type=compute,
+            model = PairLanguageModel(location, device=self.device, compute_type=way,
                                       cpu_threads=thread_count(os.cpu_count()), num_workers=workers, local_files_only=True)
             loaded = time.perf_counter()
-            # The first pass is part of loading: a model that does not fit in memory fails here,
-            # and the next candidate gets its chance.
+            # The first pass is part of loading: a model that does not fit in memory fails here.
             segments, _ = model.transcribe(sound, language='ru', beam_size=1,
                                            vad_filter=False, condition_on_previous_text=False)
             text = ' '.join(segment.text for segment in segments)
-            if self.ways and not reads_right(text):
+            if on_card and not reads_right(text):
                 raise WrongText(text.strip())
             return model
 
-        def load_lanes(name, compute):
-            if parallel and self.device == 'cuda':
+        def load(way):
+            if parallel and on_card:
                 try:
-                    return load_one(name, 2, compute)
+                    return load_one(2, way)
                 except WrongText:
                     # One worker would read it as wrong.
                     raise
                 except Exception:
-                    # Preserve the selected model even when two workers do not fit.
+                    # Two workers may not fit where one does.
                     pass
-            return load_one(name, 1, compute)
+            return load_one(1, way)
 
-        def load(name):
-            if self.ways:
-                self.way, model = pick_way(self.ways, lambda way: load_lanes(name, way), name in own)
-                return model
-            compute = 'float16' if self.device == 'cuda' else 'int8'
-            if self.device == 'cuda' and name == FAST_TURBO:
-                compute = 'int8_float16'
-            return load_lanes(name, compute)
-
-        candidates = candidate_models(self.choice, self.device, bool(self.ways))
-        own = [name for name in candidates if own_folder(name, self.models_dir)]
-        self.model_name, self.model = pick_model(candidates, load, own)
+        own = own_folder(self.model_name, self.models_dir) is not None
+        self.way, self.model = pick_way(self.model_name, self.ways, load, own)
         return self.warmed(loaded - started, time.perf_counter() - loaded)
 
     @property
@@ -693,14 +621,12 @@ class WhisperInference:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--cuda-lib-dir')
-    parser.add_argument('--model', default='auto')
+    parser.add_argument('--model', required=True)
     parser.add_argument('--models-dir', help='where the app keeps the models it downloads')
-    parser.add_argument('--ways', default='', help='the app downloaded the libraries in --cuda-lib-dir itself: the ways '
-                                                   'of computing to try on the card, such as int8_float16,int8_float32')
+    parser.add_argument('--cuda-lib-dir', help='the libraries of NVIDIA the app has downloaded: the model runs on the card')
+    parser.add_argument('--ways', default=','.join(WAYS), help='the ways of computing to try on the card, in this order')
     options = parser.parse_args()
-    ways = tuple(filter(None, options.ways.split(',')))
-    worker = WhisperInference(options.cuda_lib_dir, options.model, options.models_dir, ways)
+    worker = WhisperInference(options.cuda_lib_dir, options.model, options.models_dir, tuple(options.ways.split(',')))
     channels = [worker]
     output = threading.Lock()
 
@@ -713,7 +639,7 @@ def main():
             result = channels[lane].transcribe(data, hint, language, playback)
             emit(dict(result, lane=lane))
         except Exception as error:
-            emit(dict(phrase_facts(ways, error), type='error', lane=lane, message=str(error)[:600]))
+            emit(dict(code=phrase_code(error), type='error', lane=lane, message=str(error)[:600]))
 
     emit({'type': 'ready', 'engine': 'faster-whisper', 'device': worker.device, 'model': options.model})
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -762,7 +688,7 @@ def serve(worker, channels, emit, run, pool):
             # A failed start says why in one word: the app has words of its own for each.
             facts = getattr(error, 'facts', None)
             if facts is None:
-                facts = {'code': 'other'} if command == 'warmup' else phrase_facts(worker.ways, error)
+                facts = {'code': 'other' if command == 'warmup' else phrase_code(error)}
             emit(dict(facts, type='error', message=str(error)[:2000]))
             # Framing or inference failure makes reuse unsafe; the Rust host restarts explicitly.
             return

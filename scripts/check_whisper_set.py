@@ -41,7 +41,7 @@ def troubles(worker, models):
     sys.path.insert(0, str(Path(worker).parent))
     from whisper_worker import StartError, WhisperInference
     try:
-        WhisperInference(None, 'auto', models).warmup()
+        WhisperInference(None, 'small', models).warmup()
         yield 'A model was found where there must be none: the check is not run in an empty environment.'
     except StartError as error:
         if error.facts['code'] != 'no_model':

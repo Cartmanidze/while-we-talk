@@ -69,6 +69,8 @@ struct Backend {
     settings_file: PathBuf,
     settings_lock: Mutex<()>,
     places: recognition::Places,
+    /// An earlier version ran recognition with what the person had set up by hand. Known until the app closes.
+    by_hand: bool,
     /// A screenshot is being taken: a second press of the keys waits for it to finish.
     screenshot_busy: AtomicBool,
 }
@@ -151,7 +153,7 @@ impl Backend {
     }
     // The caller holds settings_lock from the settings mutation through persistence or rollback.
     fn persist_unlocked(&self) -> Result<(), String> {
-        let bytes = serde_json::to_vec_pretty(&self.view.lock().unwrap().settings).map_err(|_| "Не удалось подготовить настройки")?;
+        let bytes = self.view.lock().unwrap().settings.to_file().map_err(|_| "Не удалось подготовить настройки")?;
         let temp = self.settings_file.with_extension("tmp");
         fs::write(&temp, bytes).map_err(|_| "Не удалось сохранить настройки")?;
         fs::rename(temp, &self.settings_file).map_err(|_| "Не удалось заменить файл настроек".to_string())
@@ -355,7 +357,7 @@ impl Backend {
                 // empty choice follows the system, a stored one would freeze it.
                 this.view.lock().unwrap().devices = devices.into();
                 this.emit(&app);
-                this.launch_whisper()
+                this.launch_whisper(false)
             })();
             match &prepared {
                 Ok((engine, warmup)) => journal::write(journal::Part::Whisper, "готов", &[
@@ -371,44 +373,60 @@ impl Backend {
             let works = prepared.is_ok();
             match prepared {
                 Ok((engine, warmup)) => {
-                    let notice = engine.notice().map(str::to_owned);
                     *this.transcriber.lock().unwrap() = Some(Arc::new(engine));
-                    this.view.lock().unwrap().recognition_ready(&warmup.model, notice);
+                    this.view.lock().unwrap().recognition_ready(recognition::name_of(&warmup.model));
                 }
                 Err(failure) => {
-                    let mut view = this.view.lock().unwrap();
-                    let card = this.start_failure_card(&failure, &view.settings);
-                    view.recognition_failed(card);
+                    let card = this.start_failure_card(&failure);
+                    // Where the model is to be chosen, Turbo stands beside the usual one, if the graphics card is for it.
+                    if card.offers_download(true) { this.ask_about_the_card(); }
+                    this.view.lock().unwrap().recognition_failed(card);
                 }
             }
             // The next start says for itself what it does: this outcome would only flash.
             if this.starts.end() { this.prepare_audio(app.clone()); } else { this.emit(&app); }
-            if works { this.ask_about_the_card(&app); }
+            if !works { return; }
+            this.ask_about_the_card();
+            this.emit(&app);
+            if this.turbo.leaves_the_queue() { this.install_turbo(&app); }
         });
         workers.push(worker);
     }
-    /// Turbo is offered to a computer with a graphics card for it. The driver is asked once in a run of the app, when
-    /// recognition works: before that the window has more important things to say.
-    fn ask_about_the_card(&self, app: &tauri::AppHandle) {
+    /// Turbo is for a computer with a graphics card that fits. The driver is asked until it answers.
+    fn ask_about_the_card(&self) {
         let tools = graphics_card::Tools::of(&self.places);
         if !tools.python.is_file() || !self.turbo.begin_card_question() { return; }
         self.turbo.card_is(graphics_card::ask(&tools, &|| self.closes()));
-        self.emit(app);
     }
     /// Turbo should run and does not, or it runs and should not: recognition starts anew. A talk comes first, and its end
     /// does the same.
     fn follow_turbo(self: &Arc<Self>, app: tauri::AppHandle) {
-        let restarts = {
-            let mut view = self.view.lock().unwrap();
-            self.turbo.needs_a_restart(&view.settings).then(|| view.recognition_may_restart())
-        };
-        match restarts {
+        match self.turbo.needs_a_restart().then(|| self.view.lock().unwrap().recognition_may_restart()) {
             Some(true) => return self.prepare_audio(app),
             Some(false) => {}
             // Turbo does not run, so nobody holds its files.
             None => self.turbo.remove_if_asked(),
         }
         self.emit(&app);
+    }
+    /// Brings the usual model, and recognition starts by itself. `fresh`: a torn one is taken away first.
+    fn install_usual(self: &Arc<Self>, app: &tauri::AppHandle, fresh: bool) {
+        let Some(download) = self.usual_download() else { return; };
+        let Some(before) = self.view.lock().unwrap().recognition.clone().filter(|card| card.offers_download(fresh)) else { return; };
+        let Some(cancel) = self.downloads.begin() else { return; };
+        // One download at a time, and without this one there is no recognition.
+        self.turbo_downloads.cancel();
+        let (this, app) = (self.clone(), app.clone());
+        let total = download.model.total();
+        this.show_recognition(&app, model_download::card_of(&model_download::Step::Loaded { saved: download.saved() }, total));
+        tauri::async_runtime::spawn(async move {
+            // One that does not go now is replaced at the end of the download.
+            if fresh { let _ = download.remove(); }
+            let result = download.run(cancel, |step| this.show_recognition(&app, model_download::card_of(&step, total))).await;
+            this.downloads.end();
+            this.show_recognition(&app, model_download::after(&result, download.saved(), total, &before));
+            if result.is_ok() { this.prepare_audio(app); }
+        });
     }
     /// Brings what Turbo lacks. Recognition works meanwhile.
     fn install_turbo(self: &Arc<Self>, app: &tauri::AppHandle) {
@@ -426,31 +444,27 @@ impl Backend {
     /// None in Linux.
     fn turbo_installation(self: &Arc<Self>) -> Option<turbo_install::Install> {
         let files = self.turbo.files()?.clone();
-        // The card is checked on the model that works now.
-        let model = self.transcriber.lock().unwrap().as_ref().map_or_else(|| recognition::OWN_MODEL.to_owned(), |engine| engine.model().to_owned());
         let (unpacks, checks) = (self.clone(), self.clone());
         Some(turbo_install::Install {
             archive: download(files.whisper.clone(), files.archive.clone()), model: download(files.models(), files.model.clone()), way: self.turbo.way(),
             unpack: Arc::new(move |archive, folder| graphics_card::unpack(&graphics_card::Tools::of(&unpacks.places), archive, folder, &|| unpacks.closes())),
-            check: Arc::new(move || checks.check_card(&model)),
+            check: Arc::new(move || checks.check_card()),
             files,
         })
     }
-    /// Has the card read a phrase in a process of its own, beside the one that works. Ok: the way in which it did.
-    fn check_card(&self, model: &str) -> Result<String, StartFailure> {
+    /// Has the card read a phrase with the usual model, in a process beside the one that works. Ok: the way in which it did.
+    fn check_card(&self) -> Result<String, StartFailure> {
         let graphics = self.turbo.files().map(|files| turbo::Graphics::of(files, None));
-        let (_, warmup) = self.launch(recognition::AUTO, recognition::AUTO, graphics.as_ref(), model)?;
+        let (_, warmup) = self.launch(graphics.as_ref(), recognition::OWN_MODEL)?;
         warmup.way.ok_or_else(|| StartFailure { cause: recognition::Cause::Other, raw: "Whisper не назвал способ вычислений".into() })
     }
-    /// What the window says about a start that failed with these settings.
-    fn start_failure_card(&self, failure: &StartFailure, settings: &Settings) -> recognition::Card {
-        let (python, built_in) = recognition::python(&settings.python_path, &self.places);
-        let (saved, total) = self.model_download().map_or((0, 0), |download| (download.saved(), download.model.total()));
-        recognition::card(failure, &recognition::Facts { linux: cfg!(target_os = "linux"), built_in, python: &python,
-            choice: &settings.whisper_model, saved, total })
+    /// What the window says about a start that failed.
+    fn start_failure_card(&self, failure: &StartFailure) -> recognition::Card {
+        let (saved, total) = self.usual_download().map_or((0, 0), |download| (download.saved(), download.model.total()));
+        recognition::card(failure, &recognition::Facts { linux: cfg!(target_os = "linux"), by_hand: self.by_hand, saved, total })
     }
-    /// The model the button of the card downloads. None in Linux, where a command brings it.
-    fn model_download(&self) -> Option<model_download::Download> { Some(download(self.places.models.clone()?, model_download::small())) }
+    /// None in Linux, where a command brings the model.
+    fn usual_download(&self) -> Option<model_download::Download> { Some(download(self.places.models.clone()?, model_download::small())) }
     /// Recognition does not work, and nothing is under way that would start it.
     fn recognition_rests(&self) -> bool {
         !self.view.lock().unwrap().audio_ready && !self.starts.running() && !self.downloads.running()
@@ -485,17 +499,15 @@ impl Backend {
     }
     /// The window is closing or the app is quitting.
     fn closes(&self) -> bool { self.closing.load(Ordering::Acquire) || self.close_requested.load(Ordering::Acquire) }
-    /// Starts Whisper with the current settings, as `prepare_audio` did: the worker and what its warm-up said. With Turbo
-    /// it starts on the graphics card, and without the card when the card lets it down.
-    fn launch_whisper(&self) -> Result<(Transcriber, transcription::WarmupResult), StartFailure> {
-        let settings = self.view.lock().unwrap().settings.clone();
-        self.turbo.start(&settings, |graphics, model| self.launch(&settings.python_path, &settings.cuda_lib_path, graphics, model))
+    /// Starts Whisper, as `prepare_audio` did: the worker and what its warm-up said. With Turbo it starts on the graphics
+    /// card, and without the card when the card lets it down. `in_a_talk`: see `Turbo::start`.
+    fn launch_whisper(&self, in_a_talk: bool) -> Result<(Transcriber, transcription::WarmupResult), StartFailure> {
+        self.turbo.start(in_a_talk, |graphics, model| self.launch(graphics, model))
     }
-    /// Starts one worker and warms it up. `python_path` and `cuda` are what the settings say.
-    fn launch(&self, python_path: &str, cuda: &str, graphics: Option<&turbo::Graphics>, model: &str) -> Result<(Transcriber, transcription::WarmupResult), StartFailure> {
-        let (python, built_in) = recognition::python(python_path, &self.places);
-        let mut engine = Transcriber::new(&transcription::Start { python: &python, built_in, cache: &self.places.cache, worker: &self.places.worker,
-            cuda, graphics, models: self.places.models.as_deref(), model })?;
+    /// Starts one worker and warms it up.
+    fn launch(&self, graphics: Option<&turbo::Graphics>, model: &str) -> Result<(Transcriber, transcription::WarmupResult), StartFailure> {
+        let recognition::Places { python, cache, worker, models, .. } = &self.places;
+        let mut engine = Transcriber::new(&transcription::Start { python, cache: cache.as_deref(), worker, graphics, models: models.as_deref(), model })?;
         let warmup = engine.warmup()?;
         Ok((engine, warmup))
     }
@@ -574,7 +586,7 @@ impl listening::Whisper for LiveWhisper {
     fn on_graphics_card(&self) -> bool {
         self.this.transcriber.lock().unwrap().as_ref().is_some_and(|engine| engine.on_graphics_card())
     }
-    /// `audio_ready` stays true and `starts` untouched: otherwise `update_settings` would start a second Whisper.
+    /// `audio_ready` stays true and `starts` untouched: otherwise a button of recognition would start a second Whisper.
     fn restart(&mut self) -> Result<(), String> {
         let this = &self.this;
         if this.closes() { return Err(CLOSING_APP.into()); }
@@ -584,7 +596,7 @@ impl listening::Whisper for LiveWhisper {
         // When it was Turbo, the talk goes on without the graphics card.
         if let Some(broken) = &broken { this.turbo.let_down(broken.failure().as_ref()); }
         drop(broken);
-        let (engine, warmup) = this.launch_whisper().map_err(|failure| format!("{}: {}", failure.cause.code(), failure.raw))?;
+        let (engine, warmup) = this.launch_whisper(true).map_err(|failure| format!("{}: {}", failure.cause.code(), failure.raw))?;
         let device = if engine.on_graphics_card() { "видеокарта" } else { "процессор" };
         let mut worker = this.transcriber.lock().unwrap();
         // `shutdown` takes the worker under this lock after it sets `closing`: a worker put here later would outlive the app.
@@ -1778,7 +1790,7 @@ fn end_listening(this: &Arc<Backend>, app: &tauri::AppHandle, error: Option<Stri
     let anew = {
         let mut view = this.view.lock().unwrap();
         view.listening_ended(status, bar);
-        (end.whisper_gave_up || this.turbo.needs_a_restart(&view.settings)) && !this.closes() && view.recognition_may_restart()
+        (end.whisper_gave_up || this.turbo.needs_a_restart()) && !this.closes() && view.recognition_may_restart()
     };
     this.emit(app);
     journal::write(journal::Part::Listening, "окончено", &details);
@@ -2305,38 +2317,31 @@ fn retry_recognition(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) {
     if backend.recognition_rests() { backend.prepare_audio(app); }
 }
 
-/// The button of the card that downloads the model: "Установить расшифровку", "Продолжить загрузку", "Повторить" and, with
-/// `fresh`, "Скачать модель заново". Then recognition starts by itself.
+/// A button that downloads the usual model: "Установить", "Продолжить загрузку", "Повторить" and, with `fresh`, "Скачать
+/// заново".
 #[tauri::command]
 fn install_recognition(fresh: bool, app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) {
-    let Some(download) = backend.model_download() else { return; };
-    let Some(before) = backend.view.lock().unwrap().recognition.clone().filter(|card| card.offers_download(fresh)) else { return; };
-    let Some(cancel) = backend.downloads.begin() else { return; };
-    // One download at a time, and without this one there is no recognition.
-    backend.turbo_downloads.cancel();
-    let this = backend.inner().clone();
-    let total = download.model.total();
-    this.show_recognition(&app, model_download::card_of(&model_download::Step::Loaded { saved: download.saved() }, total));
-    tauri::async_runtime::spawn(async move {
-        // One that does not go now is replaced at the end of the download.
-        if fresh { let _ = download.remove(); }
-        let result = download.run(cancel, |step| this.show_recognition(&app, model_download::card_of(&step, total))).await;
-        let (card, starts) = model_download::after(&result, this.downloads.end(), download.saved(), total, &before);
-        this.show_recognition(&app, card);
-        if starts { this.prepare_audio(app); }
-    });
+    let state = backend.snapshot();
+    // There Turbo stands beside the usual model, and the person has chosen between them.
+    if matches!(state.recognition, Some(recognition::Card::Offer { .. })) { backend.turbo.usual_is_chosen(&state); }
+    backend.install_usual(&app, fresh);
 }
 
-/// "Отменить" on the card of the download. What has come stays on the disk.
+/// "Отменить" on the card of the download. What has come stays on the disk, and Turbo does not come after it.
 #[tauri::command]
-fn cancel_recognition_install(backend: State<'_, Arc<Backend>>) { backend.downloads.cancel(); }
+fn cancel_recognition_install(backend: State<'_, Arc<Backend>>) {
+    backend.turbo.queue(false);
+    backend.downloads.cancel();
+}
 
 /// A button of Turbo, on its card or in the settings.
 #[tauri::command]
 async fn turbo_action(action: turbo::Action, app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
     let this = backend.inner();
-    match this.turbo.press(action, &this.snapshot()) {
+    let state = this.snapshot();
+    match this.turbo.press(action, &state) {
         turbo::Next::Nothing => {}
+        turbo::Next::UsualFirst { fresh } => this.install_usual(&app, fresh),
         turbo::Next::Download => this.install_turbo(&app),
         turbo::Next::Cancel => this.turbo_downloads.cancel(),
         turbo::Next::Restart => this.follow_turbo(app.clone()),
@@ -2349,22 +2354,6 @@ async fn turbo_action(action: turbo::Action, app: tauri::AppHandle, backend: Sta
 #[tauri::command]
 fn open_nvidia_license(app: tauri::AppHandle) -> Result<(), String> {
     app.opener().open_url("https://docs.nvidia.com/cuda/eula/index.html", None::<&str>).map_err(|_| "Не удалось открыть лицензию NVIDIA".into())
-}
-
-/// "Включить встроенный Python" on the card: `auto` goes into the settings, and recognition starts with it.
-#[tauri::command]
-fn use_built_in_python(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
-    {
-        let _write = backend.settings_lock.lock().unwrap();
-        if !backend.recognition_rests() { return Ok(()); }
-        let before = std::mem::replace(&mut backend.view.lock().unwrap().settings.python_path, recognition::AUTO.into());
-        if let Err(error) = backend.persist_unlocked() {
-            backend.view.lock().unwrap().settings.python_path = before;
-            return Err(error);
-        }
-    }
-    backend.prepare_audio(app);
-    Ok(())
 }
 
 /// «Выйти»: the login goes from this computer and is cancelled at OpenAI. The card says if OpenAI did not confirm.
@@ -2498,13 +2487,9 @@ async fn update_settings(mut settings: Settings, app: tauri::AppHandle, backend:
     settings.validate()?;
     let old = {
         let mut view = backend.view.lock().unwrap();
-        let recognition_change = view.settings.python_path != settings.python_path || view.settings.cuda_lib_path != settings.cuda_lib_path
-            || view.settings.whisper_model != settings.whisper_model;
         let capture_change = view.settings.mic_enabled != settings.mic_enabled || view.settings.system_enabled != settings.system_enabled
             || view.settings.mic_device_id != settings.mic_device_id || view.settings.system_device_id != settings.system_device_id
-            || recognition_change
             || view.settings.antigravity_path != settings.antigravity_path || view.settings.claude_path != settings.claude_path;
-        if recognition_change && backend.starts.running() { return Err("Дождись завершения подготовки распознавания".into()); }
         let busy_cli_change = (view.settings.antigravity_path != settings.antigravity_path && (view.providers.antigravity.loading || view.providers.antigravity.auth_pending))
             || (view.settings.claude_path != settings.claude_path && (view.providers.claude.loading || view.providers.claude.auth_pending));
         if view.busy || (view.listening && capture_change) || busy_cli_change || backend.close_requested.load(Ordering::Acquire) || backend.closing.load(Ordering::Acquire) {
@@ -2522,8 +2507,6 @@ async fn update_settings(mut settings: Settings, app: tauri::AppHandle, backend:
     let changed_claude = old.claude_path != settings.claude_path;
     let new_antigravity_path = settings.antigravity_path.clone();
     let new_claude_path = settings.claude_path.clone();
-    let changed_recognition = old.python_path != settings.python_path || old.cuda_lib_path != settings.cuda_lib_path
-        || old.whisper_model != settings.whisper_model;
     let result: Result<(), String> = async {
         {
             let _write = backend.settings_lock.lock().unwrap();
@@ -2543,10 +2526,6 @@ async fn update_settings(mut settings: Settings, app: tauri::AppHandle, backend:
         }
         if changed_antigravity { backend.change_program(ProviderId::Antigravity, new_antigravity_path).await?; }
         if changed_claude { backend.change_program(ProviderId::Claude, new_claude_path).await?; }
-        // New settings of recognition wait for the end of a download: it ends with a start. Without new ones a recognition
-        // that did not start gets one more try.
-        let starts = if changed_recognition { !backend.downloads.settings_changed() } else { backend.recognition_rests() };
-        if starts { backend.prepare_audio(app.clone()); }
         Ok(())
     }.await;
     backend.view.lock().unwrap().busy = false;
@@ -2695,7 +2674,7 @@ pub fn run() {
             connect_chatgpt, sign_out_chatgpt, connect_provider, cancel_provider_login, confirm_budget, confirm_claude_subscription, open_provider_usage,
             refresh_models, show_services, choose_service, select_model, update_settings, update_window_appearance,
             set_room_language, set_room_translation, set_room_prep, list_chats, link_chat, unlink_chat, continue_translation, translate_missed, select_translation_model,
-            open_journal_folder, retry_recognition, use_built_in_python, install_recognition, cancel_recognition_install,
+            open_journal_folder, retry_recognition, install_recognition, cancel_recognition_install,
             turbo_action, open_nvidia_license])
         .setup(|app| {
             let workspace = workspace_path();
@@ -2709,7 +2688,9 @@ pub fn run() {
             ]);
             let settings_file = config_dir.join("settings.json");
             let registration_dir = config_dir.join("chatgpt");
-            let mut settings = Settings::at_start(fs::read(&settings_file).ok().as_deref(), &workspace, registration_dir.join("registration.json").is_file());
+            let saved_settings = fs::read(&settings_file).ok();
+            let by_hand = saved_settings.as_deref().is_some_and(core::recognition_by_hand);
+            let mut settings = Settings::at_start(saved_settings.as_deref(), &workspace, registration_dir.join("registration.json").is_file());
             let resource_dir = app.path().resource_dir()?;
             #[cfg(windows)]
             let bundled_agy = resource_dir.join("vendor/agy.exe");
@@ -2733,10 +2714,8 @@ pub fn run() {
             let work_dir = config_dir.join("antigravity-work");
             let places = recognition::Places::find(&recognition::plain(resource_dir), &recognition::plain(app.path().app_local_data_dir()?),
                 Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap());
-            let old_paths_gone = settings.forget_old_paths(|python| python.is_file(), transcription::has_nvidia_libraries);
-            // The files of Turbo lie beside the models of the app. A trial build may have them beside the worker.
-            let turbo = turbo::Turbo::open(places.models.as_deref().and_then(Path::parent).map(|whisper| turbo_files::Files::of(whisper.to_path_buf())),
-                places.worker.with_file_name("large-v3-turbo").join("model.bin").is_file());
+            // The files of Turbo lie beside the models of the app.
+            let turbo = turbo::Turbo::open(places.models.as_deref().and_then(Path::parent).map(|whisper| turbo_files::Files::of(whisper.to_path_buf())));
             let clients = Arc::new(Providers::new(registration_dir, PathBuf::from(&settings.antigravity_path), work_dir, PathBuf::from(&settings.claude_path)).map_err(String::from)?);
             for (provider, model) in [(ProviderId::Chatgpt, &settings.chatgpt_model), (ProviderId::Antigravity, &settings.antigravity_model), (ProviderId::Claude, &settings.claude_model)] {
                 clients.remember_model(provider, model.clone());
@@ -2757,13 +2736,8 @@ pub fn run() {
                 closing: Arc::new(AtomicBool::new(false)), close_requested: AtomicBool::new(false), menu_requests: AtomicU64::new(0), audio_generation: AtomicU64::new(0),
                 starts: recognition::StartGate::default(), downloads: model_download::DownloadGate::default(), turbo,
                 turbo_downloads: model_download::DownloadGate::default(), audio_init_threads: Mutex::new(Vec::new()),
-                settings_file, settings_lock: Mutex::new(()), places, screenshot_busy: AtomicBool::new(false),
+                settings_file, settings_lock: Mutex::new(()), places, by_hand, screenshot_busy: AtomicBool::new(false),
             });
-            if old_paths_gone {
-                let _write = backend.settings_lock.lock().unwrap();
-                // A file that cannot be written does not hold up the start: the next one finds the same paths.
-                let _ = backend.persist_unlocked();
-            }
             app.manage(backend.clone());
             let window = app.get_webview_window("main").ok_or("Окно приложения не создано")?;
             #[cfg(windows)]

@@ -291,32 +291,24 @@ pub fn remove_folder(folder: &Path) -> io::Result<()> {
     match fs::remove_dir_all(folder) { Err(error) if error.kind() != ErrorKind::NotFound => Err(error), _ => Ok(()) }
 }
 
-/// One download at a time. Settings of recognition saved meanwhile wait for its end.
+/// One download at a time.
 #[derive(Default)]
-pub struct DownloadGate { state: Mutex<Option<Running>> }
-struct Running { cancel: watch::Sender<bool>, settings_changed: bool }
+pub struct DownloadGate { running: Mutex<Option<watch::Sender<bool>>> }
 
 impl DownloadGate {
     /// None: one runs already. The download ends when the receiver shows true.
     pub fn begin(&self) -> Option<watch::Receiver<bool>> {
-        let mut state = self.state.lock().unwrap();
-        if state.is_some() { return None; }
+        let mut running = self.running.lock().unwrap();
+        if running.is_some() { return None; }
         let (cancel, cancelled) = watch::channel(false);
-        *state = Some(Running { cancel, settings_changed: false });
+        *running = Some(cancel);
         Some(cancelled)
     }
     pub fn cancel(&self) {
-        if let Some(running) = &*self.state.lock().unwrap() { running.cancel.send_replace(true); }
+        if let Some(cancel) = &*self.running.lock().unwrap() { cancel.send_replace(true); }
     }
-    pub fn running(&self) -> bool { self.state.lock().unwrap().is_some() }
-    /// True: a download runs, and its end will start recognition with the new settings.
-    pub fn settings_changed(&self) -> bool {
-        let mut state = self.state.lock().unwrap();
-        if let Some(running) = &mut *state { running.settings_changed = true; }
-        state.is_some()
-    }
-    /// True: the settings were changed meanwhile.
-    pub fn end(&self) -> bool { self.state.lock().unwrap().take().is_some_and(|running| running.settings_changed) }
+    pub fn running(&self) -> bool { self.running.lock().unwrap().is_some() }
+    pub fn end(&self) { *self.running.lock().unwrap() = None; }
 }
 
 pub fn card_of(step: &Step, total: u64) -> Card {
@@ -327,15 +319,15 @@ pub fn card_of(step: &Step, total: u64) -> Card {
     }
 }
 
-/// What the card shows after the download and whether recognition starts now. `before`: the card whose button was pressed.
-pub fn after(result: &Result<(), Stop>, settings_changed: bool, saved: u64, total: u64, before: &Card) -> (Card, bool) {
+/// What the card shows after the download. Starting: the model is here. `before`: the card whose button was pressed.
+pub fn after(result: &Result<(), Stop>, saved: u64, total: u64, before: &Card) -> Card {
     match result {
-        Err(Stop::Cancelled) if !settings_changed => {
-            let unopened = if let Card::Offer { unopened, .. } = before { unopened.clone() } else { None };
-            (Card::Offer { unopened, saved, total }, false)
+        Ok(()) => Card::Starting,
+        Err(Stop::Cancelled) => {
+            let (unopened, manual) = if let Card::Offer { unopened, manual, .. } = before { (*unopened, *manual) } else { (false, false) };
+            Card::Offer { unopened, manual, saved, total }
         }
-        Err(Stop::Failed(failure)) if !settings_changed => (Card::DownloadFailed { reason: failure.text(), saved, total }, false),
-        _ => (Card::Starting, true),
+        Err(Stop::Failed(failure)) => Card::DownloadFailed { reason: failure.text(), saved, total },
     }
 }
 
@@ -796,17 +788,9 @@ pub mod tests {
         assert!(gate.running() && gate.begin().is_none() && !*cancel.borrow());
         gate.cancel();
         assert!(*cancel.borrow());
-        assert!(!gate.end() && !gate.running() && gate.begin().is_some());
-    }
-    #[test]
-    fn settings_saved_during_the_download_wait_for_its_end() {
-        let gate = DownloadGate::default();
-        assert!(!gate.settings_changed(), "без загрузки распознавание запускается сразу");
-        let _cancel = gate.begin();
-        assert!(gate.settings_changed() && gate.end());
-        // The next download knows nothing of it.
-        let _cancel = gate.begin();
-        assert!(!gate.end());
+        gate.end();
+        assert!(!gate.running() && gate.begin().is_some());
+        gate.end();
         gate.cancel();
         assert!(!gate.running(), "there is nothing to cancel, and nothing begins");
     }
@@ -818,14 +802,12 @@ pub mod tests {
     }
     #[test]
     fn the_card_after_the_download() {
-        let offer = Card::Offer { unopened: Some("medium".into()), saved: 0, total: 10 };
+        let offer = Card::Offer { unopened: true, manual: true, saved: 0, total: 10 };
         let broken = Card::StartFailed { reason: "Файлы модели повреждены.".into(), remedy: Some(Remedy::DownloadAgain) };
-        assert_eq!(after(&Ok(()), false, 10, 10, &offer), (Card::Starting, true));
-        assert_eq!(after(&Err(Stop::Cancelled), false, 4, 10, &offer), (Card::Offer { unopened: Some("medium".into()), saved: 4, total: 10 }, false));
-        assert_eq!(after(&Err(Stop::Cancelled), false, 4, 10, &broken), (Card::Offer { unopened: None, saved: 4, total: 10 }, false));
-        assert_eq!(after(&Err(Stop::Failed(Failure::Broken)), false, 4, 10, &offer),
-            (Card::DownloadFailed { reason: "Связь прервалась.".into(), saved: 4, total: 10 }, false));
-        for stop in [Stop::Cancelled, Stop::Failed(Failure::Broken)] { assert_eq!(after(&Err(stop), true, 4, 10, &offer), (Card::Starting, true)); }
+        assert_eq!(after(&Ok(()), 10, 10, &offer), Card::Starting);
+        assert_eq!(after(&Err(Stop::Cancelled), 4, 10, &offer), Card::Offer { unopened: true, manual: true, saved: 4, total: 10 }, "the same card comes back");
+        assert_eq!(after(&Err(Stop::Cancelled), 4, 10, &broken), Card::Offer { unopened: false, manual: false, saved: 4, total: 10 });
+        assert_eq!(after(&Err(Stop::Failed(Failure::Broken)), 4, 10, &offer), Card::DownloadFailed { reason: "Связь прервалась.".into(), saved: 4, total: 10 });
     }
     #[test]
     fn a_bad_certificate_is_recognised_inside_the_error() {

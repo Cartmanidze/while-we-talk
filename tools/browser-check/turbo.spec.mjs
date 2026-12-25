@@ -18,17 +18,18 @@ const commands = async page => (await harness(page, 'inspect')).calls.map(call =
 const main = page => page.getByRole('main');
 const settings = page => page.getByRole('dialog', { name: 'Программы и распознавание', exact: true });
 const card = page => main(page).getByRole('region', { name: 'Turbo', exact: true });
+/** The two models in the settings. */
 const block = page => settings(page).getByRole('region', { name: 'Turbo', exact: true });
+const usual = page => settings(page).getByRole('region', { name: 'Обычная модель', exact: true });
 const recognition = page => page.getByRole('region', { name: 'Распознавание речи', exact: true });
 const button = (place, name) => place.getByRole('button', { name, exact: true });
 
 const TOTAL = 2174828879;
-const offer = { stage: 'offer', saved: 0, total: TOTAL };
+const NAME = 'NVIDIA GeForce RTX 5060 Laptop GPU';
+const offer = { stage: 'offer', name: NAME, saved: 0, total: TOTAL };
 const downloading = { stage: 'downloading', saved: 950000000, total: TOTAL, retrying: false };
 const failed = { stage: 'failed', reason: 'Не хватило памяти видеокарты. Закрой игры и другие программы, которые её занимают.', again: false };
-const working = { stage: 'working', name: 'NVIDIA GeForce RTX 5060 Laptop GPU' };
-const NOTE = '"auto" - распознавание на процессоре. Чтобы включить видеокарту NVIDIA, укажи папку, в которой есть nvidia\\cublas\\bin и nvidia\\cudnn\\bin.';
-const NOTE_WITH_TURBO = '"auto" - видеокарту включает Turbo ниже. Свою папку указывай, только если библиотеки у тебя уже есть.';
+const working = { stage: 'working', name: NAME };
 
 /** Puts a state of Turbo on the screen and waits until its buttons answer: see SETTLE in recognition-card.tsx. */
 async function show(page, turbo) { await harness(page, 'turbo', turbo); await page.waitForTimeout(450); }
@@ -39,24 +40,21 @@ async function createRoom(page) {
 async function openSettings(page) {
   await button(page, 'Настройки').click();
   await page.getByRole('dialog', { name: 'Настройки', exact: true }).getByRole('button', { name: 'Программы и распознавание' }).click();
-  const field = settings(page).getByRole('textbox', { name: 'Папка с библиотеками NVIDIA', exact: true });
-  if (!await field.isVisible()) await settings(page).getByText('Распознавание речи', { exact: true }).click();
-  await expect(field).toBeVisible();
-  return field;
+  await expect(usual(page)).toBeVisible();
 }
 
 test('the card offers Turbo, and its button starts the download', async ({ page }) => {
   await show(page, offer);
   await expect(card(page)).toContainText('Расшифровка может быть точнее');
-  await button(card(page), 'лицензия NVIDIA').click();
+  await button(card(page), 'лицензии NVIDIA').click();
   expect(await commands(page)).toEqual(['open_nvidia_license']);
   // The second press of a double click must not fall on "Отменить", which takes the place of the button.
-  await button(card(page), 'Скачать Turbo · 2,2 ГБ').dblclick();
+  await button(card(page), 'Установить Turbo · 2,2 ГБ').dblclick();
   await expect(card(page)).toContainText('Скачиваю Turbo');
   expect(await pressed(page)).toEqual(['install']);
   await page.waitForTimeout(450);
   await button(card(page), 'Отменить').click();
-  await expect(button(card(page), 'Скачать Turbo · 2,2 ГБ')).toBeVisible();
+  await expect(button(card(page), 'Установить Turbo · 2,2 ГБ')).toBeVisible();
   expect(await pressed(page)).toEqual(['install', 'cancel']);
 });
 
@@ -66,10 +64,10 @@ test('the card that is put off goes away, and the settings keep the offer', asyn
   await expect(card(page)).toHaveCount(0);
   expect(await pressed(page)).toEqual(['dismiss']);
   await openSettings(page);
-  await expect(button(block(page), 'Скачать Turbo · 2,2 ГБ')).toBeVisible();
+  await expect(button(block(page), 'Установить Turbo · 2,2 ГБ')).toBeVisible();
   await expect(button(block(page), 'Не сейчас')).toHaveCount(0);
   await page.waitForTimeout(450);
-  await button(block(page), 'лицензия NVIDIA').click();
+  await button(block(page), 'лицензии NVIDIA').click();
   expect((await commands(page)).at(-1)).toBe('open_nvidia_license');
 });
 
@@ -151,17 +149,21 @@ test('a card that appears or changes takes no focus from the person', async ({ p
 test('the settings switch Turbo off and on', async ({ page }) => {
   await show(page, working);
   await expect(card(page)).toHaveCount(0);
-  const field = await openSettings(page);
-  await expect(field).toHaveAccessibleDescription(NOTE_WITH_TURBO);
-  // Under the field it belongs to.
-  expect((await block(page).boundingBox()).y).toBeGreaterThan((await field.boundingBox()).y);
-  await expect(block(page)).toContainText('Turbo работает на видеокарте NVIDIA GeForce RTX 5060 Laptop GPU.');
+  await openSettings(page);
+  await expect(block(page)).toContainText('Работает');
+  await expect(block(page)).toContainText(`На видеокарте ${NAME}.`);
+  await expect(usual(page)).toContainText('Запасная: если видеокарта подведёт, расшифровка продолжится на процессоре.');
+  await expect(usual(page)).not.toContainText('Работает');
   await page.waitForTimeout(450);
-  await button(block(page), 'Выключить').click();
-  await expect(block(page)).toContainText('Turbo выключена, расшифровка идёт на процессоре.');
+  // One of the two works, so the button of the other is what switches it off.
+  await button(usual(page), 'Включить').click();
+  await expect(block(page)).toContainText('Установлена, но выключена.');
+  await expect(usual(page)).toContainText('Работает');
+  await expect(usual(page)).toContainText('На процессоре этого компьютера.');
   await page.waitForTimeout(450);
   await button(block(page), 'Включить').click();
   await expect(block(page)).toContainText('Включаю Turbo…');
+  await expect(usual(page)).toContainText('Запасная');
   expect(await pressed(page)).toEqual(['switchOff', 'switchOn']);
   // Nothing of it waits for "Сохранить".
   expect(await commands(page)).toEqual(['turbo_action', 'turbo_action']);
@@ -177,19 +179,19 @@ test('the removal asks once and says what it costs', async ({ page }) => {
   await expect(block(page)).toContainText('Чтобы вернуть её, придётся снова скачать 2,2 ГБ.');
   await page.waitForTimeout(450);
   await button(block(page), 'Отмена').click();
-  await expect(block(page)).toContainText('Turbo работает на видеокарте');
+  await expect(block(page)).toContainText('На видеокарте');
   expect(await pressed(page)).toEqual([]);
   await page.waitForTimeout(450);
   await button(block(page), 'Удалить · 2,4 ГБ').click();
   // A question left without an answer is not there the next time.
   await button(settings(page), 'Закрыть').click();
   await openSettings(page);
-  await expect(block(page)).toContainText('Turbo работает на видеокарте');
+  await expect(block(page)).toContainText('На видеокарте');
   await page.waitForTimeout(450);
   await button(block(page), 'Удалить · 2,4 ГБ').click();
   await page.waitForTimeout(450);
   await button(block(page), 'Удалить').click();
-  await expect(button(block(page), 'Скачать Turbo · 2,2 ГБ')).toBeVisible();
+  await expect(button(block(page), 'Установить Turbo · 2,2 ГБ')).toBeVisible();
   expect(await pressed(page)).toEqual(['remove']);
   await button(settings(page), 'Закрыть').click();
   await expect(card(page)).toHaveCount(0);
@@ -207,7 +209,7 @@ test('two quick presses of Enter do not answer the question about the removal', 
   expect(await pressed(page)).toEqual([]);
   await page.waitForTimeout(450);
   await page.keyboard.press('Enter');
-  await expect(button(block(page), 'Скачать Turbo · 2,2 ГБ')).toBeVisible();
+  await expect(button(block(page), 'Установить Turbo · 2,2 ГБ')).toBeVisible();
   expect(await pressed(page)).toEqual(['remove']);
 });
 
@@ -216,14 +218,15 @@ test('during a talk only a download can be stopped', async ({ page }) => {
   await show(page, working);
   await button(page, 'Начать расшифровку').click();
   await openSettings(page);
-  for (const name of ['Выключить', 'Удалить · 2,4 ГБ']) await expect(button(block(page), name)).toBeDisabled();
+  await expect(button(usual(page), 'Включить')).toBeDisabled();
+  await expect(button(block(page), 'Удалить · 2,4 ГБ')).toBeDisabled();
   await show(page, downloading);
   await expect(button(block(page), 'Отменить')).toBeEnabled();
   await button(block(page), 'Отменить').click();
-  await expect(button(block(page), 'Продолжить загрузку · 1,3 ГБ')).toBeDisabled();
+  await expect(button(block(page), 'Установить Turbo · ещё 1,3 ГБ')).toBeDisabled();
   expect(await pressed(page)).toEqual(['cancel']);
   await show(page, { stage: 'waiting' });
-  await expect(block(page)).toContainText('Turbo включится, когда закончится расшифровка');
+  await expect(block(page)).toContainText('Включится, когда закончится расшифровка.');
 });
 
 test('a talk that starts under the question leaves only the way back', async ({ page }) => {
@@ -235,7 +238,7 @@ test('a talk that starts under the question leaves only the way back', async ({ 
   await show(page, { ...working, locked: true });
   await expect(button(block(page), 'Удалить')).toBeDisabled();
   await button(block(page), 'Отмена').click();
-  await expect(block(page)).toContainText('Turbo работает на видеокарте');
+  await expect(block(page)).toContainText('На видеокарте');
   expect(await pressed(page)).toEqual([]);
   // The question goes with the state in which it was asked: nothing can be removed while Turbo starts.
   await show(page, working);
@@ -246,18 +249,40 @@ test('a talk that starts under the question leaves only the way back', async ({ 
   await expect(block(page).getByRole('button')).toHaveCount(0);
 });
 
-test('the settings say what Turbo lacks, and nothing where there is no card for it', async ({ page }) => {
-  await show(page, { stage: 'otherSettings', fields: ['Модель распознавания', 'Папка с библиотеками NVIDIA'] });
+test('the settings say why Turbo cannot be installed here', async ({ page }) => {
+  await show(page, { stage: 'noCard' });
   await expect(card(page)).toHaveCount(0);
-  const field = await openSettings(page);
-  await expect(block(page)).toContainText('Чтобы приложение само поставило Turbo, впиши "auto" в поля: Модель распознавания, Папка с библиотеками NVIDIA.');
+  await openSettings(page);
+  await expect(block(page)).toContainText('работает только на видеокарте NVIDIA');
+  await expect(block(page).getByRole('button')).toHaveCount(0);
+  // The model that works comes first then.
+  const above = async (first, second) => expect((await first.boundingBox()).y).toBeLessThan((await second.boundingBox()).y);
+  await above(usual(page), block(page));
   await harness(page, 'turbo', { stage: 'oldDriver' });
-  await expect(block(page)).toContainText('Для Turbo обнови драйвер NVIDIA: нужна версия 528.33 или новее.');
+  await expect(block(page)).toContainText('нужно обновить драйвер NVIDIA: подойдёт версия 528.33 или новее.');
   await harness(page, 'turbo', { stage: 'oldCard' });
-  await expect(block(page)).toContainText('Для Turbo нужна видеокарта GTX 16, RTX 20 или новее, с памятью от 4 ГБ.');
+  await expect(block(page)).toContainText('нужна видеокарта NVIDIA GTX 16, RTX 20 или новее, с памятью от 4 ГБ.');
+  await harness(page, 'turbo', offer);
+  await above(block(page), usual(page));
+  // In Linux there is one model.
   await harness(page, 'turbo', null);
   await expect(block(page)).toHaveCount(0);
-  await expect(field).toHaveAccessibleDescription(NOTE);
+  await expect(usual(page)).toContainText('Работает');
+});
+
+test('Turbo from the settings brings the usual model first where there is none', async ({ page }) => {
+  await harness(page, 'recognition', { stage: 'offer', unopened: false, saved: 0, total: 486212372 });
+  await show(page, offer);
+  await openSettings(page);
+  await page.waitForTimeout(450);
+  await button(block(page), 'Установить Turbo · 2,7 ГБ').click();
+  await expect(block(page)).toContainText('Скачается сразу после обычной модели.');
+  await expect(usual(page)).toContainText('Скачиваю обычную модель');
+  await expect(button(usual(page), 'Отменить')).toBeEnabled();
+  expect(await commands(page)).toEqual(['turbo_action']);
+  await harness(page, 'recognition', null);
+  await expect(usual(page)).toContainText('Работает');
+  await expect(block(page)).toContainText('Скачиваю Turbo');
 });
 
 test('the smallest window holds the card and the room', async ({ page }) => {

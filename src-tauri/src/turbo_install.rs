@@ -216,7 +216,7 @@ mod tests {
     #[tokio::test]
     async fn what_the_check_says_of_another_model_is_not_said_of_turbo() {
         // The check goes on the model that works now, so its files are not those of Turbo.
-        for cause in [Cause::ModelBroken { model: "small".into(), own: true }, Cause::NoModel("small".into()), Cause::NoPackage("numpy".into()), Cause::DiedAtOnce, Cause::Other] {
+        for cause in [Cause::ModelBroken { own: true }, Cause::NoModel, Cause::NoPackage, Cause::DiedAtOnce, Cause::Other] {
             let folder = Folder::new();
             let site = site(&[]).await;
             let (end, _) = run(Install { check: refusal(cause.clone()), ..install(&folder, &site) }).await;

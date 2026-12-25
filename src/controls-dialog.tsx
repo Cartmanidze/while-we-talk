@@ -3,6 +3,7 @@ import { Icon } from './icons';
 import { ErrorBanner } from './error-banner';
 import { SourcePanel } from './source-panel';
 import { buttonLabel } from './model-choice';
+import { transcriber } from './recognition';
 import { WindowAppearancePanel } from './window-appearance-panel';
 import type { AppState, RunCommand, Settings } from './types';
 
@@ -12,6 +13,7 @@ export function ControlsDialog({ open, state, connected, pending, run, changingS
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const answering = buttonLabel(state);
+  const transcribing = transcriber(state);
   useLayoutEffect(() => { if (open) { if (!dialog.current?.open) dialog.current?.showModal(); } else dialog.current?.close(); }, [open, state.menuRequestId]);
   // The device lists are read again whenever the settings open: a headset may have been connected since.
   useEffect(() => { if (open && connected) void run('refresh_devices'); }, [open, connected, run]);
@@ -19,11 +21,19 @@ export function ControlsDialog({ open, state, connected, pending, run, changingS
     <div className="dialog-heading"><h2 id="controls-title">Настройки</h2><button className="icon-button" type="button" aria-label="Закрыть настройки" onClick={onClose}><Icon name="close" /></button></div>
     <ErrorBanner error={error} limits={limits} onDismiss={onDismissError} />
     <div className="controls-dialog-grid"><SourcePanel state={state} locked={!connected || state.listening || state.busy || state.summaryBusy || changingSettings || pending.has('start_listening') || pending.has('stop_listening')} change={onChange} />
-      <section className="sidebar-section answering-section" aria-labelledby="answering-title">
-        <div className="section-label" id="answering-title"><span>Кто отвечает</span></div>
-        <p>{answering.text}</p>{answering.hint && <p>{answering.hint}</p>}
-        <button className="button button-secondary" type="button" onClick={onModels}>Модели <Icon name="arrow" size={15} /></button>
-      </section></div>
+      <div className="choice-sections">
+        <section className="sidebar-section choice-section" aria-labelledby="answering-title">
+          <div className="section-label" id="answering-title"><span>Кто отвечает</span></div>
+          <p>{answering.text}</p>{answering.hint && <p>{answering.hint}</p>}
+          <button className="button button-secondary" type="button" onClick={onModels}>Модели <Icon name="arrow" size={15} /></button>
+        </section>
+        {/* In Linux there is one model, and a command brings it. */}
+        {state.platform !== 'linux' && <section className="sidebar-section choice-section" aria-labelledby="transcribing-title">
+          <div className="section-label" id="transcribing-title"><span>Расшифровка</span></div>
+          <p>{transcribing.text}</p>{transcribing.hint && <p>{transcribing.hint}</p>}
+          <button className="button button-secondary" type="button" onClick={onComponents}>Выбрать модель <Icon name="arrow" size={15} /></button>
+        </section>}
+      </div></div>
     {state.platform === 'linux'
       ? <p className="field-note">В Linux окно видно при демонстрации всего экрана. Для звонка выбери нужное окно в программе демонстрации.</p>
       : <WindowAppearancePanel settings={state.settings} applied={state.windowAppearanceApplied} connected={connected} run={run} />}

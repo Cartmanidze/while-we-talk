@@ -357,7 +357,14 @@ test('a service without its program leads to the path of the program', async ({ 
   await openModels(page);
   await press(page, 'Claude Code', 'Указать программу');
   await expect(dialog(page)).toBeHidden();
-  await expect(page.getByRole('dialog', { name: 'Программы и распознавание', exact: true })).toBeVisible();
+  const programs = page.getByRole('dialog', { name: 'Программы и распознавание', exact: true });
+  await expect(programs.getByRole('textbox', { name: 'Программа Claude Code', exact: true })).toBeInViewport({ ratio: 1 });
+  // Without such a need the paths are out of sight.
+  await programs.getByRole('button', { name: 'Закрыть', exact: true }).click();
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
+  await page.getByRole('dialog', { name: 'Настройки', exact: true }).getByRole('button', { name: 'Программы и распознавание', exact: true }).click();
+  await expect(programs).toBeVisible();
+  await expect(programs.getByRole('textbox', { name: 'Программа Claude Code', exact: true })).toBeHidden();
 });
 
 test('every state fits a small window', async ({ page }) => {

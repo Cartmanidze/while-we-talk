@@ -26,12 +26,14 @@ import { RoomRecoveryPanel } from './room-recovery-panel';
 import { RoomDeleteConfirm } from './room-delete-confirm';
 import { RoomTrashDialog } from './room-trash-dialog';
 import { RoomDeletionNotice } from './room-deletion-notice';
-import type { LinkedChat, ProviderId, RoomInfo, Settings, TurboAction } from './types';
+import type { LinkedChat, ProviderId, RoomInfo, Settings } from './types';
 import { nextRoomTab, type RoomTab } from './room-tabs';
 import { commandPending } from './command-pending';
 import { answerSetup, chosenService, summarySetup } from './model-choice';
 import { chatgptLimit, providerNames } from './provider-connection';
-import { cardView, type CardAction } from './recognition';
+import type { CardAction } from './card-view';
+import { asksToChoose, cardView } from './recognition';
+import { ModelRows } from './model-rows';
 import { turboCard } from './turbo';
 
 // Saving the preparation is not here: like the language of a room, it may happen during listening and answers.
@@ -41,8 +43,8 @@ export function App() {
   const { state, run, exportRoom, searchRooms, listChats, showServices, pending, connected, error, dismissError } = useAppState();
   const prepUnsaved = useRoomPrepUnsaved(state.activeRoomId ?? '', state.roomPrep);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  /** The card about recognition has opened the settings: they show the model at once. */
-  const [settingsOnModel, setSettingsOnModel] = useState(false);
+  /** The settings were opened for the path of a program that answers. */
+  const [settingsOnPrograms, setSettingsOnPrograms] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
   /** The service the window «Модели» is opened on. null: the chosen one. */
@@ -109,19 +111,18 @@ export function App() {
   const requestAnswer = useCallback((detailed = false) => { if (canAnswer) void run('request_answer', { detailed }); }, [canAnswer, run]);
   async function createRoom() { if (await run('create_room')) setFocusRequest(null); }
   function openModels(service: ProviderId | null) { setModelsListOpen(false); setControlsOpen(false); setSettingsOpen(false); setTrashOpen(false); setModelsFocus(service); setModelsOpen(true); }
-  function openComponents() { setControlsOpen(false); setModelsOpen(false); setTrashOpen(false); setSettingsOnModel(false); setSettingsOpen(true); }
-  function helpRecognition(action: CardAction) {
-    switch (action) {
+  function openComponents(programs: boolean) { setControlsOpen(false); setModelsOpen(false); setTrashOpen(false); setSettingsOnPrograms(programs); setSettingsOpen(true); }
+  /** A button of a card or of a model's row. */
+  function pressCard(action: CardAction) {
+    if ('turbo' in action) return void run('turbo_action', { action: action.turbo });
+    switch (action.usual) {
       case 'install': return void run('install_recognition', { fresh: false });
       case 'downloadAgain': return void run('install_recognition', { fresh: true });
       case 'cancel': return void run('cancel_recognition_install');
       case 'retry': return void run('retry_recognition');
-      case 'builtInPython': return void run('use_built_in_python');
       case 'journal': return void run('open_journal_folder');
-      case 'settings': setModelsListOpen(false); setSettingsOnModel(true); setSettingsOpen(true);
     }
   }
-  const pressTurbo = (action: TurboAction) => void run('turbo_action', { action });
   const openLicense = () => void run('open_nvidia_license');
   async function deleteRoom() {
     if (deletingRoom && !roomLocked && await run('trash_room', { roomId: deletingRoom.id })) setDeleteTarget(null);
@@ -177,8 +178,10 @@ export function App() {
       <RoomsPanel rooms={state.rooms} trashRooms={trashRooms} deletionNotice={state.deletionNotice ?? null} activeId={state.activeRoomId} locked={roomLocked} blockedReason={roomBlockedReason} creating={pending.has('create_room')} searchRooms={searchRooms} onCreate={() => void createRoom()} onOpen={(roomId, entryId) => void openRoom(roomId, entryId)} onPin={(roomId, pinned) => void run('pin_room', { roomId, pinned })} onDelete={setDeleteTarget} onOpenTrash={() => { setModelsListOpen(false); setTrashOpen(true); }} onModels={() => openModels(null)} onSettings={() => { setModelsListOpen(false); setControlsOpen(true); }} onHotkeys={() => { setModelsListOpen(false); setHotkeysOpen(true); }} />
       <main className="main-area rooms-main">
         <ErrorBanner error={error} limits={limits} onDismiss={dismissError} />
-        <RecognitionCard label="Распознавание речи" stage={state.recognition?.stage} view={state.recognition && cardView(state.recognition)} onAction={helpRecognition} />
-        <RecognitionCard label="Turbo" stage={turbo ? state.turbo?.stage : undefined} view={turbo} locked={state.turbo?.locked} onAction={pressTurbo} onLink={openLicense} />
+        <RecognitionCard label="Распознавание речи" stage={state.recognition?.stage} view={state.recognition && cardView(state.recognition, state.turbo)} onPress={pressCard}>
+          {asksToChoose(state.recognition, state.turbo) && <ModelRows state={state} onPress={pressCard} onLicense={openLicense} />}
+        </RecognitionCard>
+        <RecognitionCard label="Turbo" stage={turbo ? state.turbo?.stage : undefined} view={turbo} locked={state.turbo?.locked} onPress={pressCard} onLink={openLicense} />
         <RoomDeletionNotice room={trashRooms.find(room => room.id === state.deletionNotice)} locked={roomLocked} restoring={pending.has('restore_room')} onRestore={restoreRoom} />
         {deletingRoom && <RoomDeleteConfirm room={deletingRoom} locked={roomLocked} deleting={pending.has('trash_room')} onDelete={() => void deleteRoom()} onCancel={() => setDeleteTarget(null)} />}
         <RoomRecoveryPanel recoveries={state.roomRecoveries ?? []} notice={state.recoveryNotice ?? null} locked={roomLocked} recovering={pending.has('recover_room')} onRecover={recoverRoom} />
@@ -219,11 +222,11 @@ export function App() {
           </>}
       </main>
     </div>
-    <ControlsDialog open={controlsOpen} state={state} connected={connected} pending={pending} run={run} changingSettings={changingSettings} error={error} limits={limits} onDismissError={dismissError} onChange={settings => void updateSettings(settings)} onClose={() => setControlsOpen(false)} onComponents={openComponents} onModels={() => openModels(null)} onHotkeys={() => setHotkeysOpen(true)} />
-    <ModelsDialog open={modelsOpen} focus={modelsFocus} state={state} connected={connected} pending={pending} run={run} error={error} limits={limits} onDismissError={dismissError} onClose={() => setModelsOpen(false)} onPrograms={openComponents} />
+    <ControlsDialog open={controlsOpen} state={state} connected={connected} pending={pending} run={run} changingSettings={changingSettings} error={error} limits={limits} onDismissError={dismissError} onChange={settings => void updateSettings(settings)} onClose={() => setControlsOpen(false)} onComponents={() => openComponents(false)} onModels={() => openModels(null)} onHotkeys={() => setHotkeysOpen(true)} />
+    <ModelsDialog open={modelsOpen} focus={modelsFocus} state={state} connected={connected} pending={pending} run={run} error={error} limits={limits} onDismissError={dismissError} onClose={() => setModelsOpen(false)} onPrograms={() => openComponents(true)} />
     <LinkChatDialog open={chatsOpen} linked={state.linkedChats} service={nobody ? null : providerNames[state.settings.provider]} pending={pending} listChats={listChats} error={error} limits={limits} onDismissError={dismissError} onLink={chat => void changeChat('link_chat', chat)} onUnlink={chat => void changeChat('unlink_chat', chat)} onClose={() => setChatsOpen(false)} />
     <RoomTrashDialog open={trashOpen} rooms={trashRooms} locked={roomLocked} lockedReason={roomBlockedReason} restoring={pending.has('restore_room')} error={error} limits={limits} onDismissError={dismissError} onRestore={restoreRoom} onClose={() => setTrashOpen(false)} />
-    <SettingsDialog turbo={state.turbo} onTurbo={pressTurbo} onLicense={openLicense} linux={state.platform === 'linux'} open={settingsOpen} onModel={settingsOnModel} settings={state.settings} audioStatus={state.audioReady ? state.audioStatus : undefined} locked={!connected || state.listening || state.busy || state.summaryBusy || changingSettings} lockedReason={!connected ? 'Подожди, пока приложение откроется.' : 'Останови расшифровку и дождись окончания запроса.'} saving={pending.has('update_settings')} error={error} limits={limits} onDismissError={dismissError} onClose={() => setSettingsOpen(false)} onSave={updateSettings} />
+    <SettingsDialog state={state} onPress={pressCard} onLicense={openLicense} open={settingsOpen} onPrograms={settingsOnPrograms} locked={!connected || state.listening || state.busy || state.summaryBusy || changingSettings} lockedReason={!connected ? 'Подожди, пока приложение откроется.' : 'Останови расшифровку и дождись окончания запроса.'} saving={pending.has('update_settings')} error={error} limits={limits} onDismissError={dismissError} onClose={() => setSettingsOpen(false)} onSave={updateSettings} />
     <HotkeysDialog open={hotkeysOpen} hotkeyError={state.hotkeyError} onClose={() => setHotkeysOpen(false)} />
   </div>;
 }

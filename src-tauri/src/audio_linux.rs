@@ -228,13 +228,11 @@ mod tests {
             .any(|d| d.id == "wwt_test_output.monitor"));
         let mut whisper = crate::transcription::Transcriber::new(&crate::transcription::Start {
             python: Path::new(&python),
-            built_in: false,
-            cache: Path::new(""),
+            cache: None,
             worker: &Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/whisper_worker.py"),
-            cuda: "",
             graphics: None,
             models: None,
-            model: "auto",
+            model: crate::recognition::OWN_MODEL,
         })
         .unwrap();
         whisper.warmup().unwrap();

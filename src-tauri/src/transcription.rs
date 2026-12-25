@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use crate::core::SpeechLanguage;
 use crate::journal::RAW_LIMIT;
-use crate::recognition::{cause_of, is_auto, Cause, StartFailure};
+use crate::recognition::{cause_of, Cause, StartFailure};
 use crate::turbo::Graphics;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -20,15 +20,10 @@ use windows::Win32::System::Diagnostics::Debug::{GetErrorMode, SetErrorMode, SEM
 pub struct WarmupResult {
     pub load_seconds: f64,
     pub warmup_seconds: f64,
-    /// The model that was actually loaded: the automatic choice depends on what is downloaded.
-    #[serde(default)]
     pub model: String,
     /// The way in which the graphics card read the phrase of the check. Only with the libraries of the app.
     #[serde(default)]
     pub way: Option<String>,
-    /// The worker runs on the graphics card. It has said so in its first message.
-    #[serde(skip)]
-    pub graphics_card: bool,
 }
 
 fn transcribe_header(samples: usize, hint: &str, language: SpeechLanguage) -> Value {
@@ -67,52 +62,17 @@ fn encode_audio(samples: &[f32]) -> Result<Vec<u8>, String> {
 #[derive(Clone, Copy)]
 pub struct Start<'a> {
     pub python: &'a Path,
-    /// The Python that came with the app. It keeps its compiled files in `cache`, so nothing is written beside the app.
-    pub built_in: bool,
-    pub cache: &'a Path,
+    /// Where the Python that came with the app keeps its compiled files, so that nothing is written beside the app.
+    pub cache: Option<&'a Path>,
     pub worker: &'a Path,
-    /// The folder with the NVIDIA libraries, or "auto": the processor.
-    pub cuda: &'a str,
-    /// Turbo on the libraries of the app. `cuda` is not read then.
+    /// Turbo on the libraries of the app. Without it the worker runs on the processor.
     pub graphics: Option<&'a Graphics>,
     /// The app's own models. The worker looks there first.
     pub models: Option<&'a Path>,
-    /// "auto", a Whisper model name or a folder with a converted model.
     pub model: &'a str,
 }
 
-/// How the worker runs.
-#[derive(Debug, PartialEq)]
-struct Launch {
-    /// The folder with the NVIDIA libraries. Without it the worker runs on the processor.
-    cuda: Option<PathBuf>,
-    /// What the user should know about how recognition runs.
-    notice: Option<String>,
-}
-
-/// The start of the notice shown when recognition runs without the graphics card.
-pub const PROCESSOR_NOTICE: &str = "Распознавание идёт на процессоре, медленнее обычного.";
-
-/// Whether the folder holds the NVIDIA libraries: the worker loads exactly these two folders.
-pub fn has_nvidia_libraries(folder: &Path) -> bool {
-    ["cublas", "cudnn"].iter().all(|name| folder.join("nvidia").join(name).join("bin").is_dir())
-}
-
-fn launch_plan(start: &Start) -> Result<Launch, StartFailure> {
-    let Start { python, worker, cuda, .. } = *start;
-    for (file, cause) in [(python, Cause::NoPython), (worker, Cause::NoWorker)] {
-        if !file.is_file() { return Err(StartFailure { cause, raw: file.display().to_string() }); }
-    }
-    if let Some(graphics) = start.graphics { return Ok(Launch { cuda: Some(graphics.folder.clone()), notice: None }); }
-    // Linux runs Whisper on the processor. In Windows the graphics card is for those who chose its folder.
-    if cfg!(target_os = "linux") || is_auto(cuda) { return Ok(Launch { cuda: None, notice: None }); }
-    let folder = PathBuf::from(cuda);
-    // A moved or empty folder must not switch recognition off.
-    if has_nvidia_libraries(&folder) { return Ok(Launch { cuda: Some(folder), notice: None }); }
-    Ok(Launch { cuda: None, notice: Some(format!("{PROCESSOR_NOTICE} Библиотеки NVIDIA не найдены в папке {}. Укажи верную папку: «Настройки» → «Программы и распознавание» → «Распознавание речи» → «Папка с библиотеками NVIDIA».", folder.display())) })
-}
-
-/// The keys of Python itself, the first on the command line. `cache`: where the built-in one keeps its compiled files.
+/// The keys of Python itself, the first on the command line. `cache`: see `Start`.
 pub fn python_keys(cache: Option<&Path>) -> Vec<OsString> {
     let mut keys: Vec<OsString> = vec!["-X".into(), "utf8".into()];
     if let Some(folder) = cache {
@@ -123,15 +83,14 @@ pub fn python_keys(cache: Option<&Path>) -> Vec<OsString> {
     keys
 }
 
-/// What follows the Python on the command line. `cuda`: the folder with the NVIDIA libraries that are there.
-fn arguments(start: &Start, cuda: Option<&Path>) -> Vec<OsString> {
-    let mut line = python_keys(start.built_in.then_some(start.cache));
-    line.extend(["-u".into(), start.worker.into()]);
-    for (key, folder) in [("--cuda-lib-dir", cuda), ("--models-dir", start.models)] {
-        if let Some(folder) = folder { line.extend([key.into(), folder.into()]); }
+/// What follows the Python on the command line.
+fn arguments(start: &Start) -> Vec<OsString> {
+    let mut line = python_keys(start.cache);
+    line.extend(["-u".into(), start.worker.into(), "--model".into(), start.model.into()]);
+    if let Some(folder) = start.models { line.extend(["--models-dir".into(), folder.into()]); }
+    if let Some(graphics) = start.graphics {
+        line.extend(["--cuda-lib-dir".into(), graphics.folder.as_os_str().into(), "--ways".into(), graphics.ways.as_str().into()]);
     }
-    line.extend(["--model".into(), start.model.trim().into()]);
-    if let Some(graphics) = start.graphics { line.extend(["--ways".into(), graphics.ways.as_str().into()]); }
     line
 }
 
@@ -271,20 +230,19 @@ pub struct Transcriber {
     input: Sender<Vec<u8>>,
     output: [Mutex<Receiver<Reply>>; 2],
     errors: Tail,
-    /// The one the warm-up has loaded.
-    model: String,
     parallel: bool,
     reader: Option<JoinHandle<()>>,
     healthy: AtomicBool,
-    notice: Option<String>,
     graphics_card: bool,
 }
 
 impl Transcriber {
     pub fn new(start: &Start) -> Result<Self, StartFailure> {
-        let launch = launch_plan(start)?;
+        for (file, cause) in [(start.python, Cause::NoPython), (start.worker, Cause::NoWorker)] {
+            if !file.is_file() { return Err(StartFailure { cause, raw: file.display().to_string() }); }
+        }
         let mut command = Command::new(start.python);
-        command.args(arguments(start, launch.cuda.as_deref()));
+        command.args(arguments(start));
         command.env("PYTHONUTF8", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = quiet(&mut command).spawn().map_err(|error| StartFailure { cause: Cause::NotStarted, raw: format!("{}: {error}", start.python.display()) })?;
         let mut stdin = child.stdin.take().expect("the input is a pipe");
@@ -319,8 +277,8 @@ impl Transcriber {
             }
         });
         let mut worker = Self { child: Mutex::new(child), failed: Mutex::new(None), input,
-            output: [Mutex::new(first), Mutex::new(second)], errors, model: String::new(), parallel: false,
-            reader: Some(reader), healthy: AtomicBool::new(true), notice: launch.notice, graphics_card: false };
+            output: [Mutex::new(first), Mutex::new(second)], errors, parallel: false,
+            reader: Some(reader), healthy: AtomicBool::new(true), graphics_card: false };
         let ready = worker.receive(&worker.output[0].lock().unwrap(), "ready", Duration::from_secs(15));
         let ready = ready.map_err(|trouble| worker.start_failure(&trouble, false))?;
         worker.graphics_card = runs_on_graphics_card(&ready);
@@ -338,13 +296,8 @@ impl Transcriber {
         Some(self.start_failure(&trouble, true))
     }
 
-    /// What the user should know about how recognition runs, such as running without the graphics card.
-    pub fn notice(&self) -> Option<&str> { self.notice.as_deref() }
-
     /// Whether the worker runs on the graphics card: only there a phrase is decoded ahead of its pause.
     pub fn on_graphics_card(&self) -> bool { self.graphics_card }
-    pub fn model(&self) -> &str { &self.model }
-
     pub fn parallel(&self) -> bool { self.parallel }
     pub fn healthy(&self) -> bool { self.healthy.load(Ordering::Acquire) }
 
@@ -384,12 +337,10 @@ impl Transcriber {
         let value = reply.map_err(|trouble| self.start_failure(&trouble, true))?;
         self.parallel = self.graphics_card && value["parallel"].as_bool().unwrap_or(false);
         let unclear = |words: &str| StartFailure { cause: Cause::Other, raw: words.into() };
-        let mut result: WarmupResult = serde_json::from_value(value).map_err(|_| unclear("Whisper вернул неверные параметры прогрева"))?;
-        result.graphics_card = self.graphics_card;
+        let result: WarmupResult = serde_json::from_value(value).map_err(|_| unclear("Whisper вернул неверные параметры прогрева"))?;
         if !result.load_seconds.is_finite() || !result.warmup_seconds.is_finite() || result.load_seconds < 0.0 || result.warmup_seconds < 0.0 {
             return Err(unclear("Whisper вернул некорректное время прогрева"));
         }
-        self.model = result.model.clone();
         Ok(result)
     }
 
@@ -433,13 +384,13 @@ impl Drop for Transcriber {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use crate::turbo::Graphics;
+    use std::path::PathBuf;
     #[test]
     fn encodes_binary_pcm_without_json_expansion() {
         assert_eq!(encode_audio(&[0.25, -0.5]).unwrap(), [0.25_f32.to_le_bytes(), (-0.5_f32).to_le_bytes()].concat());
     }
     #[test]
-    #[ignore = "Runs the real Whisper worker. Needs WWT_TEST_PYTHON and WWT_TEST_SPEECH_F32 (16 kHz mono f32le). On Windows WWT_TEST_CUDA names the NVIDIA libraries; without them the worker runs on the processor. Optional: WWT_TEST_MODEL, WWT_TEST_MODELS (the folder of the app's own models), WWT_TEST_HINT, WWT_TEST_LANGUAGE (ru, en or ru+en; ru by default)."]
+    #[ignore = "Runs the real Whisper worker. Needs WWT_TEST_PYTHON and WWT_TEST_SPEECH_F32 (16 kHz mono f32le). On Windows WWT_TEST_CUDA names the libraries of NVIDIA the app has downloaded; without them the worker runs on the processor. Optional: WWT_TEST_MODEL (small by default), WWT_TEST_MODELS (the folder of the app's own models), WWT_TEST_HINT, WWT_TEST_LANGUAGE (ru, en or ru+en; ru by default)."]
     fn a_recording_goes_through_phrase_splitting_and_whisper() {
         let (whisper, samples, hint, language) = real_whisper();
         let mut heard = 0;
@@ -477,16 +428,17 @@ pub mod tests {
         let bytes = std::fs::read(variable("WWT_TEST_SPEECH_F32")).expect("WWT_TEST_SPEECH_F32 must name a recording");
         let samples: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
         let worker = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/whisper_worker.py");
-        let or_auto = |name: &str| Some(variable(name)).filter(|value| !value.is_empty()).unwrap_or_else(|| "auto".into());
-        let (python, cuda, models, model) = (PathBuf::from(variable("WWT_TEST_PYTHON")), or_auto("WWT_TEST_CUDA"), variable("WWT_TEST_MODELS"), or_auto("WWT_TEST_MODEL"));
+        let given = |name: &str| Some(variable(name)).filter(|value| !value.is_empty());
+        let (python, models) = (PathBuf::from(variable("WWT_TEST_PYTHON")), given("WWT_TEST_MODELS").map(PathBuf::from));
+        let graphics = given("WWT_TEST_CUDA").map(|folder| Graphics { folder: folder.into(), ways: "int8_float16,int8_float32".into() });
+        let model = given("WWT_TEST_MODEL").unwrap_or_else(|| "small".into());
         // The set that prepare-whisper.ps1 made has its mark beside the Python.
-        let built_in = python.with_file_name("set.json").is_file();
-        let mut whisper = Transcriber::new(&Start { python: &python, built_in, cache: &std::env::temp_dir().join("wwt-whisper-cache"), worker: &worker,
-            cuda: &cuda, graphics: None, models: Some(Path::new(&models)).filter(|folder| !folder.as_os_str().is_empty()), model: &model }).unwrap();
+        let cache = python.with_file_name("set.json").is_file().then(|| std::env::temp_dir().join("wwt-whisper-cache"));
+        let mut whisper = Transcriber::new(&Start { python: &python, cache: cache.as_deref(), worker: &worker, graphics: graphics.as_ref(),
+            models: models.as_deref(), model: &model }).unwrap();
         let loaded = whisper.warmup().unwrap();
-        println!("model: {} (loaded in {:.1} s), on the graphics card: {}, notice: {:?}", loaded.model,
-            loaded.load_seconds + loaded.warmup_seconds, whisper.on_graphics_card(), whisper.notice());
-        assert!(!loaded.model.is_empty(), "The worker must report the model it loaded");
+        println!("model: {} (loaded in {:.1} s), on the graphics card: {}", loaded.model, loaded.load_seconds + loaded.warmup_seconds, whisper.on_graphics_card());
+        assert_eq!(loaded.model, model, "The worker must report the model it loaded");
         let language = match variable("WWT_TEST_LANGUAGE").as_str() { "en" => SpeechLanguage::En, "ru+en" => SpeechLanguage::RuEn, _ => SpeechLanguage::Ru };
         (whisper, samples, variable("WWT_TEST_HINT"), language)
     }
@@ -510,7 +462,7 @@ pub mod tests {
     }
     #[test]
     fn the_worker_tells_whether_it_runs_on_the_graphics_card() {
-        assert!(runs_on_graphics_card(&json!({"type":"ready","engine":"faster-whisper","device":"cuda","model":"auto"})));
+        assert!(runs_on_graphics_card(&json!({"type":"ready","engine":"faster-whisper","device":"cuda","model":"small"})));
         assert!(!runs_on_graphics_card(&json!({"type":"ready","device":"cpu"})));
         assert!(!runs_on_graphics_card(&json!({"type":"ready"})));
     }
@@ -559,50 +511,27 @@ pub mod tests {
         assert!(encode_audio(&[f32::INFINITY]).is_err());
         assert!(encode_audio(&vec![0.1; 320001]).is_err());
     }
-    /// The command line of a start, its arguments divided by `|`.
-    fn line(start: &Start, cuda: Option<&str>) -> String {
-        arguments(start, cuda.map(Path::new)).iter().map(|part| part.to_string_lossy().into_owned()).collect::<Vec<_>>().join("|")
-    }
     #[test]
-    fn the_built_in_python_keeps_its_compiled_files_out_of_the_app() {
-        let built_in = Start { python: Path::new("python"), built_in: true, cache: Path::new("cache"), worker: Path::new("worker.py"),
-            cuda: "auto", graphics: None, models: Some(Path::new("models")), model: " auto " };
-        assert_eq!(line(&built_in, None), "-X|utf8|-X|pycache_prefix=cache|-u|worker.py|--models-dir|models|--model|auto");
-        // One's own Python starts as before, only with the folder of models.
-        let own = Start { built_in: false, ..built_in };
-        assert_eq!(line(&own, None), "-X|utf8|-u|worker.py|--models-dir|models|--model|auto");
-        assert_eq!(line(&own, Some("nvidia")), "-X|utf8|-u|worker.py|--cuda-lib-dir|nvidia|--models-dir|models|--model|auto");
-        let linux = Start { models: None, ..own };
-        assert_eq!(line(&linux, None), "-X|utf8|-u|worker.py|--model|auto");
+    fn the_command_line_says_what_to_run_and_where() {
+        let line = |start: &Start| arguments(start).iter().map(|part| part.to_string_lossy().into_owned()).collect::<Vec<_>>().join("|");
+        // The Python of the app keeps its compiled files out of the folder of the app.
+        let windows = Start { python: Path::new("python"), cache: Some(Path::new("cache")), worker: Path::new("worker.py"), graphics: None,
+            models: Some(Path::new("models")), model: "small" };
+        assert_eq!(line(&windows), "-X|utf8|-X|pycache_prefix=cache|-u|worker.py|--model|small|--models-dir|models");
+        let linux = Start { cache: None, models: None, ..windows };
+        assert_eq!(line(&linux), "-X|utf8|-u|worker.py|--model|small");
         // With the libraries of the app the worker checks the card itself and tries these ways.
         let graphics = Graphics { folder: "libraries".into(), ways: "int8_float16,int8_float32".into() };
-        let turbo = Start { graphics: Some(&graphics), ..built_in };
-        assert_eq!(line(&turbo, Some("libraries")),
-            "-X|utf8|-X|pycache_prefix=cache|-u|worker.py|--cuda-lib-dir|libraries|--models-dir|models|--model|auto|--ways|int8_float16,int8_float32");
-    }
-    #[test]
-    fn turbo_runs_on_the_libraries_of_the_app_and_does_not_read_the_folder_of_the_settings() {
-        let python = std::env::current_exe().unwrap();
-        let worker = bundled_worker();
-        // This folder has neither all the libraries of one's own folder nor has to: `turbo.rs` has looked at them.
-        let graphics = Graphics { folder: "libraries of the app".into(), ways: "int8_float16".into() };
-        for cuda in ["auto", "a folder of one's own"] {
-            let turbo = Start { graphics: Some(&graphics), ..start_with(&python, &worker, cuda) };
-            assert_eq!(launch_plan(&turbo), Ok(Launch { cuda: Some("libraries of the app".into()), notice: None }), "{cuda}");
-        }
-        let lost = scratch("python").join("python.exe");
-        let turbo = Start { graphics: Some(&graphics), ..start_with(&lost, &worker, "auto") };
-        assert_eq!(launch_plan(&turbo).unwrap_err().cause, Cause::NoPython);
+        let turbo = Start { graphics: Some(&graphics), model: "large-v3-turbo-fast", ..windows };
+        assert_eq!(line(&turbo), "-X|utf8|-X|pycache_prefix=cache|-u|worker.py|--model|large-v3-turbo-fast|--models-dir|models|--cuda-lib-dir|libraries|--ways|int8_float16,int8_float32");
     }
     fn scratch(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("wwt-launch-{name}-{:032x}", rand::random::<u128>()))
     }
     fn bundled_worker() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/whisper_worker.py") }
-    fn start_with<'a>(python: &'a Path, worker: &'a Path, cuda: &'a str) -> Start<'a> {
-        Start { python, built_in: false, cache: Path::new("cache"), worker, cuda, graphics: None, models: None, model: "auto" }
+    fn start_with<'a>(python: &'a Path, worker: &'a Path) -> Start<'a> {
+        Start { python, cache: Some(Path::new("cache")), worker, graphics: None, models: None, model: "small" }
     }
-    /// What the app does about a start with this Python, worker and folder with the NVIDIA libraries.
-    fn plan(python: &Path, worker: &Path, cuda: &str) -> Result<Launch, StartFailure> { launch_plan(&start_with(python, worker, cuda)) }
     /// A program that stands in for Python: a command file in Windows, a script of `sh` elsewhere. It lies alone in a new folder.
     pub fn stand_in(windows: &str, elsewhere: &str) -> PathBuf {
         let folder = scratch("stand-in");
@@ -623,7 +552,7 @@ pub mod tests {
     /// Why the warm-up of a stand-in failed. It has said that it is ready before.
     fn warmup_failure(windows: &str, elsewhere: &str) -> StartFailure {
         let program = stand_in(windows, elsewhere);
-        let started = Transcriber::new(&start_with(&program, &bundled_worker(), "auto"));
+        let started = Transcriber::new(&start_with(&program, &bundled_worker()));
         let failure = started.expect("it says that it is ready").warmup().unwrap_err();
         std::fs::remove_dir_all(program.parent().unwrap()).unwrap();
         failure
@@ -631,7 +560,7 @@ pub mod tests {
     #[test]
     fn what_the_process_wrote_before_its_end_goes_to_the_journal() {
         // The file of these tests stands in for Python: it does not know the key `-X`, says so and ends at once.
-        let failure = Transcriber::new(&start_with(&std::env::current_exe().unwrap(), &bundled_worker(), "auto")).err().unwrap();
+        let failure = Transcriber::new(&start_with(&std::env::current_exe().unwrap(), &bundled_worker())).err().unwrap();
         assert_eq!(failure.cause, Cause::DiedAtOnce);
         assert!(failure.raw.contains("101") && failure.raw.contains('X'), "{}", failure.raw);
     }
@@ -647,23 +576,23 @@ pub mod tests {
     }
     #[test]
     fn the_worker_names_the_cause_itself() {
-        let told = r#"{"type":"error","code":"no_memory","model":"medium","own":false,"message":"mkl_malloc: failed to allocate memory"}"#;
+        let told = r#"{"type":"error","code":"no_memory","own":false,"message":"mkl_malloc: failed to allocate memory"}"#;
         let failure = warmup_failure(
             &format!("@echo off\necho {{\"type\":\"ready\"}}\nset /p line=\necho {told}\n"),
             &format!("#!/bin/sh\necho '{{\"type\":\"ready\"}}'\nread line\necho '{told}'\n"));
-        assert_eq!(failure.cause, Cause::NoMemory { model: "medium".into(), own: false });
+        assert_eq!(failure.cause, Cause::NoMemory);
         assert!(failure.raw.starts_with("mkl_malloc: failed to allocate memory"), "{}", failure.raw);
     }
     /// Runs `ask` on a stand-in that is ready and warm, and does this after the line of the next request.
     fn with_a_warm_worker(windows: &str, elsewhere: &str, ask: impl Fn(&Transcriber)) {
         const READY: &str = r#"{"type":"ready","device":"cuda"}"#;
-        const WARM: &str = r#"{"type":"warmup","load_seconds":2,"warmup_seconds":1,"model":"large-v3-turbo","way":"int8_float16"}"#;
+        const WARM: &str = r#"{"type":"warmup","load_seconds":2,"warmup_seconds":1,"model":"large-v3-turbo-fast","way":"int8_float16"}"#;
         let program = stand_in(
             &format!("@echo off\necho {READY}\nset /p line=\necho {WARM}\nset /p line=\n{windows}\n"),
             &format!("#!/bin/sh\necho '{READY}'\nread line\necho '{WARM}'\nread line\n{elsewhere}\n"));
-        let mut worker = Transcriber::new(&start_with(&program, &bundled_worker(), "auto")).expect("it says that it is ready");
+        let mut worker = Transcriber::new(&start_with(&program, &bundled_worker())).expect("it says that it is ready");
         let warmup = worker.warmup().expect("it says that it is warm");
-        assert_eq!((warmup.graphics_card, warmup.way.as_deref(), worker.model()), (true, Some("int8_float16"), "large-v3-turbo"));
+        assert_eq!((worker.on_graphics_card(), warmup.way.as_deref(), warmup.model.as_str()), (true, Some("int8_float16"), "large-v3-turbo-fast"));
         assert_eq!(worker.failure(), None, "it works");
         ask(&worker);
         drop(worker);
@@ -751,53 +680,15 @@ pub mod tests {
         assert_eq!(raw_text(&words, None, &"я\n".repeat(limit)).chars().count(), limit - 10 + 1 + 9);
         assert_eq!(raw_text(&"ю".repeat(limit + 50), None, "ошибка").chars().count(), limit);
     }
-    #[cfg(windows)]
-    #[test]
-    fn without_a_chosen_nvidia_folder_nothing_is_said_about_the_graphics_card() {
-        for word in ["auto", " Auto "] {
-            assert_eq!(plan(&std::env::current_exe().unwrap(), &bundled_worker(), word), Ok(Launch { cuda: None, notice: None }), "{word:?}");
-        }
-    }
-    #[cfg(windows)]
-    #[test]
-    fn without_the_nvidia_libraries_recognition_starts_on_the_processor_and_names_the_folder_to_fix() {
-        // A reinstall that wipes the settings brings back a default folder that may not exist.
-        let python = std::env::current_exe().unwrap();
-        let missing = scratch("missing");
-        let empty = scratch("empty");
-        std::fs::create_dir_all(&empty).unwrap();
-        // Whisper needs both libraries on the graphics card.
-        let partial = scratch("partial");
-        std::fs::create_dir_all(partial.join("nvidia/cublas/bin")).unwrap();
-        let launches = [&missing, &empty, &partial].map(|folder| plan(&python, &bundled_worker(), folder.to_str().unwrap()));
-        std::fs::remove_dir_all(&empty).unwrap();
-        std::fs::remove_dir_all(&partial).unwrap();
-        for (folder, launch) in [&missing, &empty, &partial].into_iter().zip(launches) {
-            let launch = launch.unwrap();
-            assert_eq!(launch.cuda, None);
-            let notice = launch.notice.expect("the user must learn why the graphics card is not used");
-            assert!(notice.contains(&folder.display().to_string()), "{notice}");
-            assert!(notice.contains("«Папка с библиотеками NVIDIA»"), "{notice}");
-        }
-    }
-    #[cfg(windows)]
-    #[test]
-    fn a_folder_with_the_nvidia_libraries_starts_recognition_on_the_graphics_card() {
-        let python = std::env::current_exe().unwrap();
-        let cuda = scratch("cuda");
-        for name in ["cublas", "cudnn"] { std::fs::create_dir_all(cuda.join("nvidia").join(name).join("bin")).unwrap(); }
-        let launch = plan(&python, &bundled_worker(), cuda.to_str().unwrap());
-        std::fs::remove_dir_all(&cuda).unwrap();
-        assert_eq!(launch, Ok(Launch { cuda: Some(cuda), notice: None }));
-    }
     #[test]
     fn a_missing_python_or_worker_is_named_in_the_message() {
         let python = std::env::current_exe().unwrap();
         let lost_python = scratch("python").join("python.exe");
         let lost_worker = scratch("worker").join("whisper_worker.py");
-        let failure = |cause, path: &Path| Err(StartFailure { cause, raw: path.display().to_string() });
-        assert_eq!(plan(&lost_python, &bundled_worker(), "auto"), failure(Cause::NoPython, &lost_python));
-        assert_eq!(plan(&python, &lost_worker, "auto"), failure(Cause::NoWorker, &lost_worker));
+        let failure = |cause, path: &Path| Some(StartFailure { cause, raw: path.display().to_string() });
+        let told = |python: &Path, worker: &Path| Transcriber::new(&start_with(python, worker)).err();
+        assert_eq!(told(&lost_python, &bundled_worker()), failure(Cause::NoPython, &lost_python));
+        assert_eq!(told(&python, &lost_worker), failure(Cause::NoWorker, &lost_worker));
     }
     /// Windows has one error mode for the whole process. A test that clears it waits for the other one: in between Windows
     /// would show a window about the broken program, and all the tests would wait until somebody closes it.
@@ -811,7 +702,7 @@ pub mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let program = folder.join("python.exe");
         std::fs::write(&program, "not a program").unwrap();
-        let failure = Transcriber::new(&start_with(&program, &bundled_worker(), "auto")).err().unwrap();
+        let failure = Transcriber::new(&start_with(&program, &bundled_worker())).err().unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(failure.cause, Cause::NotStarted);
         // The number depends on what is in the file.
@@ -831,7 +722,7 @@ pub mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let python = folder.join("python.exe");
         std::fs::write(&python, program).unwrap();
-        let failure = Transcriber::new(&start_with(&python, &bundled_worker(), "auto")).err().unwrap();
+        let failure = Transcriber::new(&start_with(&python, &bundled_worker())).err().unwrap();
         // The system may hold the file of a program for a moment after its end.
         let _ = std::fs::remove_dir_all(&folder);
         assert_eq!(failure.cause, Cause::DiedAtOnce, "{}", failure.raw);

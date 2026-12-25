@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, path::Path, time::Instant};
-use crate::recognition::{Card, AUTO};
+use crate::recognition::Card;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -17,10 +17,6 @@ pub struct Settings {
     pub antigravity_path: String,
     #[serde(default = "default_claude_path")]
     pub claude_path: String,
-    /// The Python that runs Whisper. In Windows "auto" is the one that came with the app.
-    pub python_path: String,
-    /// The folder with the NVIDIA libraries. In Windows "auto" leaves recognition to the processor.
-    pub cuda_lib_path: String,
     #[serde(default)]
     pub chatgpt_model: Option<String>,
     #[serde(default)]
@@ -38,10 +34,6 @@ pub struct Settings {
     pub hide_from_capture: bool,
     #[serde(default = "default_window_opacity")]
     pub window_opacity: u8,
-    /// Which Whisper model to load: "auto" for the best one already downloaded, a model
-    /// name, or a folder with a converted model.
-    #[serde(default = "default_whisper_model")]
-    pub whisper_model: String,
     /// Names and terms the recogniser should expect, as the user would write them.
     #[serde(default)]
     pub whisper_hint: String,
@@ -54,14 +46,9 @@ pub struct Settings {
 const SERVICES: [&str; 3] = ["chatgpt", "antigravity", "claude"];
 const DEVICE_CHOICE_VERSION: u8 = 1;
 const MAX_HINT_CHARS: usize = 400;
-/// What versions up to 0.10.0 wrote as the Python and as the end of the folder with the NVIDIA libraries without
-/// asking anyone. Both were true only on the computer of the developer.
-const OLD_PYTHON: &str = r"C:\Python314\python.exe";
-const OLD_NVIDIA: &str = "identityproxy-feasibility-check/whisper/cuda-libs";
 
 fn default_hide_from_capture() -> bool { cfg!(windows) }
 fn default_window_opacity() -> u8 { 100 }
-fn default_whisper_model() -> String { "auto".into() }
 fn default_claude_path() -> String {
     #[cfg(target_os = "linux")]
     return linux_cli("claude");
@@ -86,19 +73,10 @@ impl Settings {
             #[cfg(target_os = "linux")]
             antigravity_path: linux_cli("agy"),
             claude_path: default_claude_path(),
-            #[cfg(windows)]
-            python_path: AUTO.into(),
-            #[cfg(target_os = "linux")]
-            python_path: std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
-                .join(".local/share/while-we-talk/whisper/bin/python").to_string_lossy().into(),
-            #[cfg(windows)]
-            cuda_lib_path: AUTO.into(),
-            #[cfg(target_os = "linux")]
-            cuda_lib_path: String::new(),
             chatgpt_model: None, antigravity_model: None, claude_model: None,
             chatgpt_translation_model: None, antigravity_translation_model: None, claude_translation_model: None,
             hide_from_capture: default_hide_from_capture(), window_opacity: 100,
-            whisper_model: default_whisper_model(), whisper_hint: String::new(),
+            whisper_hint: String::new(),
             device_choice_version: DEVICE_CHOICE_VERSION,
         }
     }
@@ -131,16 +109,17 @@ impl Settings {
         }
         Some(settings)
     }
-    /// Paths the app once wrote by itself give way to `auto` where nothing lies behind them. True: something changed.
-    pub fn forget_old_paths(&mut self, is_file: impl Fn(&Path) -> bool, has_nvidia: impl Fn(&Path) -> bool) -> bool {
-        if !cfg!(windows) { return false; }
-        let (python, nvidia) = (Path::new(&self.python_path), Path::new(&self.cuda_lib_path));
-        // Windows takes `/` and `\` for the same, and so does the comparison of paths.
-        let lost_python = python == Path::new(OLD_PYTHON) && !is_file(python);
-        let lost_nvidia = nvidia.ends_with(OLD_NVIDIA) && !has_nvidia(nvidia);
-        if lost_python { self.python_path = AUTO.into(); }
-        if lost_nvidia { self.cuda_lib_path = AUTO.into(); }
-        lost_python || lost_nvidia
+    /// What goes into the settings file. Versions up to 0.11.0 do not open a file without the paths of recognition, so it
+    /// has the ones that name the parts of the app. This version reads none of them.
+    pub fn to_file(&self) -> serde_json::Result<Vec<u8>> {
+        let mut file = serde_json::to_value(self)?;
+        #[cfg(windows)]
+        let python = "auto";
+        #[cfg(target_os = "linux")]
+        let python = crate::recognition::linux_python().to_string_lossy().into_owned();
+        file["pythonPath"] = python.into();
+        file["cudaLibPath"] = "auto".into();
+        serde_json::to_vec_pretty(&file)
     }
     pub fn validate(&self) -> Result<(), String> {
         if !(30..=100).contains(&self.window_opacity) {
@@ -149,19 +128,26 @@ impl Settings {
         if !SERVICES.contains(&self.provider.as_str()) {
             return Err("Неизвестный сервис".into());
         }
-        for path in [&self.python_path, &self.antigravity_path, &self.claude_path, #[cfg(windows)] &self.cuda_lib_path] {
+        for path in [&self.antigravity_path, &self.claude_path] {
             if path.is_empty() || path.len() > 4000 || path.contains('\0') {
                 return Err("Проверь пути к программам в настройках".into());
             }
-        }
-        if self.whisper_model.trim().is_empty() || self.whisper_model.len() > 4000 || self.whisper_model.chars().any(char::is_control) {
-            return Err("Укажи модель распознавания: «auto», название или папку с моделью".into());
         }
         if self.whisper_hint.chars().count() > MAX_HINT_CHARS || self.whisper_hint.contains('\0') {
             return Err(format!("Подсказка для распознавания должна быть не длиннее {MAX_HINT_CHARS} символов"));
         }
         Ok(())
     }
+}
+
+/// An earlier version ran recognition with what the person had set up by hand: their own Python or libraries of NVIDIA, or
+/// a model this version does not start. `saved`: the settings file.
+pub fn recognition_by_hand(saved: &[u8]) -> bool {
+    let Ok(file) = serde_json::from_slice::<serde_json::Value>(saved) else { return false; };
+    let value = |name: &str| file[name].as_str().unwrap_or("auto");
+    // Versions before 0.11.0 wrote paths of their own there, whether anything lay there or not.
+    let own = |name: &str| value(name) != "auto" && Path::new(value(name)).exists();
+    own("pythonPath") || own("cudaLibPath") || !["auto", "small"].contains(&value("whisperModel"))
 }
 
 #[derive(Clone, Debug, Serialize, Default)]
@@ -406,23 +392,13 @@ impl AppState {
     pub fn recognition_failed(&mut self, card: Card) {
         self.audio_ready = false;
         self.audio_status = "Не удалось включить распознавание".into();
-        self.forget_processor_notice();
         self.recognition = Some(card);
     }
-    /// The notice from an earlier start must not outlive the fix.
-    fn forget_processor_notice(&mut self) {
-        if self.error.as_deref().is_some_and(|error| error.starts_with(crate::transcription::PROCESSOR_NOTICE)) { self.error = None; }
-    }
-    /// Recognition has started. `processor_notice` explains why it runs without the graphics card.
-    pub fn recognition_ready(&mut self, model: &str, processor_notice: Option<String>) {
+    /// Recognition has started. `name`: of its model, for people.
+    pub fn recognition_ready(&mut self, name: &str) {
         self.audio_ready = true;
         self.recognition = None;
-        self.audio_status = if model.is_empty() { "Распознавание готово".into() } else { format!("Распознавание готово · модель {model}") };
-        self.forget_processor_notice();
-        if let Some(notice) = processor_notice {
-            self.audio_status.push_str(" · на процессоре");
-            self.error = Some(notice);
-        }
+        self.audio_status = format!("Распознавание готово · {name}");
     }
     pub fn selected_devices(&self) -> Result<(Option<crate::audio::Endpoint>, Option<crate::audio::Endpoint>), String> {
         use crate::audio::Endpoint;
@@ -720,16 +696,39 @@ mod tests {
         assert!(settings.validate().is_ok(), "в файл уходит известный сервис");
     }
     #[test]
-    fn version_0_9_0_reads_the_new_file() {
+    fn earlier_versions_read_the_new_file() {
         let mut settings = Settings::defaults(Path::new("C:/test"));
         settings.provider = "claude".into();
         settings.only_transcription = true;
-        let file = serde_json::to_value(&settings).unwrap();
-        // It requires these fields and one of its three services.
-        for field in ["micEnabled", "systemEnabled", "micDeviceId", "systemDeviceId", "antigravityPath", "pythonPath", "cudaLibPath"] {
-            assert!(file.get(field).is_some(), "{field}");
+        let file: serde_json::Value = serde_json::from_slice(&settings.to_file().unwrap()).unwrap();
+        // They require these fields and one of the three services. An empty path makes them drop every setting.
+        for field in ["micEnabled", "systemEnabled", "micDeviceId", "systemDeviceId"] { assert!(file.get(field).is_some(), "{field}"); }
+        for field in ["pythonPath", "cudaLibPath", "antigravityPath", "claudePath"] {
+            assert!(file[field].as_str().is_some_and(|path| !path.is_empty()), "{field}");
         }
-        assert_eq!(file["provider"], "claude", "при «Никто» в файле остаётся последний сервис");
+        assert_eq!(file["provider"], "claude", "при \"Никто\" в файле остаётся последний сервис");
+        // 0.11.0 goes on with what the app or the command of Linux has brought.
+        let python = file["pythonPath"].as_str().unwrap();
+        if cfg!(windows) { assert_eq!(python, "auto"); } else { assert!(python.ends_with(".local/share/while-we-talk/whisper/bin/python"), "{python}"); }
+        assert_eq!((&file["cudaLibPath"], file.get("whisperModel")), (&"auto".into(), None));
+    }
+    #[test]
+    fn paths_and_a_model_of_an_earlier_version_cost_no_other_setting() {
+        let mut file: serde_json::Value = serde_json::from_slice(&Settings::defaults(Path::new("C:/test")).to_file().unwrap()).unwrap();
+        file["whisperHint"] = "Омск".into();
+        file["windowOpacity"] = 70.into();
+        for (python, nvidia, model) in [("D:/my/python.exe", "D:/nvidia", "large-v3"), ("", "", ""), ("auto", "auto", "auto")] {
+            (file["pythonPath"], file["cudaLibPath"], file["whisperModel"]) = (python.into(), nvidia.into(), model.into());
+            let settings = Settings::at_start(Some(file.to_string().as_bytes()), Path::new("C:/other"), true);
+            assert_eq!((settings.whisper_hint.as_str(), settings.window_opacity, settings.only_transcription), ("Омск", 70, false), "{model}");
+        }
+    }
+    #[test]
+    fn the_window_gets_no_paths_of_recognition() {
+        let shown = serde_json::to_value(Settings::defaults(Path::new("C:/test"))).unwrap();
+        for field in ["pythonPath", "cudaLibPath", "whisperModel"] { assert_eq!(shown.get(field), None, "{field}"); }
+        // And it sends none back.
+        assert!(serde_json::from_value::<Settings>(shown).unwrap().validate().is_ok());
     }
     #[test]
     fn legacy_settings_receive_visible_protected_window_defaults() {
@@ -742,7 +741,6 @@ mod tests {
         let restored: Settings = serde_json::from_value(legacy).unwrap();
         assert_eq!(restored.hide_from_capture, cfg!(windows));
         assert_eq!(restored.window_opacity, 100);
-        assert_eq!(restored.python_path, settings.python_path);
         assert_eq!(restored.claude_path, settings.claude_path);
         assert_eq!(restored.claude_model, None);
         assert!(restored.validate().is_ok());
@@ -813,8 +811,9 @@ mod tests {
         view.recognition_starts();
         assert_eq!(view.recognition, Some(Card::Starting));
         assert_eq!(view.audio_status, "Готовлю Whisper…", "the old failure is no longer told");
-        view.recognition_ready("small", None);
+        view.recognition_ready("модель Turbo");
         assert_eq!((view.audio_ready, view.recognition.clone()), (true, None));
+        assert_eq!(view.audio_status, "Распознавание готово · модель Turbo");
         // A new start of what works shows no card either.
         view.recognition_starts();
         assert_eq!((view.audio_ready, view.recognition.clone()), (false, None));
@@ -822,42 +821,20 @@ mod tests {
     #[test]
     fn recognition_starts_anew_by_itself_only_between_talks() {
         let mut view = AppState::new(Settings::defaults(Path::new("C:/test")));
-        view.recognition_ready("small", None);
+        view.recognition_ready("обычная модель");
         view.listening = true;
         assert!(!view.recognition_may_restart() && view.audio_ready);
         view.listening = false;
         assert!(view.recognition_may_restart() && !view.audio_ready, "listening must not begin before the new start");
     }
     #[test]
-    fn a_failed_start_takes_the_notice_about_the_processor_back_and_no_other_error() {
+    fn a_start_of_recognition_leaves_other_errors_on_the_screen() {
         let mut view = AppState::new(Settings::defaults(Path::new("C:/test")));
-        let card = Card::StartFailed { reason: "Распознавание не ответило вовремя.".into(), remedy: None };
-        view.recognition_ready("small", Some(format!("{} Библиотеки NVIDIA не найдены в папке C:/test.", crate::transcription::PROCESSOR_NOTICE)));
-        view.recognition_failed(card.clone());
-        assert_eq!(view.error, None);
         view.error = Some("Не удалось войти в Claude".into());
-        view.recognition_failed(card);
+        view.recognition_failed(Card::StartFailed { reason: "Распознавание не ответило вовремя.".into(), remedy: None });
         assert_eq!(view.error.as_deref(), Some("Не удалось войти в Claude"));
-    }
-    #[test]
-    fn recognition_without_the_graphics_card_says_so_until_the_folder_is_fixed() {
-        let mut state = AppState::new(Settings::defaults(Path::new("C:/test")));
-        let notice = format!("{} Библиотеки NVIDIA не найдены в папке C:/test.", crate::transcription::PROCESSOR_NOTICE);
-        state.recognition_ready("small", Some(notice.clone()));
-        assert!(state.audio_ready);
-        assert_eq!(state.audio_status, "Распознавание готово · модель small · на процессоре");
-        assert_eq!(state.error.as_deref(), Some(notice.as_str()));
-        // The user points to the right folder, and the next start uses the graphics card.
-        state.recognition_ready("small", None);
-        assert_eq!(state.audio_status, "Распознавание готово · модель small");
-        assert_eq!(state.error, None);
-    }
-    #[test]
-    fn a_start_on_the_graphics_card_keeps_other_errors_on_screen() {
-        let mut state = AppState::new(Settings::defaults(Path::new("C:/test")));
-        state.error = Some("Не удалось войти в Claude".into());
-        state.recognition_ready("small", None);
-        assert_eq!(state.error.as_deref(), Some("Не удалось войти в Claude"));
+        view.recognition_ready("обычная модель");
+        assert_eq!(view.error.as_deref(), Some("Не удалось войти в Claude"));
     }
     #[test]
     fn automatic_device_selection_uses_defaults_and_disabled_sources_stay_off() {
@@ -896,59 +873,36 @@ mod tests {
         assert!(Settings::load(b"not json").is_none());
     }
     #[test]
-    fn recognition_model_and_hint_are_validated() {
+    fn the_terms_for_recognition_have_a_limit() {
         let mut settings = Settings::defaults(Path::new("C:/test"));
         settings.whisper_hint = "SSR, метатеги, спринт".into();
-        settings.whisper_model = "large-v3-turbo".into();
         assert!(settings.validate().is_ok());
         settings.whisper_hint = "я".repeat(401);
         assert!(settings.validate().is_err());
-        settings.whisper_hint.clear();
-        for model in ["", "  ", "small\nlarge"] { settings.whisper_model = model.into(); assert!(settings.validate().is_err(), "{model:?}"); }
     }
-    #[cfg(windows)]
     #[test]
-    fn windows_starts_with_the_built_in_python_and_without_a_graphics_card() {
-        let settings = Settings::defaults(Path::new("C:/test"));
-        assert_eq!((settings.python_path.as_str(), settings.cuda_lib_path.as_str()), ("auto", "auto"));
-        assert!(settings.validate().is_ok());
+    fn whoever_set_recognition_up_by_hand_is_told_from_a_new_person() {
+        let there = std::env::current_exe().unwrap();
+        let there = there.to_str().unwrap();
+        let by_hand = |python: &str, nvidia: &str, model: serde_json::Value| recognition_by_hand(
+            &serde_json::to_vec(&serde_json::json!({"pythonPath": python, "cudaLibPath": nvidia, "whisperModel": model})).unwrap());
+        assert!(by_hand(there, "auto", "auto".into()) && by_hand("auto", there, "auto".into()));
+        for model in ["medium", "large-v3-turbo", "D:/models/mine"] { assert!(by_hand("auto", "auto", model.into()), "{model}"); }
+        // Versions before 0.11.0 wrote paths of their own there, and nothing lay there. `small` is found as before.
+        for python in ["auto", "", "C:/nowhere/python.exe"] {
+            for model in ["auto".into(), "small".into(), serde_json::Value::Null] { assert!(!by_hand(python, "C:/nowhere/cuda", model), "{python}"); }
+        }
+        for file in [&b"{}"[..], b"not json"] { assert!(!recognition_by_hand(file)); }
+        assert!(!recognition_by_hand(&Settings::defaults(Path::new("C:/test")).to_file().unwrap()) || cfg!(target_os = "linux"));
     }
-    #[cfg(windows)]
     #[test]
-    fn only_paths_the_app_wrote_itself_give_way() {
-        const PYTHON: &str = r"C:\Python314\python.exe";
-        const NVIDIA: &str = r"D:\work\identityproxy-feasibility-check/whisper/cuda-libs"; // the app mixed the slashes
-        let after = |python: &str, nvidia: &str, there: bool| {
-            let mut settings = Settings::defaults(Path::new("C:/test"));
-            (settings.python_path, settings.cuda_lib_path) = (python.into(), nvidia.into());
-            let changed = settings.forget_old_paths(|_| there, |_| there);
-            (changed, settings.python_path, settings.cuda_lib_path)
-        };
-        assert_eq!(after(PYTHON, NVIDIA, false), (true, "auto".into(), "auto".into()));
-        assert_eq!(after(PYTHON, NVIDIA, true), (false, PYTHON.into(), NVIDIA.into()));
-        // One of the two is enough to save the file.
-        assert_eq!(after(PYTHON, r"D:\nvidia", false), (true, "auto".into(), r"D:\nvidia".into()));
-        assert_eq!(after(r"D:\my\python.exe", NVIDIA, false), (true, r"D:\my\python.exe".into(), "auto".into()));
-        let own = (r"D:\my\python.exe", r"D:\nvidia");
-        assert_eq!(after(own.0, own.1, false), (false, own.0.into(), own.1.into()));
-        assert!(!after("auto", "auto", false).0);
-    }
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_keeps_its_paths_whatever_lies_behind_them() {
-        let mut settings = Settings::defaults(Path::new("/test"));
-        let before = settings.python_path.clone();
-        assert!(before.ends_with(".local/share/while-we-talk/whisper/bin/python"), "{before}");
-        assert!(!settings.forget_old_paths(|_| false, |_| false));
-        assert_eq!((settings.python_path, settings.cuda_lib_path), (before, String::new()));
-    }
-    #[cfg(windows)]
-    #[test]
-    fn version_0_10_0_reads_the_new_file() {
-        let file = serde_json::to_value(Settings::defaults(Path::new("C:/test"))).unwrap();
-        // An empty path makes it drop every setting.
-        for field in ["pythonPath", "cudaLibPath", "antigravityPath", "claudePath"] {
-            assert!(file[field].as_str().is_some_and(|path| !path.is_empty()), "{field}");
+    fn the_paths_of_the_other_programs_are_checked() {
+        for path in ["", "a\0b"] {
+            for change in [|settings: &mut Settings, path| settings.antigravity_path = path, |settings: &mut Settings, path| settings.claude_path = path] {
+                let mut settings = Settings::defaults(Path::new("C:/test"));
+                change(&mut settings, path.to_owned());
+                assert_eq!(settings.validate().unwrap_err(), "Проверь пути к программам в настройках", "{path:?}");
+            }
         }
     }
     #[test]

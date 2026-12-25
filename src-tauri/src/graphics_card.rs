@@ -19,7 +19,7 @@ const UNPACKING: Duration = Duration::from_secs(600);
 pub struct Tools {
     /// The Python of the app and its compiled files.
     pub python: PathBuf,
-    pub cache: PathBuf,
+    pub cache: Option<PathBuf>,
     pub script: PathBuf,
     /// The library of the driver. Without it there is no card to ask about.
     pub driver: PathBuf,
@@ -36,7 +36,7 @@ fn driver() -> PathBuf {
 }
 
 fn line(tools: &Tools, arguments: &[&OsStr]) -> Vec<OsString> {
-    let mut line = python_keys(Some(&tools.cache));
+    let mut line = python_keys(tools.cache.as_deref());
     line.push(tools.script.clone().into());
     line.extend(arguments.iter().map(OsString::from));
     line
@@ -63,20 +63,22 @@ fn run(tools: &Tools, arguments: &[&OsStr], limit: Duration, stop: &dyn Fn() -> 
     serde_json::from_str(answer.trim()).map_err(|_| io::Error::other(raw_text(&answer, Some(status.to_string()), &errors.text())))
 }
 
-/// Asks the driver about the first card: recognition takes that one. None: there is none that could be used.
-/// `stop`: the app closes, and nobody waits for the answer.
-pub fn ask(tools: &Tools, stop: &dyn Fn() -> bool) -> Option<GraphicsCard> {
-    let none = |why: String| { journal::write(Part::Whisper, "видеокарты NVIDIA нет", &[(journal::RAW, why)]); None };
-    if !tools.driver.is_file() { return none("драйвер не установлен".into()); }
-    let answer = match run(tools, &["card".as_ref()], ANSWER, stop) { Ok(answer) => answer, Err(error) => return none(error.to_string()) };
-    let Ok(card) = serde_json::from_value::<GraphicsCard>(answer.clone()) else { return none(answer.to_string()); };
+/// Asks the driver about the first card: recognition takes that one. None: there is no answer. Some(None): there is no card
+/// that could be used. `stop`: the app closes, and nobody waits for the answer.
+pub fn ask(tools: &Tools, stop: &dyn Fn() -> bool) -> Option<Option<GraphicsCard>> {
+    let no_card = |why: String| { journal::write(Part::Whisper, "видеокарты NVIDIA нет", &[(journal::RAW, why)]); Some(None) };
+    let no_answer = |why: String| { journal::write(Part::Whisper, "драйвер видеокарты не ответил", &[(journal::RAW, why)]); None };
+    if !tools.driver.is_file() { return no_card("драйвер не установлен".into()); }
+    let answer = match run(tools, &["card".as_ref()], ANSWER, stop) { Ok(answer) => answer, Err(error) => return no_answer(error.to_string()) };
+    if answer["type"] == "no_card" { return no_card(answer.to_string()); }
+    let Ok(card) = serde_json::from_value::<GraphicsCard>(answer.clone()) else { return no_answer(answer.to_string()); };
     journal::write(Part::Whisper, "видеокарта", &[
         ("название", card.name.clone()),
         ("память", format!("{:.1}ГБ", card.memory as f64 / 1e9)),
         ("поколение", format!("{}.{}", card.capability / 10, card.capability % 10)),
         ("CUDA", format!("{}.{}", card.cuda / 1000, card.cuda % 1000 / 10)),
     ]);
-    Some(card)
+    Some(Some(card))
 }
 
 /// Takes the libraries out of their package into `folder`. Err: `StorageFull` when the disk is full, `InvalidData` when
@@ -117,7 +119,7 @@ mod tests {
     fn tools(windows: &str, elsewhere: &str) -> Tools {
         let python = stand_in(windows, elsewhere);
         let folder = python.parent().unwrap();
-        Tools { cache: folder.join("cache"), script: folder.join("graphics_card.py"), driver: python.clone(), python }
+        Tools { cache: Some(folder.join("cache")), script: folder.join("graphics_card.py"), driver: python.clone(), python }
     }
     fn answering(answer: &str) -> Tools { tools(&format!("@echo off\necho {answer}\n"), &format!("#!/bin/sh\necho '{answer}'\n")) }
     /// A stand-in that writes into the file `alive` beside itself and never ends.
@@ -134,22 +136,23 @@ mod tests {
         let tools = answering(r#"{"type":"card","name":"NVIDIA GeForce GTX 1650","memory":4294770688,"capability":75,"cuda":12020}"#);
         let card = ask(&tools, GOES_ON);
         remove(&tools);
-        assert_eq!(card, Some(GraphicsCard { name: "NVIDIA GeForce GTX 1650".into(), memory: 4_294_770_688, capability: 75, cuda: 12_020 }));
+        assert_eq!(card, Some(Some(GraphicsCard { name: "NVIDIA GeForce GTX 1650".into(), memory: 4_294_770_688, capability: 75, cuda: 12_020 })));
     }
     #[test]
-    fn a_driver_without_a_card_and_an_answer_without_sense_are_no_card() {
-        for answer in [r#"{"type":"no_card","message":"cuInit: 100"}"#, r#"{"type":"card","name":"NVIDIA"}"#, "no sense at all", ""] {
+    fn a_driver_without_a_card_is_told_from_one_that_does_not_answer() {
+        let no_card = Some(None);
+        for (answer, told) in [(r#"{"type":"no_card","message":"cuInit: 100"}"#, no_card), (r#"{"type":"card","name":"NVIDIA"}"#, None), ("no sense at all", None), ("", None)] {
             let tools = answering(answer);
             let card = ask(&tools, GOES_ON);
             remove(&tools);
-            assert_eq!(card, None, "{answer:?}");
+            assert_eq!(card, told, "{answer:?}");
         }
     }
     #[test]
     fn without_the_driver_of_nvidia_no_process_starts() {
         // Most computers have no such card. The stand-in would leave a file behind.
         let tools = Tools { driver: "nowhere/nvcuda.dll".into(), ..tools("@echo off\necho x> \"%~dp0alive\"\n", "#!/bin/sh\necho x > \"$(dirname \"$0\")/alive\"\n") };
-        assert_eq!(ask(&tools, GOES_ON), None);
+        assert_eq!(ask(&tools, GOES_ON), Some(None));
         assert_eq!(alive(&tools), 0);
         remove(&tools);
     }
@@ -188,16 +191,16 @@ mod tests {
         assert!(error.to_string().contains("no module named zipfile"), "{error}");
     }
     #[test]
-    fn a_lost_python_is_an_error_and_no_card() {
+    fn a_lost_python_is_an_error_and_no_answer() {
         let there = answering("");
-        let lost = Tools { python: "nowhere/python.exe".into(), cache: "cache".into(), script: "graphics_card.py".into(), driver: there.driver.clone() };
+        let lost = Tools { python: "nowhere/python.exe".into(), cache: Some("cache".into()), script: "graphics_card.py".into(), driver: there.driver.clone() };
         assert_eq!(ask(&lost, GOES_ON), None);
         assert!(unpack(&lost, Path::new("a.wheel"), Path::new("b.part"), GOES_ON).is_err());
         remove(&there);
     }
     #[test]
     fn the_python_keeps_its_compiled_files_out_of_the_app() {
-        let tools = Tools { python: "python.exe".into(), cache: "cache".into(), script: "graphics_card.py".into(), driver: "nvcuda.dll".into() };
+        let tools = Tools { python: "python.exe".into(), cache: Some("cache".into()), script: "graphics_card.py".into(), driver: "nvcuda.dll".into() };
         let line = |arguments: &[&std::ffi::OsStr]| line(&tools, arguments).iter().map(|part| part.to_string_lossy().into_owned()).collect::<Vec<_>>().join("|");
         assert_eq!(line(&["card".as_ref()]), "-X|utf8|-X|pycache_prefix=cache|graphics_card.py|card");
         assert_eq!(line(&["unpack".as_ref(), "a.wheel".as_ref(), "b.part".as_ref()]), "-X|utf8|-X|pycache_prefix=cache|graphics_card.py|unpack|a.wheel|b.part");
@@ -205,9 +208,9 @@ mod tests {
     #[test]
     #[ignore = "Asks the driver of this computer. Needs a card of NVIDIA and WWT_TEST_PYTHON."]
     fn the_real_driver_names_its_card() {
-        let tools = Tools { python: std::env::var("WWT_TEST_PYTHON").unwrap().into(), cache: std::env::temp_dir().join("wwt-whisper-cache"),
+        let tools = Tools { python: std::env::var("WWT_TEST_PYTHON").unwrap().into(), cache: Some(std::env::temp_dir().join("wwt-whisper-cache")),
             script: Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/graphics_card.py"), driver: driver() };
-        let card = ask(&tools, GOES_ON).expect("a card of NVIDIA");
+        let card = ask(&tools, GOES_ON).flatten().expect("a card of NVIDIA");
         println!("{card:?}, too old: {}, an old driver: {}", card.is_too_old(), card.has_an_old_driver());
         assert!(card.name.contains("NVIDIA") && card.memory > 1_000_000_000, "{card:?}");
     }

@@ -401,9 +401,9 @@ option { color: var(--text); background: var(--surface); }
 .controls-dialog-footer p { display: flex; gap: 8px; max-width: 350px; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
 .controls-dialog-footer p svg { flex-shrink: 0; margin-top: 2px; }
 .controls-dialog-footer .text-button { text-align: left; }
-.answering-section { border-left: 1px solid var(--line); padding-left: 24px; }
-.answering-section > p { margin: 0 0 6px; color: var(--muted); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
-.answering-section > .button { width: 100%; justify-content: space-between; margin-top: 8px; }
+.choice-sections { display: flex; flex-direction: column; gap: 24px; min-width: 0; border-left: 1px solid var(--line); padding-left: 24px; }
+.choice-section > p { margin: 0 0 6px; color: var(--muted); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.choice-section > .button { width: 100%; justify-content: space-between; margin-top: 8px; }
 .models-dialog { width: min(640px, calc(100vw - 40px)); }
 .models-dialog > .error-banner { margin: 16px 0 0; }
 .models-intro { margin: 10px 0 0; color: var(--muted); font-size: 13px; line-height: 1.6; }
@@ -550,10 +550,16 @@ option { color: var(--text); background: var(--surface); }
 .recognition-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-left: auto; }
 .recognition-actions .button[aria-disabled="true"] { cursor: default; opacity: .45; pointer-events: none; }
 .recognition-words .text-button { display: inline; padding: 0; color: var(--accent-text); font-size: inherit; text-decoration: underline; text-underline-offset: 3px; }
-/* In the settings the card stands among the fields, and its buttons under its words. */
-.turbo-panel .recognition-card { margin-bottom: 0; background: var(--bg); }
-.turbo-panel .recognition-words { flex-basis: 100%; }
-.turbo-panel .recognition-actions { margin-left: 0; }
+/* The models are rows of one list, on the first card and in the settings. */
+.recognition-rows { flex: 1 1 100%; min-width: 0; }
+.settings-dialog > .recognition-rows { border-bottom: 1px solid var(--line); }
+.recognition-card.recognition-row { align-items: center; padding: 13px 0; border: 0; border-top: 1px solid var(--line); border-radius: 0; margin: 0; background: transparent; }
+.recognition-row > .recognition-words { flex-basis: 240px; }
+.recognition-card .recognition-row:last-child { padding-bottom: 2px; }
+.recognition-row strong { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; }
+.recognition-row .service-state { font-weight: 400; }
+.recognition-card.recognition-row.trouble strong { color: var(--text); }
+.recognition-card.recognition-row.trouble strong + p { color: var(--danger); }
 
 
 @media (max-width: 1100px) {
@@ -573,7 +579,7 @@ option { color: var(--text); background: var(--surface); }
   .room-tabs { gap: 13px; }
   .model-switch { max-width: 45%; }
   .composer-footer { align-items: flex-end; }
-  .controls-dialog-grid { gap: 18px; }.answering-section { padding-left: 18px; }
+  .controls-dialog-grid { gap: 18px; }.choice-sections { padding-left: 18px; }
 }
 @media (max-width: 840px) {
   .content-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(360px, 1fr) minmax(300px, .9fr); min-height: 680px; }
