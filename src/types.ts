@@ -66,6 +66,10 @@ export interface Settings {
   whisperHint?: string;
   hideFromCapture: boolean;
   windowOpacity: number;
+  /** A short press of Ctrl or Alt on its own asks for an answer. */
+  loneKeys: boolean;
+  /** The answer is in a window of its own. */
+  answerOut: boolean;
 }
 export interface TranscriptEntry {
   id: string;
@@ -121,6 +125,8 @@ export interface LinkedChat {
 }
 export interface AppState {
   menuRequestId: number;
+  /** The window with the answer asked for the models. A new number is a new request, as with the menu. */
+  modelsRequestId: number;
   hotkeyError: string | null;
   windowAppearanceApplied: boolean;
   platform?: string;
@@ -223,7 +229,7 @@ export type RunCommand = (command: string, args?: Record<string, unknown>) => Pr
 
 const emptyProvider = (): ProviderState => ({ connected: false, loading: false, models: [], selectedModel: null, phase: 'signedOut', status: '', budgetConfirmed: false, authPending: false });
 export const emptyState: AppState = {
-  menuRequestId: 0, hotkeyError: null,
+  menuRequestId: 0, modelsRequestId: 0, hotkeyError: null,
   windowAppearanceApplied: false,
   rooms: [], trashRooms: [], deletionNotice: null, activeRoomId: null, focusEntryId: null, roomRecoveries: [], recoveryNotice: null,
   roomTitle: '', roomSummary: '', summaryStale: false,
@@ -232,7 +238,7 @@ export const emptyState: AppState = {
   summaryBusy: false, historyTotal: 0, historyLimit: 200, contextStatus: '', limitText: '', compaction: null,
   listening: false, listeningNotice: null, audioReady: false, audioStatus: 'Готовлю распознавание речи…', recognition: null, turbo: null, busy: false,
   providers: { chatgpt: emptyProvider(), antigravity: emptyProvider(), claude: emptyProvider() },
-  settings: { micEnabled: true, systemEnabled: true, micDeviceId: null, systemDeviceId: null, provider: 'chatgpt', onlyTranscription: false, antigravityPath: '', hideFromCapture: true, windowOpacity: 100 },
+  settings: { micEnabled: true, systemEnabled: true, micDeviceId: null, systemDeviceId: null, provider: 'chatgpt', onlyTranscription: false, antigravityPath: '', hideFromCapture: true, windowOpacity: 100, loneKeys: true, answerOut: false },
   devices: { microphones: [], system: [], defaultMicrophoneId: null, defaultSystemId: null },
   levels: { microphone: null, system: null },
   transcript: [], answer: { text: '', model: null, streaming: false, firstTokenMs: null, totalMs: null }, error: null,

@@ -1,3 +1,5 @@
+import type { AppState } from './types';
+
 export type KeyLike = { key: string; ctrlKey: boolean; shiftKey: boolean; altKey: boolean; metaKey: boolean; repeat: boolean; isComposing: boolean };
 export type WindowShortcut = 'answer' | 'detailedAnswer' | 'hotkeys';
 export type Hotkey = { keys: string; action: string };
@@ -22,6 +24,16 @@ export const WINDOW_HOTKEYS: readonly Hotkey[] = [
   { keys: 'Esc', action: 'Закрыть открытое окно' },
   { keys: '← → Home End', action: 'Переключить «Разговор», «Итог», «Подготовку», когда выбрана вкладка' },
 ];
+
+/** Pressed on their own, see lone-key.ts. */
+export const LONE_HOTKEYS: readonly Hotkey[] = [
+  { keys: 'Ctrl', action: 'Быстрый ответ' },
+  { keys: 'Alt', action: 'Подробный ответ' },
+];
+/** In Linux the app does not hear the keys of other programs. */
+export const loneTitle = (platform: AppState['platform']) => platform === 'linux'
+  ? 'Одна клавиша: нажать коротко в окне приложения'
+  : 'Одна клавиша: нажать коротко, во время расшифровки - в любой программе';
 
 /** Ctrl+Enter: a fast answer; Ctrl+Shift+Enter: a detailed one; F1: the list of hotkeys. Not with Alt or Meta, not a repeat, not while composing. */
 export function windowShortcut(event: KeyLike): WindowShortcut | null {

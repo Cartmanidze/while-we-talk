@@ -6,7 +6,10 @@ mod rooms;
 mod session;
 mod context;
 mod window_appearance;
+mod answer_window;
 mod hotkeys;
+#[cfg(any(windows, test))]
+mod lone_keys;
 mod screenshot;
 mod translation;
 mod blocks;
@@ -68,6 +71,12 @@ struct Backend {
     audio_init_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     settings_file: PathBuf,
     settings_lock: Mutex<()>,
+    /// The answer goes into its window or out of it: one change at a time.
+    answer_moves: tokio::sync::Mutex<()>,
+    /// The window with the answer has moved, and its place is not in the file yet.
+    answer_place_waits: AtomicBool,
+    #[cfg(windows)]
+    lone_keys: Mutex<lone_keys::Switch<lone_keys::Watcher>>,
     places: recognition::Places,
     /// An earlier version ran recognition with what the person had set up by hand. Known until the app closes.
     by_hand: bool,
@@ -85,7 +94,71 @@ impl Backend {
     }
     fn emit(&self, app: &tauri::AppHandle) {
         let _ordered = self.emit_lock.lock().unwrap();
+        #[cfg(windows)]
+        self.follow_keys(app);
         if !self.closing.load(Ordering::Acquire) { let _ = app.emit("app-state", self.snapshot()); }
+    }
+    /// Ctrl and Alt of other programs are heard from the start of a talk to its end. The journal learns only that much.
+    #[cfg(windows)]
+    fn follow_keys(&self, app: &tauri::AppHandle) {
+        let wanted = !self.closes() && hears_other_programs(&self.view.lock().unwrap());
+        let app = app.clone();
+        let change = self.lone_keys.lock().unwrap().follow(wanted, || lone_keys::Watcher::start(move |key| answer_to_key(&app, key)));
+        match change {
+            Some(lone_keys::Change::On) => journal::write(journal::Part::Keys, "Ctrl и Alt слышны в других программах", &[]),
+            Some(lone_keys::Change::Off) => journal::write(journal::Part::Keys, "Ctrl и Alt больше не слышны", &[]),
+            Some(lone_keys::Change::Refused(reason)) => {
+                journal::write(journal::Part::Keys, "Ctrl и Alt недоступны", &[("причина", reason.clone())]);
+                self.view.lock().unwrap().warn_listening(format!("Ctrl и Alt не сработают в других программах: {reason}"));
+            }
+            None => {}
+        }
+    }
+    /// The answer goes into a window of its own, or back into the main one. `answer_out` says what is on the screen.
+    async fn move_answer(&self, app: &tauri::AppHandle, out: bool) -> Result<(), String> {
+        let _one = self.answer_moves.lock().await;
+        if self.closes() { return Err(CLOSING_WINDOW.into()); }
+        if !out { answer_window::close(app).await; }
+        else if app.get_webview_window(answer_window::LABEL).is_none() {
+            let saved = self.view.lock().unwrap().settings.answer_place;
+            let handle = app.clone();
+            let opened = answer_window::open(app, saved, move || {
+                let this = handle.state::<Arc<Backend>>();
+                if this.closes() { return Err(CLOSING_WINDOW.into()); }
+                let view = this.view.lock().unwrap();
+                Ok((view.settings.hide_from_capture, view.settings.window_opacity))
+            }).await;
+            if let Err(error) = opened {
+                journal::write(journal::Part::App, "окно ответа не открылось", &[("причина", error.clone())]);
+                self.view.lock().unwrap().settings.answer_out = false;
+                self.emit(app);
+                return Err(error);
+            }
+        }
+        let saved = {
+            let _write = self.settings_lock.lock().unwrap();
+            let before = std::mem::replace(&mut self.view.lock().unwrap().settings.answer_out, out);
+            if before == out { Ok(()) } else { self.persist_unlocked() }
+        };
+        self.emit(app);
+        saved
+    }
+    /// The person moves the window with the answer or changes its size. The file gets the place once the hand has rested.
+    fn answer_window_moved(self: &Arc<Self>, window: &tauri::Window) {
+        let Some(place) = answer_window::place_of(window) else { return; };
+        self.view.lock().unwrap().settings.answer_place = Some(place);
+        if self.answer_place_waits.swap(true, Ordering::AcqRel) { return; }
+        let this = self.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            this.save_answer_place();
+        });
+    }
+    /// Without the place the window opens where it stood before: not worth a message.
+    fn save_answer_place(&self) {
+        if !self.answer_place_waits.swap(false, Ordering::AcqRel) { return; }
+        let _write = self.settings_lock.lock().unwrap();
+        let _ = self.persist_unlocked();
     }
     fn clients(&self) -> Arc<Providers> { self.providers.clone() }
     fn sync_room(&self, session: &RoomSession) {
@@ -548,6 +621,7 @@ impl Backend {
     }
     fn shutdown(&self) {
         self.closing.store(true, Ordering::Release);
+        self.save_answer_place();
         self.downloads.cancel();
         self.turbo_downloads.cancel();
         self.audio_generation.fetch_add(1, Ordering::AcqRel);
@@ -573,6 +647,7 @@ struct LiveWhisper { this: Arc<Backend>, app: tauri::AppHandle }
 
 /// Why Whisper does not start while the window closes.
 const CLOSING_APP: &str = "Приложение закрывается";
+const CLOSING_WINDOW: &str = "Окно закрывается";
 
 impl listening::Whisper for LiveWhisper {
     fn transcribe(&mut self, source: audio::AudioSource, samples: &[f32], playback: &[f32], hint: &str,
@@ -1066,6 +1141,22 @@ fn keep_choice(new: &mut Settings, current: &Settings) {
     new.chatgpt_translation_model = current.chatgpt_translation_model.clone();
     new.antigravity_translation_model = current.antigravity_translation_model.clone();
     new.claude_translation_model = current.claude_translation_model.clone();
+}
+
+/// What changes past the settings form: the look of the windows, the two keys and the window with the answer.
+fn keep_windows(new: &mut Settings, current: &Settings) {
+    new.hide_from_capture = current.hide_from_capture;
+    new.window_opacity = current.window_opacity;
+    new.lone_keys = current.lone_keys;
+    new.answer_out = current.answer_out;
+    new.answer_place = current.answer_place;
+}
+
+/// The keys of other programs are heard only while a talk goes on, the person has not switched them off and there is
+/// a model to ask. With transcription alone they would bring no answer and only take Alt away from the menus.
+#[cfg(any(windows, test))]
+fn hears_other_programs(view: &AppState) -> bool {
+    view.listening && view.settings.lone_keys && chosen_service(&view.settings).is_some()
 }
 
 /// Changes the choice and saves it. `change` refuses before it changes anything. A choice that is not saved goes back,
@@ -2513,14 +2604,13 @@ async fn update_settings(mut settings: Settings, app: tauri::AppHandle, backend:
             { let mut view = backend.view.lock().unwrap();
               // These preferences have dedicated commands; an older dialog cannot overwrite them.
               keep_choice(&mut settings, &view.settings);
-              settings.hide_from_capture = view.settings.hide_from_capture;
-              settings.window_opacity = view.settings.window_opacity;
+              keep_windows(&mut settings, &view.settings);
               view.settings = settings; }
             if let Err(error) = backend.persist_unlocked() {
                 let mut view = backend.view.lock().unwrap();
                 let current = std::mem::replace(&mut view.settings, old);
                 keep_choice(&mut view.settings, &current);
-                view.settings.hide_from_capture = current.hide_from_capture; view.settings.window_opacity = current.window_opacity;
+                keep_windows(&mut view.settings, &current);
                 return Err(error);
             }
         }
@@ -2543,11 +2633,10 @@ async fn update_window_appearance(hide_from_capture: bool, window_opacity: u8,
     let (sender, receiver) = tokio::sync::oneshot::channel();
     app.run_on_main_thread(move || {
         let result = (|| -> Result<(), String> {
-            if this.closing.load(Ordering::Acquire) || this.close_requested.load(Ordering::Acquire) { return Err("Окно закрывается".into()); }
-            let window = handle.get_webview_window("main").ok_or("Окно приложения не найдено")?;
+            if this.closing.load(Ordering::Acquire) || this.close_requested.load(Ordering::Acquire) { return Err(CLOSING_WINDOW.into()); }
             let _write = this.settings_lock.lock().unwrap();
             let old = { let view = this.view.lock().unwrap(); (view.settings.hide_from_capture, view.settings.window_opacity) };
-            if let Err(error) = window_appearance::apply(&window, hide_from_capture, window_opacity) {
+            if let Err(error) = dress_windows(&handle, (hide_from_capture, window_opacity), old) {
                 this.view.lock().unwrap().window_appearance_applied = false;
                 return Err(error);
             }
@@ -2555,7 +2644,7 @@ async fn update_window_appearance(hide_from_capture: bool, window_opacity: u8,
               view.settings.hide_from_capture = hide_from_capture; view.settings.window_opacity = window_opacity;
               view.window_appearance_applied = true; }
             if let Err(error) = this.persist_unlocked() {
-                let rollback = window_appearance::apply(&window, old.0, old.1);
+                let rollback = dress_windows(&handle, old, (hide_from_capture, window_opacity));
                 let mut view = this.view.lock().unwrap();
                 view.settings.hide_from_capture = old.0; view.settings.window_opacity = old.1;
                 view.window_appearance_applied = rollback.is_ok();
@@ -2568,6 +2657,81 @@ async fn update_window_appearance(hide_from_capture: bool, window_opacity: u8,
         let _ = sender.send(result);
     }).map_err(|_| "Не удалось передать настройки окна Windows".to_string())?;
     receiver.await.map_err(|_| "Окно закрылось до завершения настройки".to_string())?
+}
+
+/// Gives the main window and the window with the answer one look: hidden from capture or not, and its opacity.
+/// When one of them does not take it, both keep the old one. Runs on the thread of the windows.
+fn dress_windows(app: &tauri::AppHandle, new: (bool, u8), old: (bool, u8)) -> Result<(), String> {
+    let main = app.get_webview_window("main").ok_or("Окно приложения не найдено")?;
+    window_appearance::apply(&main, new.0, new.1)?;
+    let Some(answer) = app.get_webview_window(answer_window::LABEL) else { return Ok(()); };
+    let Err(error) = window_appearance::apply(&answer, new.0, new.1) else { return Ok(()); };
+    Err(match window_appearance::apply(&main, old.0, old.1) {
+        Ok(()) => error,
+        Err(again) => format!("{error}. Не удалось вернуть оформление окна: {again}"),
+    })
+}
+
+/// The answer goes into a window of its own above all programs, or back into the main window.
+#[tauri::command]
+async fn set_answer_out(out: bool, app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
+    backend.move_answer(&app, out).await
+}
+
+/// Ctrl or Alt on its own asks for an answer, or does not. Allowed during a talk and an answer.
+#[tauri::command]
+fn set_lone_keys(enabled: bool, app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
+    {
+        let _write = backend.settings_lock.lock().unwrap();
+        let before = std::mem::replace(&mut backend.view.lock().unwrap().settings.lone_keys, enabled);
+        if let Err(error) = backend.persist_unlocked() {
+            backend.view.lock().unwrap().settings.lone_keys = before;
+            return Err(error);
+        }
+    }
+    backend.emit(&app);
+    Ok(())
+}
+
+/// The window with the answer has no room for the models: they open in the main one.
+#[tauri::command]
+fn show_models(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
+    show_main_window(&app)?;
+    backend.view.lock().unwrap().models_request_id = backend.menu_requests.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    backend.emit(&app);
+    Ok(())
+}
+
+/// Ctrl or Alt was pressed on its own in another program. Called in the thread every key waits for.
+#[cfg(windows)]
+fn answer_to_key(app: &tauri::AppHandle, key: lone_keys::LoneKey) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let this = app.state::<Arc<Backend>>().inner().clone();
+        if this.closes() { return; }
+        // Behind a minimized window nobody would see the answer.
+        if app.get_webview_window("main").is_some_and(|main| main.is_minimized().unwrap_or(false)) {
+            if let Err(error) = this.move_answer(&app, true).await { this.fail(&app, error); }
+        }
+        // A refusal is no news: beside the buttons it always says why there can be no answer now.
+        let _ = begin_generation(app, this, false, key.detailed());
+    });
+}
+
+fn answer_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    let backend = window.state::<Arc<Backend>>().inner().clone();
+    match event {
+        tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => backend.answer_window_moved(window),
+        // Alt+F4 means the same as the cross.
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            api.prevent_close();
+            let app = window.app_handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(error) = backend.move_answer(&app, false).await { backend.fail(&app, error); }
+            });
+        }
+        _ => {}
+    }
 }
 
 fn workspace_path() -> PathBuf { PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf() }
@@ -2643,7 +2807,10 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .on_window_event(|window, event| {
+            if window.label() == answer_window::LABEL { return answer_window_event(window, event); }
             if window.label() != "main" { return; }
+            // The app lives as long as it has a window.
+            if let (tauri::WindowEvent::Destroyed, Some(answer)) = (event, window.get_webview_window(answer_window::LABEL)) { let _ = answer.destroy(); }
             let tauri::WindowEvent::CloseRequested { api, .. } = event else { return; };
             let backend = window.state::<Arc<Backend>>();
             let drain_capture = {
@@ -2673,6 +2840,7 @@ pub fn run() {
             pin_room, add_message, load_more_history, export_room, read_screenshot, search_rooms, recover_room, trash_room, restore_room,
             connect_chatgpt, sign_out_chatgpt, connect_provider, cancel_provider_login, confirm_budget, confirm_claude_subscription, open_provider_usage,
             refresh_models, show_services, choose_service, select_model, update_settings, update_window_appearance,
+            set_answer_out, set_lone_keys, show_models,
             set_room_language, set_room_translation, set_room_prep, list_chats, link_chat, unlink_chat, continue_translation, translate_missed, select_translation_model,
             open_journal_folder, retry_recognition, install_recognition, cancel_recognition_install,
             turbo_action, open_nvidia_license])
@@ -2736,18 +2904,31 @@ pub fn run() {
                 closing: Arc::new(AtomicBool::new(false)), close_requested: AtomicBool::new(false), menu_requests: AtomicU64::new(0), audio_generation: AtomicU64::new(0),
                 starts: recognition::StartGate::default(), downloads: model_download::DownloadGate::default(), turbo,
                 turbo_downloads: model_download::DownloadGate::default(), audio_init_threads: Mutex::new(Vec::new()),
-                settings_file, settings_lock: Mutex::new(()), places, by_hand, screenshot_busy: AtomicBool::new(false),
+                settings_file, settings_lock: Mutex::new(()), answer_moves: tokio::sync::Mutex::new(()), answer_place_waits: AtomicBool::new(false),
+                #[cfg(windows)]
+                lone_keys: Mutex::default(),
+                places, by_hand, screenshot_busy: AtomicBool::new(false),
             });
             app.manage(backend.clone());
             let window = app.get_webview_window("main").ok_or("Окно приложения не создано")?;
             #[cfg(windows)]
+            let appearance = { let view = backend.view.lock().unwrap(); (view.settings.hide_from_capture, view.settings.window_opacity) };
+            #[cfg(windows)]
             {
-                let appearance = { let view = backend.view.lock().unwrap(); (view.settings.hide_from_capture, view.settings.window_opacity) };
                 window_appearance::apply(&window, appearance.0, appearance.1)?;
                 window.set_skip_taskbar(true)?;
-                backend.view.lock().unwrap().window_appearance_applied = true;
             }
             window.show()?;
+            #[cfg(windows)]
+            {
+                // The first showing writes the style of the window anew, and its opacity is lost with it.
+                window_appearance::apply(&window, appearance.0, appearance.1)?;
+                backend.view.lock().unwrap().window_appearance_applied = true;
+            }
+            if backend.view.lock().unwrap().settings.answer_out {
+                let (this, app) = (backend.clone(), app.handle().clone());
+                tauri::async_runtime::spawn(async move { if let Err(error) = this.move_answer(&app, true).await { this.fail(&app, error); } });
+            }
             install_hotkeys(app.handle(), &backend);
             backend.prepare_audio(app.handle().clone());
             spawn_translation(backend.clone(), app.handle().clone());
@@ -3793,6 +3974,30 @@ mod turn_tests {
         assert_eq!([form.chatgpt_translation_model.as_deref(), form.antigravity_translation_model.as_deref(), form.claude_translation_model.as_deref()],
             [Some("gpt-translation"), None, Some("claude-translation")]);
         assert_eq!(form.whisper_hint, "Омск");
+    }
+
+    #[test]
+    fn an_older_settings_form_moves_no_window_and_switches_no_key() {
+        let mut current = Settings::defaults(Path::new("C:/test"));
+        let place = answer_window::Place { x: 40, y: 700, width: 900, height: 180 };
+        (current.hide_from_capture, current.window_opacity) = (!current.hide_from_capture, 70);
+        (current.lone_keys, current.answer_out, current.answer_place) = (false, true, Some(place));
+        let mut form = Settings::defaults(Path::new("C:/test"));
+        form.whisper_hint = "Омск".into();
+        keep_windows(&mut form, &current);
+        assert_eq!((form.hide_from_capture, form.window_opacity), (current.hide_from_capture, 70));
+        assert_eq!((form.lone_keys, form.answer_out, form.answer_place), (false, true, Some(place)));
+        assert_eq!(form.whisper_hint, "Омск");
+    }
+
+    #[test]
+    fn other_programs_are_heard_only_during_a_talk_with_the_keys_on_and_a_model_to_ask() {
+        let mut view = AppState::new(Settings::defaults(Path::new("C:/test")));
+        for (listening, lone_keys, only_transcription, heard) in [(true, true, false, true), (false, true, false, false),
+            (true, false, false, false), (false, false, false, false), (true, true, true, false)] {
+            (view.listening, view.settings.lone_keys, view.settings.only_transcription) = (listening, lone_keys, only_transcription);
+            assert_eq!(hears_other_programs(&view), heard, "{listening} {lone_keys} {only_transcription}");
+        }
     }
 
     #[test]

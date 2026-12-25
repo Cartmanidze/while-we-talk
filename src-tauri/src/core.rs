@@ -34,6 +34,15 @@ pub struct Settings {
     pub hide_from_capture: bool,
     #[serde(default = "default_window_opacity")]
     pub window_opacity: u8,
+    /// A short press of Ctrl or Alt on its own asks for an answer.
+    #[serde(default = "default_lone_keys")]
+    pub lone_keys: bool,
+    /// The answer is in a window of its own.
+    #[serde(default)]
+    pub answer_out: bool,
+    /// Where that window stood last. None: it has never been open.
+    #[serde(default)]
+    pub answer_place: Option<crate::answer_window::Place>,
     /// Names and terms the recogniser should expect, as the user would write them.
     #[serde(default)]
     pub whisper_hint: String,
@@ -49,6 +58,7 @@ const MAX_HINT_CHARS: usize = 400;
 
 fn default_hide_from_capture() -> bool { cfg!(windows) }
 fn default_window_opacity() -> u8 { 100 }
+fn default_lone_keys() -> bool { true }
 fn default_claude_path() -> String {
     #[cfg(target_os = "linux")]
     return linux_cli("claude");
@@ -76,6 +86,7 @@ impl Settings {
             chatgpt_model: None, antigravity_model: None, claude_model: None,
             chatgpt_translation_model: None, antigravity_translation_model: None, claude_translation_model: None,
             hide_from_capture: default_hide_from_capture(), window_opacity: 100,
+            lone_keys: default_lone_keys(), answer_out: false, answer_place: None,
             whisper_hint: String::new(),
             device_choice_version: DEVICE_CHOICE_VERSION,
         }
@@ -305,6 +316,8 @@ pub struct AppState {
     pub microphone_status: Option<String>,
     pub system_output_status: Option<String>,
     pub menu_request_id: u64, pub hotkey_error: Option<String>,
+    /// The window with the answer asked for the models. A new number is a new request, as with the menu.
+    pub models_request_id: u64,
     pub trash_rooms: Vec<crate::rooms::RoomTrashInfo>, pub deletion_notice: Option<String>,
     /// What a refusal for the limit of ChatGPT says: next to these words the window puts the link to the limits.
     pub limit_text: &'static str,
@@ -338,7 +351,7 @@ impl AppState {
             window_appearance_applied: false,
             platform: std::env::consts::OS,
             microphone_status: None, system_output_status: None,
-            menu_request_id: 0, hotkey_error: None,
+            menu_request_id: 0, hotkey_error: None, models_request_id: 0,
             trash_rooms: vec![], deletion_notice: None,
             limit_text: crate::providers::CHATGPT_LIMIT,
             room_language: SpeechLanguage::default(), room_translate: false,
@@ -756,6 +769,21 @@ mod tests {
         let restored = Settings::load(&serde_json::to_vec(&legacy).unwrap()).expect("старый файл настроек читается");
         assert_eq!(restored.claude_model.as_deref(), Some("claude-answers"));
         assert_eq!((restored.chatgpt_translation_model, restored.antigravity_translation_model, restored.claude_translation_model), (None, None, None));
+    }
+    #[test]
+    fn settings_of_0_12_0_open_with_the_two_keys_on_and_the_answer_in_the_main_window() {
+        let mut file = serde_json::to_value(Settings::defaults(Path::new("C:/test"))).unwrap();
+        for key in ["loneKeys", "answerOut", "answerPlace"] { assert!(file.as_object_mut().unwrap().remove(key).is_some(), "{key}"); }
+        let settings = Settings::load(file.to_string().as_bytes()).expect("файл 0.12.0 читается");
+        assert_eq!((settings.lone_keys, settings.answer_out, settings.answer_place), (true, false, None));
+    }
+    #[test]
+    fn the_answer_window_and_the_switch_of_the_keys_outlive_a_restart() {
+        let mut settings = Settings::defaults(Path::new("C:/test"));
+        let place = crate::answer_window::Place { x: -1200, y: 40, width: 900, height: 180 };
+        (settings.lone_keys, settings.answer_out, settings.answer_place) = (false, true, Some(place));
+        let restored = Settings::load(&settings.to_file().unwrap()).unwrap();
+        assert_eq!((restored.lone_keys, restored.answer_out, restored.answer_place), (false, true, Some(place)));
     }
     #[test]
     fn window_opacity_is_validated_without_silent_clamping() {

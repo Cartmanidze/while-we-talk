@@ -1,7 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { Icon } from './icons';
 import { useAppState } from './use-app-state';
-import { canManageRooms, canRequestAnswer, canStartListening, canSummarizeRoom, hasAudioSource, soundStatus } from './ui-state';
+import { canManageRooms, canStartListening, canSummarizeRoom, hasAudioSource, soundStatus } from './ui-state';
+import { answerControls } from './answer-state';
+import { useLoneKeys } from './use-lone-keys';
+import { useRequest } from './use-request';
 import { ConversationPanel } from './conversation-panel';
 import { LiveSources } from './source-panel';
 import { AnswerPanel } from './answer-panel';
@@ -28,16 +31,12 @@ import { RoomTrashDialog } from './room-trash-dialog';
 import { RoomDeletionNotice } from './room-deletion-notice';
 import type { LinkedChat, ProviderId, RoomInfo, Settings } from './types';
 import { nextRoomTab, type RoomTab } from './room-tabs';
-import { commandPending } from './command-pending';
 import { answerSetup, chosenService, summarySetup } from './model-choice';
 import { chatgptLimit, providerNames } from './provider-connection';
 import type { CardAction } from './card-view';
 import { asksToChoose, cardView } from './recognition';
 import { ModelRows } from './model-rows';
 import { turboCard } from './turbo';
-
-// Saving the preparation is not here: like the language of a room, it may happen during listening and answers.
-const roomCommands = ['create_room', 'create_room_like', 'open_room', 'rename_room', 'pin_room', 'add_message', 'load_more_history', 'recover_room', 'trash_room', 'restore_room'];
 
 export function App() {
   const { state, run, exportRoom, searchRooms, listChats, showServices, pending, connected, error, dismissError } = useAppState();
@@ -69,7 +68,10 @@ export function App() {
     setAnswerFolded(next);
     try { localStorage.setItem('wwt.answer-folded', next ? '1' : '0'); } catch { /* the choice lasts until the window closes */ }
   }
-  const menuRequest = useRef({ seen: 0, handledThrough: 0 });
+  /** The answer is in a window of its own. */
+  const answerOut = state.settings.answerOut;
+  /** Called back from here, the answer is wanted in sight; closed by the cross of its window, it leaves the habit alone. */
+  function moveAnswer(out: boolean) { if (!out) foldAnswer(false); void run('set_answer_out', { out }); }
   const focusSequence = useRef(0);
   const [focusRequest, setFocusRequest] = useState<{ token: number; roomId: string; entryId: string | null } | null>(null);
   // A sign-in made in another program shows here, so the services that do not work are checked anew.
@@ -81,11 +83,7 @@ export function App() {
   }, [servicesShown, connected, showServices]);
   const focusPending = focusRequest !== null && (focusRequest.roomId !== state.activeRoomId || focusRequest.entryId !== (state.focusEntryId ?? null));
   const listeningPending = pending.has('start_listening') || pending.has('stop_listening');
-  const changingSettings = pending.has('update_settings') || pending.has('choose_service') || commandPending(pending, 'select_model', state.settings.provider);
-  const roomPending = roomCommands.some(command => pending.has(command));
-  const summaryBusy = state.summaryBusy || pending.has('summarize_room');
-  const answerBusy = state.answer.streaming || pending.has('request_answer');
-  const canAnswer = connected && canRequestAnswer(state) && !answerBusy && !summaryBusy && !changingSettings && !roomPending;
+  const { changingSettings, roomPending, summaryBusy, answerBusy, canAnswer, blockedReason: answerBlockedReason } = answerControls(state, connected, pending);
   const roomLocked = !connected || !canManageRooms(state) || roomPending || listeningPending || summaryBusy || answerBusy;
   const roomBlockedReason = !connected ? 'Подключаюсь к приложению…' : state.listening || listeningPending ? 'Сначала останови расшифровку. Затем можно сменить комнату или сохранить текст.' : state.busy || summaryBusy || answerBusy ? 'Дождись ответа или отмени запрос.' : roomPending ? 'Применяю изменения…' : '';
   const canSummarize = connected && canSummarizeRoom(state) && !summaryBusy && !roomPending && !changingSettings;
@@ -96,7 +94,6 @@ export function App() {
   const hasSource = hasAudioSource(state);
   const sound = soundStatus(state);
   const turbo = state.turbo && turboCard(state.turbo);
-  const answerBlockedReason = summaryBusy ? 'Модель ещё подводит итог.' : state.busy || roomPending ? 'Дождись окончания текущего действия.' : 'Для ответа нужна хотя бы одна реплика. Включи расшифровку или добавь текст.';
   // Linking a chat follows the rules of the preparation: it may happen during listening and answers.
   const prepLocked = !connected || roomPending;
   const changeChat = (command: 'link_chat' | 'unlink_chat', { program, id }: Pick<LinkedChat, 'program' | 'id'>) => run(command, { roomId: state.activeRoomId, program, id });
@@ -146,20 +143,14 @@ export function App() {
     if (next) { event.preventDefault(); setView(next); document.getElementById(`tab-${next}`)?.focus(); }
   }
   // An answer that starts while the panel is folded must be seen, however it was asked for.
-  // The window then stays the way it looks: open, also after a restart.
-  useEffect(() => { if (answerBusy && !summaryBusy) foldAnswer(false); }, [answerBusy, summaryBusy]);
+  // The window then stays the way it looks: open, also after a restart. In a window of its own it is seen there.
+  useEffect(() => { if (answerBusy && !summaryBusy && !answerOut) foldAnswer(false); }, [answerBusy, summaryBusy, answerOut]);
   useLayoutEffect(() => {
     setView('conversation'); setModelsListOpen(false); setControlsOpen(false); setSettingsOpen(false); setModelsOpen(false); setTrashOpen(false); setHotkeysOpen(false); setChatsOpen(false); setDeleteTarget(null); setFocusRequest(null);
   }, [state.activeRoomId]);
-  useEffect(() => {
-    const id = state.menuRequestId ?? 0;
-    if (!Number.isSafeInteger(id) || id < 0) return;
-    const previous = menuRequest.current.seen;
-    menuRequest.current.seen = id;
-    if (id === 0 || id === previous || id <= menuRequest.current.handledThrough) return;
-    menuRequest.current.handledThrough = id;
-    setModelsListOpen(false); setSettingsOpen(false); setModelsOpen(false); setTrashOpen(false); setChatsOpen(false); setDeleteTarget(null); setControlsOpen(true);
-  }, [state.menuRequestId]);
+  useRequest(state.menuRequestId, () => { setModelsListOpen(false); setSettingsOpen(false); setModelsOpen(false); setTrashOpen(false); setChatsOpen(false); setDeleteTarget(null); setControlsOpen(true); });
+  useRequest(state.modelsRequestId, () => { setChatsOpen(false); setDeleteTarget(null); openModels(chosenService(state.settings)); });
+  const dialogOpen = modelsListOpen || settingsOpen || controlsOpen || modelsOpen || trashOpen || hotkeysOpen || chatsOpen || deleteTarget !== null;
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       const target = event.target;
@@ -167,11 +158,13 @@ export function App() {
       const shortcut = windowShortcut(event);
       // F1 works everywhere: in a text field and over another open dialog (closing the list returns to it).
       if (shortcut === 'hotkeys') { event.preventDefault(); setModelsListOpen(false); setHotkeysOpen(true); return; }
-      if (shortcut && !editable && !modelsListOpen && !settingsOpen && !controlsOpen && !modelsOpen && !trashOpen && !hotkeysOpen && !chatsOpen && !deleteTarget && canAnswer) { event.preventDefault(); requestAnswer(shortcut === 'detailedAnswer'); }
+      if (shortcut && !editable && !dialogOpen && canAnswer) { event.preventDefault(); requestAnswer(shortcut === 'detailedAnswer'); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [canAnswer, modelsListOpen, settingsOpen, controlsOpen, modelsOpen, trashOpen, hotkeysOpen, chatsOpen, deleteTarget, requestAnswer]);
+  }, [canAnswer, dialogOpen, requestAnswer]);
+  // In a text field as well: on its own neither key writes anything.
+  useLoneKeys(state.settings.loneKeys && !dialogOpen, key => requestAnswer(key === 'alt'));
 
   return <div className="desktop-shell">
     <div className="workspace rooms-workspace">
@@ -205,7 +198,7 @@ export function App() {
               </div>
             </header>
             <div className="room-navigation"><div className="room-tabs" role="tablist" aria-label="Раздел комнаты"><button id="tab-conversation" role="tab" tabIndex={view === 'conversation' ? 0 : -1} aria-selected={view === 'conversation'} aria-controls="panel-conversation" onClick={() => setView('conversation')} onKeyDown={event => handleTabKey(event, 'conversation')} type="button">Разговор</button><button id="tab-summary" role="tab" tabIndex={view === 'summary' ? 0 : -1} aria-selected={view === 'summary'} aria-controls="panel-summary" onClick={() => setView('summary')} onKeyDown={event => handleTabKey(event, 'summary')} type="button">Итог{state.summaryStale && state.roomSummary && <i className="stale-dot" title="Есть новые записи" />}</button><button id="tab-prep" role="tab" tabIndex={view === 'prep' ? 0 : -1} aria-selected={view === 'prep'} aria-controls="panel-prep" onClick={() => setView('prep')} onKeyDown={event => handleTabKey(event, 'prep')} type="button">Подготовка{prepMark && <i className="stale-dot" title={prepMark} />}</button></div><ModelSwitch state={state} connected={connected} open={modelsListOpen} pending={pending} run={run} onOpen={openModelsList} onClose={closeModelsList} onSetup={openModels} /></div>
-            <div className={`content-grid room-content-grid${folded ? ' answer-folded' : ''}`}>
+            <div className={`content-grid room-content-grid${folded || answerOut ? ' answer-folded' : ''}`}>
               <div className="active-room-panel" id="panel-conversation" role="tabpanel" aria-labelledby="tab-conversation" tabIndex={0} hidden={view !== 'conversation'}>
                 <ConversationPanel key={state.activeRoomId} roomId={state.activeRoomId} visible={view === 'conversation'} focusEntryId={state.focusEntryId ?? null} focusRequestId={focusRequest?.token ?? 0} focusPending={focusPending} entries={state.transcript} listening={state.listening} total={state.historyTotal} loadingEarlier={pending.has('load_more_history')} adding={pending.has('add_message')} addEnabled={!roomLocked} blockedReason={roomBlockedReason} contextStatus={state.busy ? state.contextStatus : ''} compaction={state.compaction} onLoadMore={before => run('load_more_history', { before })} onAddMessage={text => run('add_message', { text })} />
               </div>
@@ -217,7 +210,7 @@ export function App() {
                   chats={<LinkedChatsSection chats={state.linkedChats} locked={prepLocked} pending={pending} onAdd={() => setChatsOpen(true)} onUnlink={chat => changeChat('unlink_chat', chat)} />}
                   locked={prepLocked} saving={pending.has('set_room_prep')} creating={pending.has('create_room_like')} createLocked={roomLocked} createBlockedReason={roomBlockedReason} onSave={prep => run('set_room_prep', { roomId: state.activeRoomId, prep })} onCreateLike={() => run('create_room_like', { roomId: state.activeRoomId })} />
               </div>
-              <AnswerPanel answer={state.answer} folded={folded} onFold={foldAnswer} busy={answerBusy && !summaryBusy} enabled={canAnswer} setup={answerSetup(state)} setupBusy={state.busy || changingSettings} blockedReason={answerBlockedReason} note={leftOut} contextStatus={state.contextStatus} onSetup={() => openModels(chosenService(state.settings))} onAnswer={() => requestAnswer()} onDetailed={() => requestAnswer(true)} onCancel={() => void run('cancel_answer')} />
+              <AnswerPanel answer={state.answer} folded={folded} onFold={foldAnswer} out={answerOut} onOut={moveAnswer} keys={state.settings.loneKeys} busy={answerBusy && !summaryBusy} enabled={canAnswer} setup={answerSetup(state)} setupBusy={state.busy || changingSettings} blockedReason={answerBlockedReason} note={leftOut} contextStatus={state.contextStatus} onSetup={() => openModels(chosenService(state.settings))} onAnswer={() => requestAnswer()} onDetailed={() => requestAnswer(true)} onCancel={() => void run('cancel_answer')} />
             </div>
           </>}
       </main>
@@ -227,6 +220,6 @@ export function App() {
     <LinkChatDialog open={chatsOpen} linked={state.linkedChats} service={nobody ? null : providerNames[state.settings.provider]} pending={pending} listChats={listChats} error={error} limits={limits} onDismissError={dismissError} onLink={chat => void changeChat('link_chat', chat)} onUnlink={chat => void changeChat('unlink_chat', chat)} onClose={() => setChatsOpen(false)} />
     <RoomTrashDialog open={trashOpen} rooms={trashRooms} locked={roomLocked} lockedReason={roomBlockedReason} restoring={pending.has('restore_room')} error={error} limits={limits} onDismissError={dismissError} onRestore={restoreRoom} onClose={() => setTrashOpen(false)} />
     <SettingsDialog state={state} onPress={pressCard} onLicense={openLicense} open={settingsOpen} onPrograms={settingsOnPrograms} locked={!connected || state.listening || state.busy || state.summaryBusy || changingSettings} lockedReason={!connected ? 'Подожди, пока приложение откроется.' : 'Останови расшифровку и дождись окончания запроса.'} saving={pending.has('update_settings')} error={error} limits={limits} onDismissError={dismissError} onClose={() => setSettingsOpen(false)} onSave={updateSettings} />
-    <HotkeysDialog open={hotkeysOpen} hotkeyError={state.hotkeyError} onClose={() => setHotkeysOpen(false)} />
+    <HotkeysDialog open={hotkeysOpen} loneKeys={state.settings.loneKeys} platform={state.platform} hotkeyError={state.hotkeyError} onClose={() => setHotkeysOpen(false)} />
   </div>;
 }

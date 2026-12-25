@@ -13,5 +13,6 @@ export default defineConfig({
   plugins: [browserCheckServer, react()],
   clearScreen: false,
   server: { port: 1420, strictPort: true, watch: { ignored: ['**/src-tauri/**', '**/artifacts/**', '**/desktop-dist/**', '**/night-dist/**'] } },
-  build: { target: 'es2022' },
+  // The answer in a window of its own has its own page.
+  build: { target: 'es2022', rolldownOptions: { input: ['index.html', 'answer.html'] } },
 });

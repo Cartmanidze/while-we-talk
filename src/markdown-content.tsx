@@ -15,20 +15,23 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   return <div className="md-code-block"><div className="md-code-toolbar"><span>Код</span><button className="text-button" type="button" aria-label="Копировать код" onClick={() => void copy()}><Icon name={copyState === 'copied' ? 'check' : 'copy'} size={13} />{copyState === 'copied' ? 'Скопировано' : 'Копировать'}</button></div><pre ref={code}>{children}</pre>{copyState === 'error' && <span className="md-copy-error" role="status">Выдели код и скопируй его вручную.</span>}</div>;
 }
 
-const components: Components = {
+const contentComponents = (tooltips: boolean): Components => ({
   a: ({ href, children }) => {
     const safe = safeHttpUrl(href ?? '');
-    return safe ? <a href={safe} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" title={safe}>{children}</a> : <span className="md-disabled-link">{children}</span>;
+    return safe ? <a href={safe} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" title={tooltips ? safe : undefined}>{children}</a> : <span className="md-disabled-link">{children}</span>;
   },
-  img: ({ alt }) => <span className="md-image-placeholder" title="Изображения не загружаются автоматически">[Изображение: {alt || 'без описания'}]</span>,
+  img: ({ alt }) => <span className="md-image-placeholder" title={tooltips ? 'Изображения не загружаются автоматически' : undefined}>[Изображение: {alt || 'без описания'}]</span>,
   pre: CodeBlock,
   table: ({ children }) => <div className="md-table-scroll" role="region" aria-label="Таблица" tabIndex={0}><table>{children}</table></div>,
   h1: ({ children }) => <h3 className="md-major-heading">{children}</h3>,
   h2: ({ children }) => <h3>{children}</h3>,
-};
+});
+const components = contentComponents(true);
+const componentsWithoutTooltips = contentComponents(false);
 
-export const MarkdownContent = memo(function MarkdownContent({ text }: { text: string }) {
-  return <div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={components} urlTransform={(url, key) => key === 'href' ? safeHttpUrl(url) : undefined}>{text}</ReactMarkdown></div>;
+/** `tooltips`: Windows draws a tooltip in a window of its own, which capture shows. */
+export const MarkdownContent = memo(function MarkdownContent({ text, tooltips = true }: { text: string; tooltips?: boolean }) {
+  return <div className="markdown-content"><ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml components={tooltips ? components : componentsWithoutTooltips} urlTransform={(url, key) => key === 'href' ? safeHttpUrl(url) : undefined}>{text}</ReactMarkdown></div>;
 });
 
 function PreviewBlock({ children }: { children?: ReactNode }) { return <>{children}{' '}</>; }

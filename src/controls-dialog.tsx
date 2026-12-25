@@ -38,6 +38,8 @@ export function ControlsDialog({ open, state, connected, pending, run, changingS
       ? <p className="field-note">В Linux окно видно при демонстрации всего экрана. Для звонка выбери нужное окно в программе демонстрации.</p>
       : <WindowAppearancePanel settings={state.settings} applied={state.windowAppearanceApplied} connected={connected} run={run} />}
     <div className="hotkeys-help">
+      <label className="window-privacy-toggle"><input type="checkbox" checked={state.settings.loneKeys} disabled={!connected} onChange={event => void run('set_lone_keys', { enabled: event.target.checked })} /><span>Отвечать по одной клавише: Ctrl - быстрый ответ, Alt - подробный</span></label>
+      <p className="field-note">{state.platform === 'linux' ? 'Клавиши работают в окнах приложения.' : 'Во время расшифровки клавиши работают в любой программе. Нажатия не записываются.'}</p>
       <button className="text-button" type="button" onClick={onHotkeys}><Icon name="keyboard" size={16} />Горячие клавиши</button>
       {state.hotkeyError && <p className="hotkey-warning" role="alert">{state.hotkeyError}</p>}
     </div>

@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { App } from '../app';
+import { AnswerWindow } from '../answer-window';
 import { emptyState, type AppState, type ChatInfo, type ExtraUsage, type LinkedChat, type Phase, type ProviderId, type ProviderState, type RecognitionCard, type RoomInfo, type RoomPrep, type SpeechLanguage, type TranscriptEntry, type TranslationState, type TurboView } from '../types';
 import { providerIds } from '../provider-connection';
 import { translationModelKey } from '../room-helpers';
@@ -189,7 +190,7 @@ mockIPC(async (command, payload) => {
       const previous = state.settings;
       state.settings = { ...(args.settings as AppState['settings']), provider: previous.provider, onlyTranscription: previous.onlyTranscription, chatgptModel: previous.chatgptModel, antigravityModel: previous.antigravityModel, claudeModel: previous.claudeModel,
         chatgptTranslationModel: previous.chatgptTranslationModel, antigravityTranslationModel: previous.antigravityTranslationModel, claudeTranslationModel: previous.claudeTranslationModel,
-        hideFromCapture: previous.hideFromCapture, windowOpacity: previous.windowOpacity };
+        hideFromCapture: previous.hideFromCapture, windowOpacity: previous.windowOpacity, loneKeys: previous.loneKeys, answerOut: previous.answerOut };
       break;
     }
     case 'set_room_language':
@@ -248,6 +249,9 @@ mockIPC(async (command, payload) => {
       state.settings.windowOpacity = Number(args.windowOpacity);
       state.windowAppearanceApplied = true;
       break;
+    case 'set_answer_out': state.settings.answerOut = Boolean(args.out); break;
+    case 'set_lone_keys': state.settings.loneKeys = Boolean(args.enabled); break;
+    case 'show_models': break;
     case 'select_model': {
       const id = args.provider as ProviderId; const modelId = String(args.modelId);
       if (!state.providers[id].models.some(model => model.id === modelId)) throw new Error('Модель отсутствует в тестовом каталоге');
@@ -392,6 +396,11 @@ Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
     Object.assign(chat, partial); await publish();
   },
   hotkeyMenu: async () => { Object.assign(state, { menuRequestId: ++menuRequestSequence }); await publish(); },
+  // The window with the answer has asked for the models.
+  modelsRequest: async () => { state.modelsRequestId = ++menuRequestSequence; await publish(); },
+  // Ctrl or Alt in another program has opened that window.
+  answerOut: async (out: boolean) => { state.settings.answerOut = out; await publish(); },
+  putAnswer: async (text: string) => { current().answer = { ...structuredClone(emptyState.answer), text, model: 'fixture-model' }; await publish(); },
   hotkeyNewRoom: async () => {
     if (state.listening || state.busy) state.error = 'Останови расшифровку и дождись окончания запроса';
     else { create(); Object.assign(state, { focusEntryId: null }); }
@@ -489,4 +498,8 @@ Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
     await publish();
   }
 } });
-ReactDOM.createRoot(document.getElementById('root')!).render(<React.StrictMode><App /></React.StrictMode>);
+// The window with the answer has a page of its own: answer.html.
+const answerWindow = new URLSearchParams(location.search).get('window') === 'answer';
+// Nothing else is on it, so the strip that names the test stand goes away.
+if (answerWindow) { document.documentElement.className = 'answer-page'; document.getElementById('root')!.previousElementSibling?.remove(); }
+ReactDOM.createRoot(document.getElementById('root')!).render(<React.StrictMode>{answerWindow ? <AnswerWindow /> : <App />}</React.StrictMode>);

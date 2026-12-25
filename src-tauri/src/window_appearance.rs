@@ -13,6 +13,23 @@ pub fn apply(window: &tauri::WebviewWindow, hide_from_capture: bool, opacity_per
     }
 }
 
+/// Shows a window that has been hidden so far: first the look, confirmed by Windows, then the window itself. Whoever records the
+/// screen never gets a frame of it in between. The program in front keeps the keyboard, and neither the taskbar nor Alt+Tab
+/// lists the window. Apply on the thread that owns it.
+pub fn show_in_background(window: &tauri::WebviewWindow, hide_from_capture: bool, opacity_percent: u8) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let alpha = opacity_alpha(opacity_percent)?;
+        let hwnd = window.hwnd().map_err(|error| format!("Не удалось получить окно: {error}"))?;
+        native::show_in_background(hwnd.0, hide_from_capture, alpha)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hide_from_capture, opacity_percent);
+        window.show().map_err(|error| format!("Не удалось показать окно: {error}"))
+    }
+}
+
 fn opacity_alpha(percent: u8) -> Result<u8, String> {
     if !(30..=100).contains(&percent) { return Err("Непрозрачность окна должна быть от 30 до 100%".into()); }
     Ok(((u16::from(percent) * 255 + 50) / 100) as u8)
@@ -22,9 +39,14 @@ fn opacity_alpha(percent: u8) -> Result<u8, String> {
 mod native {
     use std::ffi::c_void;
     type Hwnd = *mut c_void;
+    const GWL_STYLE: i32 = -16;
     const GWL_EXSTYLE: i32 = -20;
+    const WS_SYSMENU: isize = 0x0008_0000;
     const WS_EX_LAYERED: isize = 0x0008_0000;
+    const WS_EX_APPWINDOW: isize = 0x0004_0000;
+    const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
     const LWA_ALPHA: u32 = 2;
+    const SW_SHOWNOACTIVATE: i32 = 4;
     const WDA_EXCLUDEFROMCAPTURE: u32 = 0x11;
 
     #[link(name = "user32")]
@@ -40,6 +62,7 @@ mod native {
         fn SetLayeredWindowAttributes(hwnd: Hwnd, color_key: u32, alpha: u8, flags: u32) -> i32;
         fn GetLayeredWindowAttributes(hwnd: Hwnd, color_key: *mut u32, alpha: *mut u8, flags: *mut u32) -> i32;
         fn GetWindowThreadProcessId(hwnd: Hwnd, process: *mut u32) -> u32;
+        fn ShowWindow(hwnd: Hwnd, command: i32) -> i32;
     }
     #[link(name = "kernel32")]
     extern "system" {
@@ -58,18 +81,19 @@ mod native {
     struct Layered { color_key: u32, alpha: u8, flags: u32 }
 
     fn error(action: &str) -> String { format!("{action}: {}", std::io::Error::last_os_error()) }
-    fn ex_style(hwnd: Hwnd) -> Result<isize, String> {
+    fn ex_style(hwnd: Hwnd) -> Result<isize, String> { style(hwnd, GWL_EXSTYLE) }
+    fn style(hwnd: Hwnd, index: i32) -> Result<isize, String> {
         unsafe {
             SetLastError(0);
-            let style = get_window_long(hwnd, GWL_EXSTYLE);
+            let style = get_window_long(hwnd, index);
             if style == 0 && GetLastError() != 0 { return Err(error("Не удалось прочитать стиль окна")); }
             Ok(style)
         }
     }
-    fn set_style(hwnd: Hwnd, style: isize) -> Result<(), String> {
+    fn set_style(hwnd: Hwnd, index: i32, style: isize) -> Result<(), String> {
         unsafe {
             SetLastError(0);
-            if set_window_long(hwnd, GWL_EXSTYLE, style) == 0 && GetLastError() != 0 {
+            if set_window_long(hwnd, index, style) == 0 && GetLastError() != 0 {
                 return Err(error("Не удалось изменить стиль окна"));
             }
         }
@@ -117,7 +141,7 @@ mod native {
         let mut failures = Vec::new();
         if let Some(value) = previous_affinity { if let Err(error) = set_affinity(hwnd, value) { failures.push(error); } }
         if let Some(value) = previous { if let Err(error) = set_layered(hwnd, value) { failures.push(error); } }
-        if let Err(error) = set_style(hwnd, style) { failures.push(error); }
+        if let Err(error) = set_style(hwnd, GWL_EXSTYLE, style) { failures.push(error); }
         if failures.is_empty() { Ok(()) } else { Err(failures.join("; ")) }
     }
 
@@ -131,7 +155,7 @@ mod native {
         let mut old_affinity = None;
         let result = (|| {
             if old_layered.is_none() {
-                set_style(hwnd, old_style | WS_EX_LAYERED)?;
+                set_style(hwnd, GWL_EXSTYLE, old_style | WS_EX_LAYERED)?;
                 set_layered(hwnd, Layered { color_key: 0, alpha: 255, flags: LWA_ALPHA })?;
             }
             old_affinity = Some(affinity(hwnd)?);
@@ -156,11 +180,23 @@ mod native {
         Ok(())
     }
 
+    pub(super) fn show_in_background(hwnd: Hwnd, hide_from_capture: bool, alpha: u8) -> Result<(), String> {
+        // Alt+Space would open the menu of the window. That menu is a window of Windows itself, and a recording gets it.
+        set_style(hwnd, GWL_STYLE, style(hwnd, GWL_STYLE)? & !WS_SYSMENU)?;
+        set_style(hwnd, GWL_EXSTYLE, (ex_style(hwnd)? & !WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW)?;
+        apply(hwnd, hide_from_capture, alpha)?;
+        // Not through tao: its first showing activates the window and writes the style anew, without what `apply` has put there.
+        unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+        Ok(())
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
         #[link(name = "user32")]
         extern "system" {
+            fn GetForegroundWindow() -> Hwnd;
+            fn IsWindowVisible(hwnd: Hwnd) -> i32;
             fn CreateWindowExW(ex_style: u32, class: *const u16, title: *const u16, style: u32,
                 x: i32, y: i32, width: i32, height: i32, parent: Hwnd, menu: *mut c_void,
                 instance: *mut c_void, parameter: *mut c_void) -> Hwnd;
@@ -185,6 +221,25 @@ mod native {
             apply(window.0, false, 255).unwrap();
             assert_eq!(affinity(window.0).unwrap(), 0);
             assert_eq!(layered(window.0).unwrap().alpha, 255);
+        }
+        #[test]
+        #[ignore = "Requires a Windows desktop compositor; its own window stands outside the screen"]
+        fn a_window_shown_in_the_background_is_protected_and_takes_nothing_from_the_program_in_front() {
+            const WS_EX_NOACTIVATE: isize = 0x0800_0000;
+            let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+            // As tao makes them: a window for the taskbar, with a menu for Alt+Space.
+            let window = HiddenWindow(unsafe { CreateWindowExW(WS_EX_APPWINDOW as u32, class.as_ptr(), class.as_ptr(), 0x80000000 | WS_SYSMENU as u32,
+                -31000, -31000, 16, 16, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) });
+            assert!(!window.0.is_null());
+            let in_front = unsafe { GetForegroundWindow() };
+            show_in_background(window.0, true, 128).unwrap();
+            assert_eq!(unsafe { IsWindowVisible(window.0) }, 1);
+            assert_eq!((affinity(window.0).unwrap(), layered(window.0).unwrap().alpha), (WDA_EXCLUDEFROMCAPTURE, 128));
+            let style = ex_style(window.0).unwrap();
+            assert_eq!(style & (WS_EX_TOOLWINDOW | WS_EX_APPWINDOW | WS_EX_NOACTIVATE), WS_EX_TOOLWINDOW, "{style:#x}");
+            // Alt+Space would open a menu, and a recording would get it.
+            assert_eq!(unsafe { get_window_long(window.0, GWL_STYLE) } & WS_SYSMENU, 0);
+            assert_eq!(unsafe { GetForegroundWindow() }, in_front);
         }
     }
 }
