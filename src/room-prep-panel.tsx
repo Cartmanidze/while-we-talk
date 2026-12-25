@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { cleanPrep, fieldsOverLimit, letterCount, prepIsEmpty, prepLimits, type PrepField } from './room-prep';
 import { useRoomPrepDraft } from './use-room-prep-draft';
 import type { RoomPrep } from './types';
@@ -14,7 +15,8 @@ const prepFields: { field: PrepField; id: string; label: string; rows: number; p
  * What the model reads before every answer in the room, and the terms speech recognition expects in it.
  * Unsaved edits wait in their room like the draft of a note.
  */
-export function RoomPrepPanel({ roomId, saved, locked, saving, creating, createLocked, createBlockedReason, onSave, onCreateLike }: {
+export function RoomPrepPanel({ roomId, saved, chats, hasChats, locked, saving, creating, createLocked, createBlockedReason, onSave, onCreateLike }: {
+  /** The section of the linked chats, above the fields. */ chats: ReactNode; hasChats: boolean;
   roomId: string; saved: RoomPrep; locked: boolean; saving: boolean; creating: boolean; createLocked: boolean; createBlockedReason: string;
   onSave: (prep: RoomPrep) => Promise<boolean>; onCreateLike: () => Promise<boolean>;
 }) {
@@ -27,10 +29,12 @@ export function RoomPrepPanel({ roomId, saved, locked, saving, creating, createL
     const sent = prep;
     if (await onSave(cleanPrep(sent))) draft.clearIfUnchanged(sent);
   }
+  const copyable = !prepIsEmpty(saved) || hasChats;
   const copyNote = dirty ? 'Сначала сохрани подготовку' : createLocked ? createBlockedReason : '';
   return <section className="conversation-panel prep-panel" aria-labelledby="prep-title">
     <div className="panel-heading"><h2 id="prep-title">Подготовка комнаты</h2></div>
     <div className="prep-scroll">
+      {chats}
       <p className="field-note">Модель читает цель, контекст и «Как отвечать» перед каждым ответом в этой комнате. Итог учитывает цель и контекст. Имена и термины нужны распознаванию речи.</p>
       {prepFields.map(({ field, id, label, rows, placeholder, note }) => {
         const count = letterCount(prep[field]);
@@ -51,9 +55,9 @@ export function RoomPrepPanel({ roomId, saved, locked, saving, creating, createL
       {tooLong && <p id="prep-too-long" className="field-note error-text">Сократи текст, чтобы сохранить</p>}
       <div className="prep-actions">
         <button className="button button-primary" type="button" disabled={!canSave} aria-describedby={tooLong ? 'prep-too-long' : undefined} onClick={() => void save()}>{saving ? 'Сохраняю…' : 'Сохранить'}</button>
-        {!prepIsEmpty(saved) && <button className="button button-secondary" type="button" disabled={dirty || createLocked || creating || locked} aria-describedby={copyNote ? 'prep-copy-note' : undefined} onClick={() => void onCreateLike()}>{creating ? 'Создаю комнату…' : 'Новая комната с такой же подготовкой'}</button>}
+        {copyable && <button className="button button-secondary" type="button" disabled={dirty || createLocked || creating || locked} aria-describedby={copyNote ? 'prep-copy-note' : undefined} onClick={() => void onCreateLike()}>{creating ? 'Создаю комнату…' : 'Новая комната с такой же подготовкой'}</button>}
       </div>
-      {!prepIsEmpty(saved) && copyNote && <p id="prep-copy-note" className="field-note" role="status">{copyNote}</p>}
+      {copyable && copyNote && <p id="prep-copy-note" className="field-note" role="status">{copyNote}</p>}
     </div>
   </section>;
 }

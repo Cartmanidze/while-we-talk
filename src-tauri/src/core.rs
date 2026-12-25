@@ -304,6 +304,8 @@ pub struct AppState {
     pub translation: crate::translation::TranslationView,
     /// The saved preparation of the open room; empty without a room.
     pub room_prep: RoomPrep,
+    /// The chats of Claude Code and Codex linked to the open room.
+    pub linked_chats: Vec<crate::chats::ChatRow>,
     /// What the footer says about background compression: it runs, or why it stopped. None: nothing to say.
     pub compaction: Option<String>,
     /// The last warning of listening put in `error`; a new request leaves the red bar alone while it shows this.
@@ -332,7 +334,7 @@ impl AppState {
             limit_text: crate::providers::CHATGPT_LIMIT,
             room_language: SpeechLanguage::default(), room_translate: false,
             translation: crate::translation::TranslationView::default(),
-            room_prep: RoomPrep::default(),
+            room_prep: RoomPrep::default(), linked_chats: vec![],
             compaction: None, listening_warning: None,
             listening_notice: None, listening_issues: crate::listening::Issues::default(),
             context_status: "История сохраняется целиком на этом компьютере".into() }

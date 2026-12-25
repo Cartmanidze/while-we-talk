@@ -3,10 +3,11 @@ import ReactDOM from 'react-dom/client';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { App } from '../app';
-import { emptyState, type AppState, type ExtraUsage, type Phase, type ProviderId, type ProviderState, type RoomInfo, type RoomPrep, type SpeechLanguage, type TranscriptEntry, type TranslationState } from '../types';
+import { emptyState, type AppState, type ChatInfo, type ExtraUsage, type LinkedChat, type Phase, type ProviderId, type ProviderState, type RoomInfo, type RoomPrep, type SpeechLanguage, type TranscriptEntry, type TranslationState } from '../types';
 import { providerIds } from '../provider-connection';
 import { translationModelKey } from '../room-helpers';
 import { fieldsOverLimit } from '../room-prep';
+import { MAX_LINKED_CHATS } from '../linked-chats';
 import '../styles.css';
 
 if (!import.meta.env.DEV) throw new Error('The test harness is available only through the development server');
@@ -14,17 +15,20 @@ Object.defineProperty(window, 'isTauri', { value: true, configurable: true });
 const style = document.createElement('style');
 style.textContent = '.desktop-shell {height:calc(100dvh - 24px)}'; document.head.append(style);
 
-type FixtureRoom = { info: RoomInfo; entries: TranscriptEntry[]; answer: AppState['answer']; language: SpeechLanguage; translate: boolean; prep: RoomPrep };
+type FixtureRoom = { info: RoomInfo; entries: TranscriptEntry[]; answer: AppState['answer']; language: SpeechLanguage; translate: boolean; prep: RoomPrep; chats: LinkedChat[] };
 /** A stand-in for a screenshot: a screen of 1920×1080 with a window and lines of text. */
 const lineWidths = [1100, 900, 1240, 640, 980, 1180, 720, 1040, 560];
 const FIXTURE_SCREENSHOT = `data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1080" viewBox="0 0 1920 1080"><rect width="1920" height="1080" fill="#20242c"/><rect x="160" y="120" width="1600" height="840" rx="18" fill="#f5f6f8"/><rect x="160" y="120" width="1600" height="72" rx="18" fill="#dde1e8"/>${lineWidths.map((width, line) => `<rect x="240" y="${260 + line * 70}" width="${width}" height="26" rx="13" fill="#9aa3b2"/>`).join('')}</svg>`)}`;
 let state: AppState;
 let rooms: FixtureRoom[];
 let trashed: FixtureRoom[];
+/** The chats of Claude Code and Codex on this computer. */
+let computerChats: ChatInfo[] = [];
 const authGenerations = { chatgpt: 0, antigravity: 0, claude: 0 };
 const calls: { command: string; args: Record<string, unknown> }[] = [];
 let serial = 0;
 let failCommand: string | null = null;
+let failTimes = 1;
 const FAILED = 'Тест: операция не удалась. Данные сохранены.';
 let failText = FAILED;
 let answerDelay = 450;
@@ -62,7 +66,7 @@ const searchDelays = new Map<string, number>();
 const commandDelays = new Map<string, number>();
 const authDelays = new Map<ProviderId, number>();
 function reset() {
-  state = { ...structuredClone(emptyState), limitText: LIMIT_TEXT }; rooms = []; trashed = []; calls.length = 0; serial = 0; generation++; deviceRefreshes = 0;
+  state = { ...structuredClone(emptyState), limitText: LIMIT_TEXT }; rooms = []; trashed = []; computerChats = []; calls.length = 0; serial = 0; generation++; deviceRefreshes = 0;
   searchDelays.clear(); commandDelays.clear(); authDelays.clear(); checking.clear(); forced.clear(); failCommand = null; claudeExtraUsage = 'unknown';
   authGenerations.chatgpt++; authGenerations.antigravity++; authGenerations.claude++;
   state.audioReady = true; state.audioStatus = 'Тестовый звук · оборудование не используется';
@@ -88,17 +92,17 @@ function sync() {
     const room = current(); state.roomTitle = room.info.title; state.roomSummary = room.info.summary;
     state.summaryStale = room.info.summaryStale; state.historyTotal = room.entries.length;
     state.transcript = room.entries.slice(-state.historyLimit); state.answer = room.answer;
-    state.roomLanguage = room.language; state.roomTranslate = room.translate; state.roomPrep = structuredClone(room.prep);
+    state.roomLanguage = room.language; state.roomTranslate = room.translate; state.roomPrep = structuredClone(room.prep); state.linkedChats = structuredClone(room.chats);
   } else {
     state.transcript = []; state.historyTotal = 0; state.roomTitle = ''; state.roomSummary = ''; state.summaryStale = false; state.answer = structuredClone(emptyState.answer); state.focusEntryId = null;
     state.roomLanguage = 'ru'; state.roomTranslate = false; state.translation = structuredClone(emptyState.translation);
-    state.roomPrep = structuredClone(emptyState.roomPrep);
+    state.roomPrep = structuredClone(emptyState.roomPrep); state.linkedChats = [];
   }
 }
 async function publish() { sync(); await emit('app-state', structuredClone(state)); }
 function create() {
   const now = new Date().toISOString();
-  const room: FixtureRoom = { info: { id: `test-${++serial}`, title: 'Новая комната', pinned: false, createdAt: now, updatedAt: now, entryCount: 0, summary: '', summaryStale: false }, entries: [], answer: structuredClone(emptyState.answer), language: 'ru', translate: false, prep: structuredClone(emptyState.roomPrep) };
+  const room: FixtureRoom = { info: { id: `test-${++serial}`, title: 'Новая комната', pinned: false, createdAt: now, updatedAt: now, entryCount: 0, summary: '', summaryStale: false }, entries: [], answer: structuredClone(emptyState.answer), language: 'ru', translate: false, prep: structuredClone(emptyState.roomPrep), chats: [] };
   rooms.push(room); state.activeRoomId = room.info.id; state.historyLimit = 200; state.translation = structuredClone(emptyState.translation); Object.assign(state, { menuRequestId: 0 }); return room;
 }
 mockIPC(async (command, payload) => {
@@ -107,7 +111,7 @@ mockIPC(async (command, payload) => {
   // Like get_state, re-reading the device list is a background read and not an action of the user.
   if (command === 'refresh_devices') { deviceRefreshes++; await publish(); return null; }
   calls.push({ command, args: structuredClone(args) });
-  if (command === failCommand) { failCommand = null; throw new Error(failText); }
+  if (command === failCommand) { if (--failTimes <= 0) failCommand = null; throw new Error(failText); }
   const commandDelay = commandDelays.get(`${command}:${String(args.provider ?? '')}`) ?? 0;
   if (commandDelay && command !== 'refresh_models') await new Promise(resolve => setTimeout(resolve, commandDelay));
   switch (command) {
@@ -186,12 +190,26 @@ mockIPC(async (command, payload) => {
       current().prep = structuredClone(prep);
       break;
     }
-    // As create_room_like in lib.rs: the rules of a room change, then a room with the same preparation and language.
+    case 'list_chats': return structuredClone(computerChats);
+    // As link_chat and unlink_chat in lib.rs: like the preparation, they work during listening and answers.
+    case 'link_chat':
+    case 'unlink_chat': {
+      if (args.roomId !== state.activeRoomId) throw new Error('Комната уже сменилась. Повтори действие в открытой комнате.');
+      const room = current(); const same = (chat: ChatInfo | LinkedChat) => chat.program === args.program && chat.id === args.id;
+      if (command === 'unlink_chat') { room.chats = room.chats.filter(chat => !same(chat)); break; }
+      const chat = computerChats.find(same);
+      if (!chat) throw new Error('Этого чата больше нет на компьютере. Закрой список и открой его заново.');
+      if (room.chats.some(same)) break;
+      if (room.chats.length >= MAX_LINKED_CHATS) throw new Error('К комнате можно привязать до 5 чатов. Отвяжи лишний и попробуй ещё раз.');
+      room.chats.push({ program: chat.program, id: chat.id, title: chat.title, project: chat.project, state: 'ready', bytes: 20_000, beginningLost: false, room: 20_000 });
+      break;
+    }
+    // As create_room_like in lib.rs: the rules of a room change, then a room with the same preparation, chats and language.
     case 'create_room_like': {
       if (state.listening || state.busy) throw new Error('Останови расшифровку и дождись окончания запроса');
       if (args.roomId !== state.activeRoomId) throw new Error('Комната уже сменилась. Повтори действие в открытой комнате.');
       const source = current(); const room = create();
-      room.prep = structuredClone(source.prep); room.language = source.language;
+      room.prep = structuredClone(source.prep); room.chats = structuredClone(source.chats); room.language = source.language;
       break;
     }
     case 'select_translation_model': {
@@ -309,7 +327,14 @@ mockIPC(async (command, payload) => {
 Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
   inspect: () => structuredClone({ state, rooms, trashed, calls, deviceRefreshes }),
   reset: async () => { reset(); await publish(); },
-  failNext: (command: string, text = FAILED) => { failCommand = command; failText = text; },
+  failNext: (command: string, text = FAILED, times = 1) => { failCommand = command; failText = text; failTimes = times; },
+  putChats: (chats: ChatInfo[]) => { computerChats = chats; },
+  // What the app reports about a chat of the open room: it is read, it is gone, how much of it goes to the model.
+  chatState: async (id: string, partial: Partial<LinkedChat>) => {
+    const chat = current().chats.find(chat => chat.id === id);
+    if (!chat) throw new Error(`Чат не привязан: ${id}`);
+    Object.assign(chat, partial); await publish();
+  },
   hotkeyMenu: async () => { Object.assign(state, { menuRequestId: ++menuRequestSequence }); await publish(); },
   hotkeyNewRoom: async () => {
     if (state.listening || state.busy) state.error = 'Останови расшифровку и дождись окончания запроса';
@@ -355,7 +380,7 @@ Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
     await publish();
   },
   delaySearch: (query: string, milliseconds: number) => { searchDelays.set(query.toLocaleLowerCase('ru'), milliseconds); },
-  delayCommand: (command: string, provider: ProviderId, milliseconds: number) => { commandDelays.set(`${command}:${provider}`, milliseconds); },
+  delayCommand: (command: string, provider: ProviderId | '', milliseconds: number) => { commandDelays.set(`${command}:${provider}`, milliseconds); },
   delayAnswer: (milliseconds: number) => { answerDelay = milliseconds; },
   delayAuth: (provider: ProviderId, milliseconds: number) => { authDelays.set(provider, milliseconds); },
   reportClaudeExtraUsage: (value: ExtraUsage) => { claudeExtraUsage = value; },

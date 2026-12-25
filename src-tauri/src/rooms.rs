@@ -1,4 +1,5 @@
 use crate::blocks::{clock_label, day_label, local_time, source_label, Blocks};
+use crate::chats::LinkedChat;
 use crate::core::{AnswerState, RoomPrep, SpeechLanguage, TranscriptEntry, UNRELIABLE_MARK};
 use serde::{Deserialize, Serialize};
 use std::{fs::{self, File, OpenOptions}, io::{ErrorKind, Write}, path::{Path, PathBuf}, sync::Mutex};
@@ -34,6 +35,9 @@ pub struct Room {
     /// What the user wrote for the model: the room's goal, context and how to answer.
     #[serde(default)]
     pub prep: RoomPrep,
+    /// Chats of Claude Code and Codex that every answer takes into account. What was said there stays in their files.
+    #[serde(default)]
+    pub linked_chats: Vec<LinkedChat>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -353,9 +357,9 @@ impl RoomStore {
         }
         Ok((ids.into_iter().collect(),issues))
     }
-    pub fn create(&self) -> Result<Room,String> { self.create_with(RoomPrep::default(),SpeechLanguage::Ru) }
-    /// A new empty room that starts with this preparation and speech language.
-    pub fn create_with(&self,prep:RoomPrep,language:SpeechLanguage) -> Result<Room,String> {
+    pub fn create(&self) -> Result<Room,String> { self.create_with(RoomPrep::default(),SpeechLanguage::Ru,vec![]) }
+    /// A new empty room that starts with this preparation, speech language and linked chats.
+    pub fn create_with(&self,prep:RoomPrep,language:SpeechLanguage,linked_chats:Vec<LinkedChat>) -> Result<Room,String> {
         let _guard=self.access.lock().map_err(|_| "Хранилище комнат требует перезапуска после ошибки")?;
         for _ in 0..10 {
             let id=random_id()?;
@@ -366,7 +370,7 @@ impl RoomStore {
                 created_at:created.clone(),updated_at:created,entries:vec![],answer:AnswerState::default(),
                 summary:String::new(),summary_through:0,memory:String::new(),memory_through:0,screenshots_through:0,
                 // A new room never spends the subscription on translation until asked to.
-                language,translate:false,prep };
+                language,translate:false,prep,linked_chats };
             self.write_room(&room)?; return Ok(room);
         }
         Err("Не удалось подобрать уникальный идентификатор комнаты".into())
@@ -830,6 +834,7 @@ mod tests {
         assert_eq!((room.language, room.translate), (SpeechLanguage::Ru, false));
         assert_eq!((room.entries[0].language.clone(), room.entries[0].translation.clone(), room.entries[0].awaiting_translation), (None, None, false));
         assert_eq!(room.prep, RoomPrep::default());
+        assert!(room.linked_chats.is_empty());
     }
     #[test]
     fn new_rooms_start_in_russian_without_translation() {
@@ -846,7 +851,7 @@ mod tests {
         let prep = RoomPrep { goal: "Собеседование".into(), context: "Резюме: пять лет на Rust".into(), answer_style: "Коротко".into(), terms: "Kafka, Иванов".into() };
         let id = {
             let store = RoomStore::open(dir.0.clone()).unwrap();
-            let room = store.create_with(prep.clone(), SpeechLanguage::En).unwrap();
+            let room = store.create_with(prep.clone(), SpeechLanguage::En, vec![]).unwrap();
             assert_eq!((room.prep.clone(), room.language, room.translate), (prep.clone(), SpeechLanguage::En, false));
             assert!(room.entries.is_empty() && room.summary.is_empty() && room.memory.is_empty() && !room.pinned);
             assert_eq!(room.title, "Новая комната");

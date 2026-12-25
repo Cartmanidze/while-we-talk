@@ -509,9 +509,10 @@ fn history_in<Tz: chrono::TimeZone>(entries: &[TranscriptEntry], from: usize, zo
     history
 }
 
-/// The most the compressed memory may take under `budget`.
+/// The most the compressed memory may take under `budget`. A third: what the linked chats leave of the smallest budget
+/// still has room for the largest memory, so linking a chat does not make the memory anew.
 pub fn memory_budget(budget: usize) -> usize {
-    (budget / 4).min(12000)
+    (budget / 3).min(12000)
 }
 
 /// How many bytes the history from entry `from` on takes in a request, in the time of this computer.
@@ -887,7 +888,7 @@ mod tests {
         assert_eq!(ready_prompt(&entries, &tail, full.len() - 1, false, &plain),
             Some(answer_prompt(&entries, &tail.memory, 25, usize::MAX, &plain).unwrap()));
         assert_eq!(ready_prompt(&[], &none, 5000, false, &plain), None);
-        assert_eq!((memory_budget(52_428), memory_budget(8192)), (12_000, 2048));
+        assert_eq!((memory_budget(52_428), memory_budget(8192)), (12_000, 2730));
         let question = [entry(0, "Вопрос")];
         assert_eq!(fixed_len(&prep(), 1) + history_len(&question, 0),
             answer_prompt(&question, "", 0, usize::MAX, &prep()).unwrap().len());
@@ -1323,7 +1324,7 @@ mod stress_tests {
             &RoomPrep::default(),
             |_| {
                 calls.set(calls.get() + 1);
-                ready(Ok("я".repeat(1025)))
+                ready(Ok("я".repeat(1366)))
             },
             |_| {
                 committed.set(true);

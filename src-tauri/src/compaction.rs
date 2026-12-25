@@ -270,8 +270,8 @@ mod tests {
         let prep = RoomPrep::default();
         let entries: Vec<_> = (0..200).map(|index| said(index, 150)).collect();
         let big = MemoryCheckpoint { memory: "п".repeat(5_000), through: 190 }; // 10 000 байт
-        assert!(target(&entries, &big, &prep, 32_000).is_some());
-        assert_eq!(target(&entries, &big, &prep, 32_000), target(&entries, &none(), &prep, 32_000));
+        assert!(target(&entries, &big, &prep, 29_000).is_some());
+        assert_eq!(target(&entries, &big, &prep, 29_000), target(&entries, &none(), &prep, 29_000));
         assert_eq!(target(&entries, &big, &prep, BUDGET), None, "под большой бюджет память помещается, а после неё лишь 10 реплик");
     }
     #[test]

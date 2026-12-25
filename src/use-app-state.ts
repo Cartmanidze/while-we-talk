@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { emptyState, type AppState, type RoomSearchHit } from './types';
+import { emptyState, type AppState, type ChatInfo, type RoomSearchHit } from './types';
 import { commandKey } from './command-pending';
 
 export function useAppState() {
@@ -77,10 +77,11 @@ export function useAppState() {
     if (!isTauri()) throw new Error('Поиск по истории доступен в приложении While We Talk.');
     return invoke<RoomSearchHit[]>('search_rooms', { query });
   }, []);
+  const listChats = useCallback(async (): Promise<ChatInfo[]> => invoke<ChatInfo[]>('list_chats'), []);
   /** The services are on the screen, so the app keeps an eye on them even when nobody answers. Not through `run`:
       it drops a quick repeat, and the app would go on as if they were still shown. */
   const showServices = useCallback((shown: boolean) => {
     if (isTauri()) invoke('show_services', { shown }).catch(() => { /* nothing the person asked for */ });
   }, []);
-  return { state, run, exportRoom, searchRooms, showServices, pending, connected, error: connectionError || state.error, dismissError };
+  return { state, run, exportRoom, searchRooms, listChats, showServices, pending, connected, error: connectionError || state.error, dismissError };
 }
