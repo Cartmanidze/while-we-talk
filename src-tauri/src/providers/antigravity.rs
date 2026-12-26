@@ -755,7 +755,7 @@ esac
         // The program does not exist, and starting a session would create its work folder.
         let folder = std::env::temp_dir().join(format!("agy-missing-model-{:032x}", rand::random::<u128>()));
         let mut cli = Antigravity::new(folder.join("no-such-agy"), folder.join("work"));
-        cli.catalog.models = vec![ModelOption { id: "chosen".into(), name: "Chosen".into(), context_window: None }];
+        cli.catalog.models = vec![ModelOption { id: "chosen".into(), name: "Chosen".into(), context_window: None, pictures: None }];
         cli.catalog.selected = Some("chosen".into());
         let error = cli
             .translate(Some("gone"), "Переводи.", "Перевести", &AtomicBool::new(false), &AtomicBool::new(false))

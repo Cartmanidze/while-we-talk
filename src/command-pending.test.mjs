@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { commandKey, commandPending } from './command-pending.ts';
 
 test('independent service operations have distinct pending identities', () => {
-  for (const command of ['refresh_models', 'select_model', 'connect_provider', 'cancel_provider_login']) {
-    const keys = ['chatgpt', 'antigravity', 'claude'].map(provider => commandKey(command, { provider }));
-    assert.equal(new Set(keys).size, 3);
+  for (const command of ['refresh_models', 'select_model', 'connect_provider', 'cancel_provider_login', 'disconnect_api']) {
+    const keys = ['chatgpt', 'antigravity', 'claude', 'api-3'].map(provider => commandKey(command, { provider }));
+    assert.equal(new Set(keys).size, 4);
     assert.equal(commandKey(command, { provider: 'claude' }), `${command}:claude`);
   }
 });

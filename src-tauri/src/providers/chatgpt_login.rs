@@ -428,7 +428,7 @@ impl LoginStore {
     fn save(&self, record: &Record) -> Result<(), String> {
         let bytes = serde_json::to_vec(record).map_err(|_| "Не удалось подготовить вход к записи")?;
         std::fs::create_dir_all(&self.0.folder).map_err(|_| "Не удалось создать папку входа")?;
-        secret_file::write(&self.file(), &bytes)
+        secret_file::write(&self.file(), &bytes).map_err(|_| "Не удалось сохранить вход на диске".into())
     }
     fn save_again(&self) {
         let mut login = self.login();
@@ -453,13 +453,8 @@ impl LoginStore {
         self.0.folder.join("registration.json")
     }
 }
-/// A random UUID, version 4.
 fn new_host_id() -> String {
-    let mut bytes: [u8; 16] = rand::random();
-    bytes[6] = bytes[6] & 0x0f | 0x40;
-    bytes[8] = bytes[8] & 0x3f | 0x80;
-    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    format!("urn:uuid:{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+    format!("urn:uuid:{}", random_uuid())
 }
 
 const NO_RIGHT: &str = "OpenAI не разрешает этому входу обращаться к моделям. Войди снова";

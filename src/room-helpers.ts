@@ -1,4 +1,4 @@
-import type { HistorySource, ProviderId, RoomInfo, RoomSearchHit, RoomTrashInfo, SpeechLanguage, TranscriptEntry } from './types';
+import type { HistorySource, RoomInfo, RoomSearchHit, RoomTrashInfo, SpeechLanguage, TranscriptEntry } from './types';
 
 /** The languages a room can be spoken in, in the order the header offers them. */
 export const speechLanguages: { value: SpeechLanguage; label: string }[] = [
@@ -9,10 +9,6 @@ export const speechLanguages: { value: SpeechLanguage; label: string }[] = [
 /** The translation checkbox says which language the speech goes into. */
 export function translationLabel(language: SpeechLanguage): string {
   return { ru: 'Переводить на английский', en: 'Переводить на русский', 'ru+en': 'Переводить на другой язык' }[language];
-}
-/** The setting that keeps the translation model of `provider`. */
-export function translationModelKey(provider: ProviderId): `${ProviderId}TranslationModel` {
-  return `${provider}TranslationModel`;
 }
 
 /** The lines under the conversation: how the answer goes, under it the background compression. With neither,

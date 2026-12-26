@@ -1,5 +1,6 @@
-use serde::{Deserialize, Serialize};
-use std::{collections::VecDeque, path::Path, time::Instant};
+use serde::{Deserialize, Serialize, Serializer};
+use std::{collections::{BTreeMap, VecDeque}, path::Path, sync::LazyLock, time::Instant};
+use crate::providers::{api::Connection, ProviderId};
 use crate::recognition::Card;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,10 +50,37 @@ pub struct Settings {
     /// 0 in files written before devices followed the system on their own.
     #[serde(default)]
     pub device_choice_version: u8,
+    /// The services by a key. They have a file of their own (`Store`), and the window changes them only by commands.
+    #[serde(skip_deserializing, serialize_with = "for_the_window")]
+    pub connections: Vec<Connection>,
 }
 
-/// The services the file may name. The first one stands there until the person chooses.
-const SERVICES: [&str; 3] = ["chatgpt", "antigravity", "claude"];
+/// A connection as the window sees it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConnectionView<'a> {
+    #[serde(flatten)]
+    connection: &'a Connection,
+    code: ProviderId,
+    /// Who answers, how and where.
+    about: String,
+    /// The service has a page about the keys and the spending.
+    page: bool,
+    /// The model is at home: nothing is paid for, and the conversation goes nowhere.
+    near: bool,
+}
+fn for_the_window<S: Serializer>(connections: &[Connection], to: S) -> Result<S::Ok, S::Error> {
+    to.collect_seq(connections.iter().map(|connection| ConnectionView {
+        connection,
+        code: ProviderId::Api(connection.id),
+        about: connection.about(),
+        page: connection.service().is_some_and(|service| service.page.is_some()),
+        near: connection.near(),
+    }))
+}
+
+/// Stands in the file until the person chooses.
+const FIRST_SERVICE: ProviderId = ProviderId::Chatgpt;
 const DEVICE_CHOICE_VERSION: u8 = 1;
 const MAX_HINT_CHARS: usize = 400;
 
@@ -77,7 +105,7 @@ impl Settings {
     pub fn defaults(workspace: &Path) -> Self {
         Self {
             mic_enabled: true, system_enabled: true, mic_device_id: None, system_device_id: None,
-            provider: SERVICES[0].into(), only_transcription: false,
+            provider: FIRST_SERVICE.code(), only_transcription: false,
             #[cfg(windows)]
             antigravity_path: workspace.join("identityproxy-prototype/vendor/antigravity/agy.exe").to_string_lossy().into(),
             #[cfg(target_os = "linux")]
@@ -89,26 +117,50 @@ impl Settings {
             lone_keys: default_lone_keys(), answer_out: false, answer_place: None,
             whisper_hint: String::new(),
             device_choice_version: DEVICE_CHOICE_VERSION,
+            connections: Vec::new(),
+        }
+    }
+    /// All services, in the order of the window.
+    pub fn services(&self) -> Vec<ProviderId> {
+        ProviderId::SUBSCRIPTIONS.into_iter().chain(self.connections.iter().map(|known| ProviderId::Api(known.id))).collect()
+    }
+    /// Whether there is such a service. A connection may have gone.
+    pub fn has(&self, provider: ProviderId) -> bool { self.services().contains(&provider) }
+    /// The service that answers or answered last. None: it is there no more.
+    pub fn last_service(&self) -> Option<ProviderId> { ProviderId::parse(&self.provider).filter(|provider| self.has(*provider)) }
+    /// `None` for a subscription and for a connection that is gone.
+    pub fn connection(&self, provider: ProviderId) -> Option<&Connection> {
+        self.connections.iter().find(|known| ProviderId::Api(known.id) == provider)
+    }
+    pub fn connection_mut(&mut self, provider: ProviderId) -> Option<&mut Connection> {
+        self.connections.iter_mut().find(|known| ProviderId::Api(known.id) == provider)
+    }
+    /// What the person calls a service.
+    pub fn title_of(&self, provider: ProviderId) -> String {
+        match provider {
+            ProviderId::Chatgpt => "ChatGPT".into(),
+            ProviderId::Antigravity => "Antigravity".into(),
+            ProviderId::Claude => "Claude Code".into(),
+            ProviderId::Api(_) => self.connection(provider).map_or("Подключение по API".into(), |known| known.name.clone()),
         }
     }
     /// The settings the app starts with. `saved`: the settings file, if there is one; without it a new person starts
     /// with transcription only. `chatgpt_registered`: OpenAI knows the app on this computer. A file from before this
     /// choice existed may name ChatGPT without it: nobody could sign in then, so no model was in use here.
-    pub fn at_start(saved: Option<&[u8]>, workspace: &Path, chatgpt_registered: bool) -> Self {
-        let Some((bytes, mut settings)) = saved.and_then(|bytes| Some((bytes, Self::load(bytes)?))) else {
-            return Self { only_transcription: true, ..Self::defaults(workspace) };
+    pub fn at_start(saved: Option<&[u8]>, workspace: &Path, chatgpt_registered: bool, connections: Vec<Connection>) -> Self {
+        let Some((bytes, mut settings)) = saved.and_then(|bytes| Some((bytes, Self::load(bytes, connections.clone())?))) else {
+            return Self { only_transcription: true, connections, ..Self::defaults(workspace) };
         };
         let has_the_choice = serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|file| file.get("onlyTranscription").is_some());
         if !has_the_choice && settings.provider == "chatgpt" && !chatgpt_registered { settings.only_transcription = true; }
         settings
     }
     /// Reads a settings file. Invalid content yields None, so the caller starts from defaults. A service this version
-    /// does not know costs only the choice: nobody answers until the person chooses again.
-    pub fn load(bytes: &[u8]) -> Option<Self> {
-        let mut settings = serde_json::from_slice::<Self>(bytes).ok()?;
-        if !SERVICES.contains(&settings.provider.as_str()) {
-            settings.provider = SERVICES[0].into();
-            settings.only_transcription = true;
+    /// does not know, or a connection that is gone, costs only the choice: nobody answers until the person chooses again.
+    pub fn load(bytes: &[u8], connections: Vec<Connection>) -> Option<Self> {
+        let mut settings = Self { connections, ..serde_json::from_slice(bytes).ok()? };
+        if settings.last_service().is_none() {
+            settings.nobody_answers();
         }
         settings.validate().ok()?;
         if settings.device_choice_version < DEVICE_CHOICE_VERSION {
@@ -120,10 +172,16 @@ impl Settings {
         }
         Some(settings)
     }
+    /// The service that answered is there no more.
+    pub fn nobody_answers(&mut self) {
+        self.provider = FIRST_SERVICE.code();
+        self.only_transcription = true;
+    }
     /// What goes into the settings file. Versions up to 0.11.0 do not open a file without the paths of recognition, so it
     /// has the ones that name the parts of the app. This version reads none of them.
     pub fn to_file(&self) -> serde_json::Result<Vec<u8>> {
         let mut file = serde_json::to_value(self)?;
+        if let Some(fields) = file.as_object_mut() { fields.remove("connections"); }
         #[cfg(windows)]
         let python = "auto";
         #[cfg(target_os = "linux")]
@@ -136,7 +194,7 @@ impl Settings {
         if !(30..=100).contains(&self.window_opacity) {
             return Err("Непрозрачность окна должна быть от 30 до 100%".into());
         }
-        if !SERVICES.contains(&self.provider.as_str()) {
+        if self.last_service().is_none() {
             return Err("Неизвестный сервис".into());
         }
         for path in [&self.antigravity_path, &self.claude_path] {
@@ -163,7 +221,17 @@ pub fn recognition_by_hand(saved: &[u8]) -> bool {
 
 #[derive(Clone, Debug, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct UiModel { pub id: String, pub name: String, pub context_window: Option<usize> }
+pub struct UiModel {
+    pub id: String, pub name: String, pub context_window: Option<usize>,
+    /// Whether it takes screenshots. None: nobody has told.
+    #[serde(skip)]
+    pub pictures: Option<bool>,
+}
+impl From<crate::providers::ModelOption> for UiModel {
+    fn from(model: crate::providers::ModelOption) -> Self {
+        Self { id: model.id, name: model.name, context_window: model.context_window, pictures: model.pictures }
+    }
+}
 #[derive(Clone, Debug, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderState {
@@ -187,8 +255,46 @@ pub struct ProviderState {
     #[serde(skip)]
     pub density: Option<crate::providers::Density>,
 }
+impl ProviderState {
+    pub fn model(&self) -> Option<&UiModel> { self.models.iter().find(|model| Some(&model.id) == self.selected_model.as_ref()) }
+}
+/// The cards of all services. The window finds each by its code.
 #[derive(Clone, Debug, Serialize, Default)]
-pub struct ProviderStates { pub chatgpt: ProviderState, pub antigravity: ProviderState, pub claude: ProviderState }
+pub struct ProviderStates {
+    pub chatgpt: ProviderState, pub antigravity: ProviderState, pub claude: ProviderState,
+    #[serde(flatten)]
+    by_key: BTreeMap<ProviderId, ProviderState>,
+    /// Takes what still comes for a connection that is gone. Nobody reads it.
+    #[serde(skip)]
+    nowhere: ProviderState,
+}
+impl ProviderStates {
+    /// A connection gets its card. The subscriptions have theirs.
+    pub fn add(&mut self, provider: ProviderId) {
+        if let ProviderId::Api(_) = provider { self.by_key.entry(provider).or_default(); }
+    }
+    pub fn remove(&mut self, provider: ProviderId) { self.by_key.remove(&provider); }
+    pub fn of(&self, provider: ProviderId) -> &ProviderState {
+        static NOBODY: LazyLock<ProviderState> = LazyLock::new(ProviderState::default);
+        match provider {
+            ProviderId::Chatgpt => &self.chatgpt,
+            ProviderId::Antigravity => &self.antigravity,
+            ProviderId::Claude => &self.claude,
+            ProviderId::Api(_) => self.by_key.get(&provider).unwrap_or(&NOBODY),
+        }
+    }
+    pub fn of_mut(&mut self, provider: ProviderId) -> &mut ProviderState {
+        match provider {
+            ProviderId::Chatgpt => &mut self.chatgpt,
+            ProviderId::Antigravity => &mut self.antigravity,
+            ProviderId::Claude => &mut self.claude,
+            ProviderId::Api(_) => self.by_key.get_mut(&provider).unwrap_or_else(|| {
+                self.nowhere = ProviderState::default();
+                &mut self.nowhere
+            }),
+        }
+    }
+}
 #[derive(Clone, Debug, Serialize, Default)]
 pub struct UiDevice { pub id: String, pub name: String }
 #[derive(Clone, Debug, Serialize, Default)]
@@ -347,8 +453,10 @@ pub struct AppState {
 }
 impl AppState {
     pub fn new(settings: Settings) -> Self {
+        let mut providers = ProviderStates::default();
+        for provider in settings.services() { providers.add(provider); }
         Self { listening: false, audio_ready: false, audio_status: STARTING.into(), recognition: None, turbo: None,
-            busy: false, providers: ProviderStates::default(), settings, devices: Devices::default(),
+            busy: false, providers, settings, devices: Devices::default(),
             levels: Levels::default(), transcript: vec![], answer: AnswerState::default(), error: None,
             rooms: vec![], active_room_id: None, room_title: String::new(), room_summary: String::new(),
             summary_stale: false, summary_busy: false, history_total: 0, history_limit: 200,
@@ -550,6 +658,58 @@ mod tests {
     }
     use std::time::Duration;
     use crate::recognition::Card;
+    fn connection(id: u32) -> Connection {
+        Connection { id, service: "deepseek".into(), name: "DeepSeek".into(), keyed: true, ..Default::default() }.settled()
+    }
+    #[test]
+    fn the_window_gets_a_card_for_each_connection() {
+        let (first, second) = (ProviderId::Api(3), ProviderId::Api(12));
+        let mut view = AppState::new(Settings { connections: vec![connection(3), connection(12)], ..Settings::defaults(Path::new("C:/test")) });
+        view.settings.connection_mut(second).unwrap().name = "DeepSeek 2".into();
+        assert_eq!(view.settings.services(), [ProviderId::Claude, ProviderId::Chatgpt, ProviderId::Antigravity, first, second], "в порядке окна");
+        view.providers.of_mut(second).status = "Проверяю".into();
+        let sent = serde_json::to_value(&view).unwrap();
+        for (code, status) in [("chatgpt", ""), ("antigravity", ""), ("claude", ""), ("api-3", ""), ("api-12", "Проверяю")] {
+            assert_eq!(sent["providers"][code]["status"], status, "{code}");
+        }
+        let told = &sent["settings"]["connections"][1];
+        assert_eq!((&told["code"], &told["name"], &told["about"], &told["page"], &told["near"], &told["keyed"]),
+            (&"api-12".into(), &"DeepSeek 2".into(), &"DeepSeek, OpenAI Chat Completions, api.deepseek.com".into(), &true.into(), &false.into(), &true.into()));
+        assert_eq!([ProviderId::Claude, first, second].map(|provider| view.settings.title_of(provider)), ["Claude Code", "DeepSeek", "DeepSeek 2"]);
+    }
+    #[test]
+    fn the_card_of_a_connection_that_is_gone_keeps_nothing() {
+        let gone = ProviderId::Api(3);
+        let mut providers = ProviderStates::default();
+        providers.add(gone);
+        providers.of_mut(gone).loading = true;
+        assert!(providers.of(gone).loading);
+        providers.remove(gone);
+        let before = serde_json::to_value(&providers).unwrap();
+        providers.of_mut(gone).status = "Поздний ответ".into();
+        assert_eq!([providers.of(gone).status.clone(), providers.of_mut(gone).status.clone()], ["", ""]);
+        assert_eq!(serde_json::to_value(&providers).unwrap(), before);
+    }
+    #[test]
+    fn the_settings_file_knows_nothing_of_connections() {
+        let mut settings = Settings { connections: vec![connection(3)], provider: "api-3".into(), ..Settings::defaults(Path::new("C:/test")) };
+        assert!(settings.validate().is_ok());
+        let file = settings.to_file().unwrap();
+        assert!(!String::from_utf8(file.clone()).unwrap().to_lowercase().contains("connections"));
+        let start = |connections| Settings::at_start(Some(&file), Path::new("C:/test"), true, connections);
+        let same = start(vec![connection(3)]);
+        assert_eq!((same.provider.as_str(), same.only_transcription, same.connections.len()), ("api-3", false, 1));
+        // The connection is gone, or an earlier version reads the file.
+        for left in [vec![], vec![connection(4)]] {
+            let settings = start(left.clone());
+            assert_eq!((settings.provider.as_str(), settings.only_transcription, settings.connections), ("chatgpt", true, left));
+        }
+        assert_eq!(Settings::at_start(None, Path::new("C:/test"), true, vec![connection(3)]).connections.len(), 1);
+        // The form of the settings sends back all that it was shown, and does not decide who is connected.
+        assert_eq!(serde_json::from_value::<Settings>(serde_json::to_value(&settings).unwrap()).unwrap().connections, []);
+        settings.connections.clear();
+        assert!(settings.validate().is_err());
+    }
     #[test]
     fn only_an_answer_lets_listening_start_while_the_app_is_busy() {
         let mut state = AppState::new(Settings::defaults(Path::new("C:/test")));
@@ -682,7 +842,7 @@ mod tests {
     #[test]
     fn a_new_person_starts_with_transcription_only() {
         for saved in [None, Some(&b"not json"[..])] {
-            let settings = Settings::at_start(saved, Path::new("C:/test"), true);
+            let settings = Settings::at_start(saved, Path::new("C:/test"), true, vec![]);
             assert!(settings.only_transcription && settings.validate().is_ok(), "{saved:?}");
         }
     }
@@ -694,7 +854,7 @@ mod tests {
             file.as_object_mut().unwrap().remove("onlyTranscription");
             file["provider"] = provider.into();
             file["claudeModel"] = "sonnet".into();
-            let settings = Settings::at_start(Some(file.to_string().as_bytes()), Path::new("C:/test"), registered);
+            let settings = Settings::at_start(Some(file.to_string().as_bytes()), Path::new("C:/test"), registered, vec![]);
             assert_eq!((settings.provider.as_str(), settings.only_transcription, settings.claude_model.as_deref()), (provider, nobody, Some("sonnet")), "{provider}");
         }
     }
@@ -702,7 +862,7 @@ mod tests {
     fn a_choice_of_chatgpt_outlives_its_registration() {
         // OpenAI refused the registration: the app waits for a new sign-in, as before the restart.
         let file = serde_json::to_vec(&Settings::defaults(Path::new("C:/test"))).unwrap();
-        let settings = Settings::at_start(Some(&file), Path::new("C:/test"), false);
+        let settings = Settings::at_start(Some(&file), Path::new("C:/test"), false, vec![]);
         assert_eq!((settings.provider.as_str(), settings.only_transcription), ("chatgpt", false));
     }
     #[test]
@@ -710,7 +870,7 @@ mod tests {
         let mut file = serde_json::to_value(Settings::defaults(Path::new("C:/test"))).unwrap();
         file["provider"] = "own-model".into();
         file["whisperHint"] = "Омск".into();
-        let settings = Settings::at_start(Some(file.to_string().as_bytes()), Path::new("C:/test"), true);
+        let settings = Settings::at_start(Some(file.to_string().as_bytes()), Path::new("C:/test"), true, vec![]);
         assert_eq!((settings.only_transcription, settings.whisper_hint.as_str()), (true, "Омск"));
         assert!(settings.validate().is_ok(), "в файл уходит известный сервис");
     }
@@ -738,7 +898,7 @@ mod tests {
         file["windowOpacity"] = 70.into();
         for (python, nvidia, model) in [("D:/my/python.exe", "D:/nvidia", "large-v3"), ("", "", ""), ("auto", "auto", "auto")] {
             (file["pythonPath"], file["cudaLibPath"], file["whisperModel"]) = (python.into(), nvidia.into(), model.into());
-            let settings = Settings::at_start(Some(file.to_string().as_bytes()), Path::new("C:/other"), true);
+            let settings = Settings::at_start(Some(file.to_string().as_bytes()), Path::new("C:/other"), true, vec![]);
             assert_eq!((settings.whisper_hint.as_str(), settings.window_opacity, settings.only_transcription), ("Омск", 70, false), "{model}");
         }
     }
@@ -772,7 +932,7 @@ mod tests {
         for key in ["chatgptTranslationModel", "antigravityTranslationModel", "claudeTranslationModel"] {
             assert!(legacy.as_object_mut().unwrap().remove(key).is_some(), "{key}");
         }
-        let restored = Settings::load(&serde_json::to_vec(&legacy).unwrap()).expect("старый файл настроек читается");
+        let restored = Settings::load(&serde_json::to_vec(&legacy).unwrap(), vec![]).expect("старый файл настроек читается");
         assert_eq!(restored.claude_model.as_deref(), Some("claude-answers"));
         assert_eq!((restored.chatgpt_translation_model, restored.antigravity_translation_model, restored.claude_translation_model), (None, None, None));
     }
@@ -780,7 +940,7 @@ mod tests {
     fn settings_of_0_12_0_open_with_the_two_keys_on_and_the_answer_in_the_main_window() {
         let mut file = serde_json::to_value(Settings::defaults(Path::new("C:/test"))).unwrap();
         for key in ["loneKeys", "answerOut", "answerPlace"] { assert!(file.as_object_mut().unwrap().remove(key).is_some(), "{key}"); }
-        let settings = Settings::load(file.to_string().as_bytes()).expect("файл 0.12.0 читается");
+        let settings = Settings::load(file.to_string().as_bytes(), vec![]).expect("файл 0.12.0 читается");
         assert_eq!((settings.lone_keys, settings.answer_out, settings.answer_place), (true, false, None));
     }
     #[test]
@@ -788,7 +948,7 @@ mod tests {
         let mut settings = Settings::defaults(Path::new("C:/test"));
         let place = crate::answer_window::Place { x: -1200, y: 40, width: 900, height: 180 };
         (settings.lone_keys, settings.answer_out, settings.answer_place) = (false, true, Some(place));
-        let restored = Settings::load(&settings.to_file().unwrap()).unwrap();
+        let restored = Settings::load(&settings.to_file().unwrap(), vec![]).unwrap();
         assert_eq!((restored.lone_keys, restored.answer_out, restored.answer_place), (false, true, Some(place)));
     }
     #[test]
@@ -897,14 +1057,14 @@ mod tests {
         fields.remove("deviceChoiceVersion");
         fields.insert("micDeviceId".into(), "old-microphone".into());
         fields.insert("systemDeviceId".into(), "old-headphones".into());
-        let restored = Settings::load(&serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let restored = Settings::load(&serde_json::to_vec(&legacy).unwrap(), vec![]).unwrap();
         assert_eq!((restored.mic_device_id, restored.system_device_id), (None, None));
         // A device chosen in this version survives the next start.
         let mut chosen = Settings::defaults(Path::new("C:/test"));
         chosen.system_device_id = Some("my-speakers".into());
-        let reopened = Settings::load(&serde_json::to_vec(&chosen).unwrap()).unwrap();
+        let reopened = Settings::load(&serde_json::to_vec(&chosen).unwrap(), vec![]).unwrap();
         assert_eq!(reopened.system_device_id.as_deref(), Some("my-speakers"));
-        assert!(Settings::load(b"not json").is_none());
+        assert!(Settings::load(b"not json", vec![]).is_none());
     }
     #[test]
     fn the_terms_for_recognition_have_a_limit() {

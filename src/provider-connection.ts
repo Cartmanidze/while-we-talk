@@ -1,8 +1,18 @@
-import type { Phase, ProviderId, ProviderState } from './types';
+import type { ApiCode, ApiConnection, Phase, ProviderId, ProviderState, Settings, Subscription } from './types';
 
+const subscriptions: Record<Subscription, string> = { claude: 'Claude Code', chatgpt: 'ChatGPT', antigravity: 'Antigravity' };
 /** The one order of the services, in the list and in the window: a choice does not move them. */
-export const providerIds: ProviderId[] = ['claude', 'chatgpt', 'antigravity'];
-export const providerNames: Record<ProviderId, string> = { chatgpt: 'ChatGPT', antigravity: 'Antigravity', claude: 'Claude Code' };
+export function serviceIds(settings: Settings): ProviderId[] {
+  return [...Object.keys(subscriptions) as Subscription[], ...settings.connections.map(connection => connection.code)];
+}
+/** A service by a key and not by a subscription. */
+export function isApi(id: ProviderId): id is ApiCode { return id.startsWith('api-'); }
+export function connectionOf(settings: Settings, id: ProviderId): ApiConnection | null {
+  return settings.connections.find(connection => connection.code === id) ?? null;
+}
+export function serviceName(settings: Settings, id: ProviderId): string {
+  return isApi(id) ? connectionOf(settings, id)?.name ?? '' : subscriptions[id];
+}
 export interface ConnectionPhase {
   label: string;
   /** The service may be chosen for answers. */
@@ -25,7 +35,8 @@ const phases: Record<Phase, ConnectionPhase> = {
 /** The only place with the names of the states. */
 export function connectionPhase(id: ProviderId, provider: ProviderState): ConnectionPhase {
   const phase = phases[provider.phase];
-  return id === 'claude' && provider.phase === 'limits' ? { ...phase, label: 'Осталось проверить доплату' } : phase;
+  if (id === 'claude' && provider.phase === 'limits') return { ...phase, label: 'Осталось проверить доплату' };
+  return isApi(id) && provider.phase === 'signedOut' ? { ...phase, label: 'Ключ не принят' } : phase;
 }
 /** The text is about the limit of ChatGPT: the link to its limits belongs next to it. */
 export function chatgptLimit(text: string | null | undefined, limitText: string): boolean {

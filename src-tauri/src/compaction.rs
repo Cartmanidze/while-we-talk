@@ -55,12 +55,14 @@ pub fn target(entries: &[TranscriptEntry], memory: &MemoryCheckpoint, prep: &Roo
 /// One background compression of the open room.
 pub struct Job {
     pub provider: ProviderId,
+    /// The service takes one request at a time.
+    pub alone: bool,
     pub entries: Vec<TranscriptEntry>,
     /// The memory of the room when the job began; `compress_with` shortens one that is too long.
     pub checkpoint: MemoryCheckpoint,
     pub target: usize,
     pub limits: Limits,
-    /// Raised by a change of room or connection, by an answer on Antigravity and by a refused save.
+    /// Raised by a change of room or connection, by an answer in a service that takes one request at a time and by a refused save.
     pub cancel: Arc<AtomicBool>,
     serial: u64,
 }
@@ -149,7 +151,8 @@ impl Compactor {
         self.button_failed
     }
     /// The next job for `provider` in the room `room_id`, if one may start now.
-    pub fn next_job(&mut self, room_id: &str, provider: ProviderId, entries: &[TranscriptEntry], memory: MemoryCheckpoint,
+    #[allow(clippy::too_many_arguments)]
+    pub fn next_job(&mut self, room_id: &str, provider: ProviderId, alone: bool, entries: &[TranscriptEntry], memory: MemoryCheckpoint,
         prep: &RoomPrep, budget: usize) -> Option<Job> {
         if !self.listening || self.running.is_some() || self.stopped.is_some() || self.button || self.paused.contains_key(&provider) {
             return None;
@@ -163,7 +166,7 @@ impl Compactor {
         self.running = Some(Running { serial: self.serial, generation: self.generation, provider, cancel: cancel.clone(),
             room_id: room_id.to_owned(), expected: memory.clone() });
         let limits = Limits::of(prep, entries.len(), budget);
-        Some(Job { provider, entries: entries.to_vec(), checkpoint: memory, target, limits, cancel, serial: self.serial })
+        Some(Job { provider, alone, entries: entries.to_vec(), checkpoint: memory, target, limits, cancel, serial: self.serial })
     }
     /// Whether a part of `job` may become the memory of the room `room_id`, whose memory is now `memory_now`:
     /// only over the memory the job began with or its own last part. No: the job is cancelled.
@@ -196,12 +199,12 @@ impl Compactor {
         let passing = failure.kind == FailureKind::Unavailable || failure.is_too_long();
         match (failure.kind, PAUSES.get(count)) {
             (_, Some(pause)) if passing => self.failures = Some(Failures { provider: job.provider, count: count + 1, until: now + *pause }),
-            (FailureKind::Unavailable | FailureKind::Refused, _) => self.stopped = Some(format!("Сжатие заранее остановлено: {failure}")),
+            (FailureKind::Unavailable | FailureKind::Refused, _) => self.stopped = Some(format!("Сжатие заранее остановлено: {}", failure.told())),
             // A lost login and the like: no request goes until the connection works again.
             _ => {}
         }
     }
-    /// An answer takes `provider`: its running job is cancelled. So an answer on Antigravity takes the service.
+    /// An answer takes `provider`: its running job is cancelled. So an answer takes a service that hears one request at a time.
     pub fn cancel(&mut self, provider: ProviderId) {
         if let Some(running) = self.running.as_ref().filter(|running| running.provider == provider) {
             running.cancel.store(true, Ordering::Release);
@@ -335,7 +338,7 @@ mod tests {
         (compactor, (0..200).map(|index| said(index, 150)).collect())
     }
     fn job(compactor: &mut Compactor, entries: &[TranscriptEntry], provider: ProviderId) -> Option<Job> {
-        compactor.next_job(ROOM, provider, entries, none(), &RoomPrep::default(), BUDGET)
+        compactor.next_job(ROOM, provider, false, entries, none(), &RoomPrep::default(), BUDGET)
     }
     fn memory(text: &str, through: usize) -> MemoryCheckpoint { MemoryCheckpoint { memory: text.into(), through } }
     fn silent() -> Failure { Failure::unavailable("Claude Code не завершил ответ за 120 секунд") }
@@ -362,8 +365,9 @@ mod tests {
     fn a_refusal_stops_the_compression_until_listening_starts_again() {
         let (mut compactor, entries) = listening();
         let running = job(&mut compactor, &entries, ProviderId::Claude).unwrap();
-        compactor.finish(&running, Err(Failure::refused("Достигнут лимит подписки")), Instant::now());
-        let stopped = Some("Сжатие заранее остановлено: Достигнут лимит подписки".to_string());
+        let refusal = Failure { said: Some("Insufficient balance".into()), ..Failure::refused("Кончились деньги на счёте") };
+        compactor.finish(&running, Err(refusal), Instant::now());
+        let stopped = Some("Сжатие заранее остановлено: Кончились деньги на счёте. Ответ сервиса: Insufficient balance".to_string());
         assert_eq!(compactor.view(), stopped);
         assert!(job(&mut compactor, &entries, ProviderId::Claude).is_none());
         compactor.set_listening(false);

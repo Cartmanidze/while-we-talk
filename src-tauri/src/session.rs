@@ -201,17 +201,17 @@ impl RoomSession {
         view
     }
     /// The next background compression for `provider` in the open room, if one may start now.
-    /// Antigravity takes one request at a time, and its translation goes first.
-    pub fn next_compaction(&mut self, provider: ProviderId, budget: usize) -> Option<Job> {
+    /// `alone`: the service takes one request at a time, and its translation goes first.
+    pub fn next_compaction(&mut self, provider: ProviderId, alone: bool, budget: usize) -> Option<Job> {
         let room = self.room.as_ref()?;
-        if provider == ProviderId::Antigravity && self.translator.waiting() { return None; }
+        if alone && self.translator.waiting() { return None; }
         let memory = MemoryCheckpoint { memory: room.memory.clone(), through: room.memory_through };
-        self.compactor.next_job(&room.id, provider, &self.conversation.entries(), memory, &room.prep, budget)
+        self.compactor.next_job(&room.id, provider, alone, &self.conversation.entries(), memory, &room.prep, budget)
     }
-    /// Whether the next part of `job` may go. Background compression spends the subscription only while listening runs,
-    /// and Antigravity takes one request at a time: its translation goes first.
+    /// Whether the next part of `job` may go. Background compression spends the limit only while listening runs, and in
+    /// a service that takes one request at a time the translation goes first.
     pub fn compaction_may_go_on(&self, job: &Job) -> bool {
-        self.compactor.listening() && !(job.provider == ProviderId::Antigravity && self.translator.waiting())
+        self.compactor.listening() && !(job.alone && self.translator.waiting())
     }
     /// Saves a part of `job` as the memory of the open room, if the job still belongs to it and to its memory.
     pub fn save_compaction(&mut self, job: &Job, checkpoint: MemoryCheckpoint) -> Result<(), Failure> {
@@ -309,7 +309,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("sobesednik-compaction-{:032x}", rand::random::<u128>()));
         let mut session = long_room(&path);
         let first = session.room.as_ref().unwrap().id.clone();
-        let job = session.next_compaction(ProviderId::Claude, 52_428).expect("история перешла порог");
+        let job = session.next_compaction(ProviderId::Claude, false, 52_428).expect("история перешла порог");
         session.save_compaction(&job, MemoryCheckpoint { memory: "Пересказ".into(), through: 50 }).unwrap();
         assert_eq!(session.room.as_ref().map(|room| (room.memory.as_str(), room.memory_through)), Some(("Пересказ", 50)));
         // Listening stops and another room opens while the compression still runs.
@@ -328,24 +328,27 @@ mod tests {
     fn a_memory_that_the_button_saved_lets_the_background_compression_go_again() {
         let path = std::env::temp_dir().join(format!("sobesednik-compaction-{:032x}", rand::random::<u128>()));
         let mut session = long_room(&path);
-        let job = session.next_compaction(ProviderId::Claude, 52_428).unwrap();
+        let job = session.next_compaction(ProviderId::Claude, false, 52_428).unwrap();
         session.finish_compaction(&job, Err(Failure::refused("Достигнут лимит подписки")));
-        assert!(session.compaction_view().is_some() && session.next_compaction(ProviderId::Claude, 52_428).is_none());
+        assert!(session.compaction_view().is_some() && session.next_compaction(ProviderId::Claude, false, 52_428).is_none());
         session.set_memory("Пересказ".into(), 20).unwrap();
         assert_eq!(session.compaction_view(), None);
-        assert!(session.next_compaction(ProviderId::Claude, 52_428).is_some());
+        assert!(session.next_compaction(ProviderId::Claude, false, 52_428).is_some());
         drop(session);
         cleanup(path);
     }
     #[test]
-    fn an_antigravity_compression_waits_while_translation_waits() {
+    fn a_compression_waits_for_translation_where_one_request_goes_at_a_time() {
         let path = std::env::temp_dir().join(format!("sobesednik-compaction-{:032x}", rand::random::<u128>()));
         let mut session = long_room(&path);
         let room_id = session.room.as_ref().unwrap().id.clone();
         session.set_translate(&room_id, true).unwrap();
         session.add_speech("system", "Tell me about Omsk", "en", Instant::now()).unwrap();
-        assert!(session.next_compaction(ProviderId::Antigravity, 52_428).is_none(), "у Antigravity перевод идёт первым");
-        assert!(session.next_compaction(ProviderId::Claude, 52_428).is_some(), "у Claude сжатие идёт рядом с переводом");
+        assert!(session.next_compaction(ProviderId::Antigravity, true, 52_428).is_none(), "где запрос один, перевод идёт первым");
+        let mut job = session.next_compaction(ProviderId::Claude, false, 52_428).expect("у Claude сжатие идёт рядом с переводом");
+        assert!(session.compaction_may_go_on(&job));
+        job.alone = true;
+        assert!(!session.compaction_may_go_on(&job), "и между частями тоже");
         drop(session);
         cleanup(path);
     }

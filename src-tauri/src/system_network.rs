@@ -51,6 +51,17 @@ pub fn client() -> reqwest::ClientBuilder {
     builder
 }
 
+/// The same proxy for a client that carries keys: the certificates stay those of the library. The settings are read anew for
+/// each address, so that a proxy turned on later works too. One that is set for programs (`HTTPS_PROXY`) goes before them.
+pub fn proxied(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    #[cfg(windows)]
+    let builder = {
+        let for_programs = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"].iter().any(|name| std::env::var_os(name).is_some_and(|proxy| !proxy.is_empty()));
+        if for_programs { builder } else { builder.proxy(reqwest::Proxy::custom(|url| windows_proxy().for_url(url))) }
+    };
+    builder
+}
+
 fn through_proxy(builder: reqwest::ClientBuilder, proxy: WindowsProxy) -> reqwest::ClientBuilder {
     builder.proxy(reqwest::Proxy::custom(move |url| proxy.for_url(url)))
 }
@@ -69,6 +80,14 @@ fn windows_proxy() -> WindowsProxy {
     };
     take(config.lpszAutoConfigUrl);
     WindowsProxy { servers: take(config.lpszProxy), bypass: take(config.lpszProxyBypass) }
+}
+
+/// The site did not prove who it is: a wrong date on the computer, or somebody between it and the app.
+pub fn bad_certificate(error: &(dyn std::error::Error + 'static)) -> bool {
+    if matches!(error.downcast_ref(), Some(rustls::Error::InvalidCertificate(_))) { return true; }
+    // An error of `io` skips the error inside it when it names its source.
+    let inside = error.downcast_ref::<std::io::Error>().and_then(|error| error.get_ref()).map(|inside| inside as &(dyn std::error::Error + 'static));
+    inside.or_else(|| error.source()).is_some_and(bad_certificate)
 }
 
 /// The roots Windows trusts. One that reqwest cannot read is left out: with it no client would be made at all.
@@ -149,6 +168,13 @@ mod tests {
         let client = through_proxy(reqwest::Client::builder(), proxy).build().unwrap();
         assert_eq!(client.get("http://model.invalid/x").send().await.unwrap().status(), 204);
         assert!(asked.await.unwrap().starts_with("GET http://model.invalid/x HTTP/1.1\r\n"));
+    }
+    #[test]
+    fn a_bad_certificate_is_recognised_inside_the_error() {
+        let bad = || rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
+        let wrapped = |error: rustls::Error| std::io::Error::other(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+        assert!(bad_certificate(&bad()) && bad_certificate(&wrapped(bad())));
+        assert!(!bad_certificate(&wrapped(rustls::Error::HandshakeNotComplete)) && !bad_certificate(&std::io::Error::from(std::io::ErrorKind::TimedOut)));
     }
     #[cfg(windows)]
     #[test]

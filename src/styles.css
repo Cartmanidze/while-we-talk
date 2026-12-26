@@ -217,6 +217,7 @@ input::placeholder, textarea::placeholder { color: var(--subtle); }
 .model-row[aria-disabled="true"] { color: var(--subtle); opacity: .6; cursor: default; }
 .model-row > .model-name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .model-row.service { justify-content: space-between; gap: 12px; padding-left: 10px; color: var(--muted); font-size: 12px; }
+.model-row.more { color: var(--muted); font-size: 12px; opacity: 1; }
 .model-row.usage { justify-content: space-between; gap: 12px; color: var(--muted); font-size: 12px; }
 .model-usage-link { flex-shrink: 0; color: var(--accent-text); font-weight: 600; text-decoration: underline; }
 .service-state { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 12px; }
@@ -451,6 +452,32 @@ option { color: var(--text); background: var(--surface); }
 .budget-confirmation > input { margin: 3px 0 0; accent-color: var(--accent); }
 .translation-choice { display: grid; grid-template-columns: minmax(0, 1fr) 196px 34px; align-items: center; column-gap: 10px; margin-bottom: 12px; color: var(--muted); }
 .service-links { display: flex; flex-wrap: wrap; gap: 2px 18px; }
+.disconnect-question { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-top: 8px; }
+.disconnect-question > p { flex-basis: 100%; margin: 0; color: var(--text); }
+.disconnect-question > .button { min-height: 32px; font-size: 12px; }
+.connect-api { margin-top: 16px; }
+.api-dialog { width: min(520px, calc(100vw - 40px)); }
+.api-form { margin-top: 18px; }
+.api-field { margin-bottom: 14px; }
+.api-field > .input-label { margin-top: 0; }
+.api-field .field-note { margin-top: 6px; overflow-wrap: anywhere; }
+.api-field [aria-invalid] { border-color: var(--danger); }
+/* WebView2 puts an eye into the field that shows what is typed. The key is not shown. */
+.api-field > input::-ms-reveal { display: none; }
+.api-words { font-family: inherit; font-size: 13px; }
+.api-page { margin: -10px 0 14px; color: var(--accent-text); text-decoration: underline; text-underline-offset: 3px; }
+.api-service { margin: 0 0 14px; color: var(--muted); font-size: 13px; line-height: 1.6; }
+.api-cost { margin: 0 0 14px; font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
+.api-form > .dialog-warning { margin: 0 0 14px; overflow-wrap: anywhere; }
+.api-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
+.api-actions > [aria-disabled="true"] { opacity: .45; cursor: default; }
+.api-models { max-height: 216px; margin: 6px 0 0; padding: 4px 0; overflow-y: auto; overscroll-behavior: contain; list-style: none; border: 1px solid var(--line); border-radius: 4px; background: var(--bg); }
+.api-models > li { padding: 6px 10px; font-size: 13px; line-height: 1.4; overflow-wrap: anywhere; cursor: pointer; }
+.api-models > li:hover, .api-models > li.active { background: var(--raised); }
+.api-models > li.active { box-shadow: inset 2px 0 var(--focus); }
+.api-models > li[aria-selected="true"] { background: var(--accent-soft); font-weight: 600; }
+.api-model-id { display: block; color: var(--muted); font: 400 12px/1.4 Consolas, monospace; }
+.api-models-none { margin: 6px 0 0; padding: 10px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .link-chat-dialog { width: min(620px, calc(100vw - 40px)); }
 .link-chat-dialog[open] { display: flex; flex-direction: column; height: min(680px, calc(100vh - 40px)); overflow: hidden; }
 .link-chat-dialog > .error-banner { margin-bottom: 12px; }

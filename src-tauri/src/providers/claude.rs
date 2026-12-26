@@ -453,6 +453,7 @@ fn fallback_models() -> Vec<ModelOption> {
         id: id.into(),
         name: format!("{name} · стандартное имя Claude Code"),
         context_window: None,
+        pictures: None,
     })
     .collect()
 }
@@ -490,6 +491,7 @@ fn model_catalog(
                 id: id.into(),
                 name: name.into(),
                 context_window: None,
+                pictures: None,
             });
             if let Some(actual) = row.get("resolvedModel").and_then(Value::as_str) {
                 if !valid_model(actual) {
@@ -892,7 +894,7 @@ impl Claude {
             None => {
                 let mut models = fallback_models();
                 if let Some(saved) = self.saved.clone().filter(|saved| valid_model(saved) && models.iter().all(|model| model.id != *saved)) {
-                    models.push(ModelOption { name: saved.clone(), id: saved, context_window: None });
+                    models.push(ModelOption { name: saved.clone(), id: saved, context_window: None, pictures: None });
                 }
                 models
             }
@@ -2018,7 +2020,7 @@ mod tests {
         cli.take_models(None);
         assert_eq!(ids(&cli), ["default", "sonnet", "opus", "haiku", "claude-opus-5"]);
         assert_eq!(cli.catalog.selected.as_deref(), Some("claude-opus-5"), "выбор не пропал");
-        let model = |id: &str| ModelOption { id: id.into(), name: id.into(), context_window: None };
+        let model = |id: &str| ModelOption { id: id.into(), name: id.into(), context_window: None, pictures: None };
         cli.take_models(Some((vec![model("sonnet"), model("claude-opus-5")], Default::default())));
         cli.take_models(None);
         assert_eq!(ids(&cli), ["sonnet", "claude-opus-5"]);

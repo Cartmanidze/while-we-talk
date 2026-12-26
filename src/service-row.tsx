@@ -1,12 +1,11 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import { commandPending } from './command-pending';
 import { Icon } from './icons';
-import { chosenService, currentModel, NOBODY } from './model-choice';
+import { chosenService, currentModel, NOBODY, translationModel } from './model-choice';
 import { ModelPicker } from './model-picker';
-import { canCheckNow, connectionPhase, providerNames } from './provider-connection';
-import { translationModelKey } from './room-helpers';
+import { canCheckNow, connectionOf, connectionPhase, serviceName } from './provider-connection';
 import { ServiceState } from './service-state';
-import type { AppState, ProviderId, ProviderState, RunCommand } from './types';
+import type { ApiCode, ApiConnection, AppState, ProviderId, ProviderState, RunCommand } from './types';
 
 interface RowProps { state: AppState; connected: boolean; pending: Set<string>; run: RunCommand }
 
@@ -18,7 +17,7 @@ export function AnswerChoice({ id, state, connected, pending, run, children }: R
     <input type="radio" name="answering" aria-labelledby={name} aria-describedby={`${name}-state`} checked={chosenService(state.settings) === id} disabled={closed}
       // `run` drops a second choice while one is being saved. A disabled circle would lose the focus, and the arrows with it.
       aria-disabled={pending.has('choose_service') || undefined} onChange={() => void run('choose_service', { provider: id, modelId: null })} />
-    <span><span id={name} className="service-name">{id === null ? NOBODY : providerNames[id]}</span><span id={`${name}-state`} className="service-note" role="status">{children}</span></span>
+    <span><span id={name} className="service-name">{id === null ? NOBODY : serviceName(state.settings, id)}</span><span id={`${name}-state`} className="service-note" role="status">{children}</span></span>
   </label>;
 }
 
@@ -46,19 +45,35 @@ function ClaudePaidUse({ provider, locked, run }: { provider: ProviderState; loc
   return <><p>Claude Code не сообщил, выключена ли доплата сверх подписки. Выключи Extra usage в настройках Claude.</p>{confirmation}</>;
 }
 
+/** "Отключить" erases the key, so it asks first. The keyboard waits at "Оставить": a key held for too long presses once more. */
+function Disconnect({ connection, answering, locked, going, onConfirm }: { connection: ApiConnection; answering: boolean; locked: boolean; going: boolean; onConfirm: () => void }) {
+  /** null: not asked yet. After "Оставить" the keyboard goes back to where it was. */
+  const [asked, setAsked] = useState<boolean | null>(null);
+  if (!asked) return <button className="text-button" type="button" autoFocus={asked === false} disabled={locked} onClick={() => setAsked(true)}>Отключить</button>;
+  return <div className="disconnect-question" role="group" aria-label={`Отключить "${connection.name}"?`}
+    onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setAsked(false); } }}>
+    <p>{connection.keyed ? 'Ключ сотрётся с этого компьютера.' : 'Приложение забудет это подключение.'}{answering && ' Отвечать будет некому: останется только расшифровка.'}</p>
+    <button className="button button-primary" type="button" disabled={locked} onClick={onConfirm}>{going ? 'Отключаю...' : 'Отключить'}</button>
+    <button autoFocus className="text-button" type="button" disabled={going} onClick={() => setAsked(false)}>Оставить</button>
+  </div>;
+}
+
 /** One service of the window «Модели»: who answers, how the service is, its model or the one thing it lacks, and what is behind the arrow. */
-export function ServiceRow({ id, state, connected, pending, run, expanded, onExpand, onPrograms }: RowProps & {
-  id: ProviderId; expanded: boolean; onExpand: (expanded: boolean) => void; onPrograms: () => void;
+export function ServiceRow({ id, state, connected, pending, run, expanded, onExpand, onPrograms, onConnection }: RowProps & {
+  id: ProviderId; expanded: boolean; onExpand: (expanded: boolean) => void; onPrograms: () => void; /** The form of this connection. */ onConnection: (id: ApiCode) => void;
 }) {
   const provider = state.providers[id];
   const { models } = provider;
-  const name = providerNames[id];
+  const name = serviceName(state.settings, id);
+  /** null: a subscription. */
+  const connection = connectionOf(state.settings, id);
   const details = `service-details-${id}`;
   // Signed in, or not known to be signed out: the models are offered. In the other states something is missing first.
   const { canChoose: offersModels } = connectionPhase(id, provider);
   const locked = !connected || state.busy || state.summaryBusy;
+  const disconnecting = commandPending(pending, 'disconnect_api', id);
   // A sign-in that is open or a change of the connection: nothing else is changed meanwhile.
-  const changing = locked || provider.loading || provider.authPending;
+  const changing = locked || provider.loading || provider.authPending || disconnecting;
   const modelLocked = changing || commandPending(pending, 'select_model', id);
   const loginLocked = changing || (id === 'chatgpt' ? pending.has('connect_chatgpt') || pending.has('sign_out_chatgpt') : commandPending(pending, 'connect_provider', id));
   function connect(otherAccount = false) {
@@ -73,6 +88,7 @@ export function ServiceRow({ id, state, connected, pending, run, expanded, onExp
     </AnswerChoice>
     <div className="service-action">
       {offersModels ? <ModelPicker id={`model-${id}`} label={`Модель ${name}`} models={models} chosen={currentModel(state, id)} none={provider.loading ? 'Загружаю модели…' : models.length ? 'Выбери модель' : 'Пока нет моделей'} locked={modelLocked} onChoose={modelId => void run('select_model', { provider: id, modelId })} />
+        : connection ? <button className="button button-secondary" type="button" disabled={changing} onClick={() => onConnection(connection.code)}>{provider.phase === 'signedOut' ? 'Заменить ключ' : 'Изменить'}</button>
         : provider.phase === 'auth' ? <button className="button button-secondary" type="button" disabled={!connected || commandPending(pending, 'cancel_provider_login', id)} onClick={() => void run('cancel_provider_login', { provider: id })}>Отменить</button>
           : provider.phase === 'missing' ? <button className="button button-secondary" type="button" onClick={onPrograms}>Указать программу</button>
             : <button className="button button-secondary" type="button" disabled={loginLocked} onClick={() => connect()}>{id === 'chatgpt' ? 'Продолжить с ChatGPT' : 'Войти'}</button>}
@@ -80,15 +96,21 @@ export function ServiceRow({ id, state, connected, pending, run, expanded, onExp
     <button className="icon-button service-more" type="button" aria-expanded={expanded} aria-controls={expanded ? details : undefined} aria-label={`Подробнее: ${name}`} onClick={() => onExpand(!expanded)}><Icon name="chevron" size={17} /></button>
     {expanded && <div id={details} className="service-details">
       {offersModels && <div className="translation-choice"><label htmlFor={`translation-model-${id}`}>Модель для перевода</label>
-        <ModelPicker id={`translation-model-${id}`} models={models} chosen={state.settings[translationModelKey(id)] ?? null} none="Та же" optional locked={modelLocked || commandPending(pending, 'select_translation_model', id)} onChoose={modelId => void run('select_translation_model', { provider: id, modelId })} /></div>}
+        <ModelPicker id={`translation-model-${id}`} models={models} chosen={translationModel(state.settings, id)} none="Та же" optional locked={modelLocked || commandPending(pending, 'select_translation_model', id)} onChoose={modelId => void run('select_translation_model', { provider: id, modelId })} /></div>}
       {id === 'chatgpt' && provider.account && <p>Аккаунт: {provider.account}</p>}
       {id === 'chatgpt' && <ChatGptLimit provider={provider} locked={changing || pending.has('confirm_budget')} run={run} />}
       {id === 'claude' && <ClaudePaidUse provider={provider} locked={changing || pending.has('confirm_claude_subscription')} run={run} />}
       {id === 'antigravity' && <p>While We Talk запрашивает ответы без дополнительных кредитов Antigravity.</p>}
+      {connection && <p>{connection.about}</p>}
       <div className="service-links">
         {id === 'chatgpt' && link('Лимиты ChatGPT', openLimits)}
         {id === 'claude' && link('Лимиты Claude', openLimits)}
-        {link('Проверить сейчас', () => void run('refresh_models', { provider: id }), locked || !canCheckNow(id, provider) || commandPending(pending, 'refresh_models', id))}
+        {link('Проверить сейчас', () => void run('refresh_models', { provider: id }), locked || disconnecting || !canCheckNow(id, provider) || commandPending(pending, 'refresh_models', id))}
+        {connection && <>
+          {link('Изменить', () => onConnection(connection.code), changing)}
+          {connection.page && link('Ключи и расходы', () => void run('open_api_page', { service: connection.service }))}
+          <Disconnect connection={connection} answering={chosenService(state.settings) === id} locked={changing} going={disconnecting} onConfirm={() => void run('disconnect_api', { provider: id })} />
+        </>}
         {(id === 'chatgpt' ? provider.registered && !provider.authPending : id === 'claude' && offersModels) && link('Войти другим аккаунтом', () => connect(true), loginLocked)}
         {id === 'chatgpt' && provider.connected && !provider.authPending && link('Выйти', () => void run('sign_out_chatgpt'), loginLocked)}
       </div>

@@ -4,6 +4,7 @@
 use crate::core::ProviderState;
 use crate::providers::{ExtraUsage, Failure, FailureKind, ProviderId};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 use std::time::{Duration, Instant};
 
@@ -11,8 +12,6 @@ use std::time::{Duration, Instant};
 pub const PAUSES: [Duration; 4] = [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(60), Duration::from_secs(300)];
 /// A list of models older than this is loaded anew when the window opens.
 pub const LIST_AGE: Duration = Duration::from_secs(3600);
-/// All services, in the order of the window.
-pub const SERVICES: [ProviderId; 3] = [ProviderId::Claude, ProviderId::Chatgpt, ProviderId::Antigravity];
 /// A login that ends soon is renewed by a check, not more often than this.
 const RENEWAL_PAUSE: Duration = Duration::from_secs(60);
 /// So many pauses a phrase waits for its translation; later it is missed and waits for the button.
@@ -33,9 +32,12 @@ pub struct Wait { pub text: Option<String>, pub keep_queue: bool }
 
 /// One check on its way. The end of an older one never closes a newer one.
 #[derive(Clone)]
-pub struct Check { pub cancel: Arc<AtomicBool>, serial: u64 }
-
-struct Going { check: Check, by_hand: bool }
+pub struct Check {
+    pub cancel: Arc<AtomicBool>,
+    /// The person asked for it.
+    pub by_hand: bool,
+    serial: u64,
+}
 
 /// What is wrong with a service. `by_request`: the service said it to a request, and no check found it.
 /// `counted`: its pause is already chosen, a request that fails beside it adds none.
@@ -47,7 +49,7 @@ pub struct Link {
     trouble: Option<Trouble>,
     /// The tries that failed in a row.
     count: usize,
-    going: Option<Going>,
+    going: Option<Check>,
     serial: u64,
     /// A check ended since the start or since `start_over`.
     checked: bool,
@@ -64,16 +66,16 @@ impl Link {
         if by_hand { self.count = 0; }
         self.set_due(None);
         self.serial += 1;
-        let check = Check { cancel: Arc::new(AtomicBool::new(false)), serial: self.serial };
-        self.going = Some(Going { check: check.clone(), by_hand });
+        let check = Check { cancel: Arc::new(AtomicBool::new(false)), by_hand, serial: self.serial };
+        self.going = Some(check.clone());
         check
     }
     pub fn cancel_check(&mut self) {
-        if let Some(going) = &self.going { going.check.cancel.store(true, Ordering::Release); }
+        if let Some(going) = &self.going { going.cancel.store(true, Ordering::Release); }
     }
     /// True: the result differs from the last one, so the journal writes it.
     pub fn check_done(&mut self, check: &Check, result: Result<(), &Failure>, now: Instant) -> bool {
-        let Some(going) = self.going.take_if(|going| going.check.serial == check.serial) else { return false };
+        let Some(going) = self.going.take_if(|going| going.serial == check.serial) else { return false };
         match result.map_err(|failure| failure.kind) {
             Err(FailureKind::Cancelled) => { self.set_due(Some(now)); return false; }
             Err(FailureKind::AccountChanged) => { self.start_over(Some(now)); return true; }
@@ -140,8 +142,7 @@ impl Link {
     /// Checks what does not work, for the person may have signed in elsewhere, and a list that is old.
     pub fn window_opened(&mut self, provider: ProviderId, card: &ProviderState, now: Instant) {
         let phase = self.phase(provider, card);
-        let nothing_to_check = provider == ProviderId::Chatgpt && !card.connected;
-        if self.going.is_some() || phase == Phase::Auth || nothing_to_check { return; }
+        if self.going.is_some() || phase == Phase::Auth || nothing_to_check(provider, card) { return; }
         let fresh = self.listed_at.is_some_and(|at| now.duration_since(at) <= LIST_AGE);
         if phase != Phase::Working || !fresh { self.set_due(Some(now)); }
     }
@@ -172,7 +173,7 @@ impl Link {
             Some(FailureKind::SignedOut) => return Phase::SignedOut,
             _ => {}
         }
-        if provider == ProviderId::Chatgpt && !card.connected { return Phase::SignedOut; }
+        if nothing_to_check(provider, card) { return Phase::SignedOut; }
         if !self.checked { return Phase::Checking; }
         if card.extra_usage == ExtraUsage::On { return Phase::ExtraUsage; }
         if trouble == Some(FailureKind::Unavailable) { return Phase::Unavailable; }
@@ -180,10 +181,9 @@ impl Link {
         if !card.models.iter().any(|model| Some(&model.id) == card.selected_model.as_ref()) { return Phase::Model; }
         Phase::Working
     }
-    pub fn reason(&self) -> Option<&str> { self.trouble.as_ref().map(|trouble| trouble.failure.text.as_str()) }
-    /// `own_model`: translation has a model of its own.
-    pub fn wait(&self, provider: ProviderId, phase: Phase, own_model: bool) -> Option<Wait> {
-        let name = service_title(provider);
+    pub fn reason(&self) -> Option<String> { self.trouble.as_ref().map(|trouble| trouble.failure.told()) }
+    /// `name`: what the person calls the service. `own_model`: translation has a model of its own.
+    pub fn wait(&self, name: &str, provider: ProviderId, phase: Phase, own_model: bool) -> Option<Wait> {
         let (text, keep_queue) = match phase {
             // Paid use that is on refuses the request itself, with words of its own.
             Phase::Working | Phase::ExtraUsage => return None,
@@ -191,6 +191,7 @@ impl Link {
             Phase::Checking => (None, true),
             Phase::Auth => (Some("Перевод ждёт: открыта страница входа".into()), true),
             Phase::Unavailable => (Some(format!("Перевод ждёт: {name} не отвечает")), self.count <= PAUSES_IN_QUEUE),
+            Phase::SignedOut if matches!(provider, ProviderId::Api(_)) => (Some(format!("Перевод ждёт: {name} не принимает ключ")), false),
             Phase::SignedOut => (Some(format!("Перевод ждёт: нужен вход в {name}")), false),
             Phase::Limits if provider == ProviderId::Chatgpt => (Some("Перевод ждёт: осталось проверить лимит".into()), false),
             Phase::Limits => (Some("Перевод ждёт: осталось проверить доплату".into()), false),
@@ -215,23 +216,19 @@ impl Link {
     }
 }
 
-#[derive(Default)]
-pub struct Links { chatgpt: Link, antigravity: Link, claude: Link }
-impl Links {
-    pub fn of(&mut self, provider: ProviderId) -> &mut Link {
-        match provider {
-            ProviderId::Chatgpt => &mut self.chatgpt,
-            ProviderId::Antigravity => &mut self.antigravity,
-            ProviderId::Claude => &mut self.claude,
-        }
-    }
+/// Without a login or a key that can be read there is nothing to check a service with. The others look for a login themselves.
+fn nothing_to_check(provider: ProviderId, card: &ProviderState) -> bool {
+    matches!(provider, ProviderId::Chatgpt | ProviderId::Api(_)) && !card.connected
 }
 
-pub fn service_title(provider: ProviderId) -> &'static str {
-    match provider {
-        ProviderId::Chatgpt => "ChatGPT",
-        ProviderId::Antigravity => "Antigravity",
-        ProviderId::Claude => "Claude Code",
+/// What is known about the connection of each service.
+#[derive(Default)]
+pub struct Links(HashMap<ProviderId, Link>);
+impl Links {
+    pub fn of(&mut self, provider: ProviderId) -> &mut Link { self.0.entry(provider).or_default() }
+    /// The service is gone: its check stops, and nothing is known about it.
+    pub fn forget(&mut self, provider: ProviderId) {
+        if let Some(mut link) = self.0.remove(&provider) { link.cancel_check(); }
     }
 }
 
@@ -245,7 +242,7 @@ mod tests {
     fn ready() -> ProviderState {
         ProviderState {
             connected: true, budget_confirmed: true, selected_model: Some("m".into()),
-            models: vec![UiModel { id: "m".into(), name: "M".into(), context_window: None }], ..Default::default()
+            models: vec![UiModel { id: "m".into(), name: "M".into(), ..Default::default() }], ..Default::default()
         }
     }
     /// A check from its beginning to its end.
@@ -464,13 +461,44 @@ mod tests {
         assert_eq!((link.phase(Claude, &ready()), link.due()), (Phase::Working, None));
     }
     #[test]
+    fn a_service_by_a_key_waits_for_a_key_that_it_takes() {
+        let (ours, now, mut link) = (Api(3), Instant::now(), Link::default());
+        // The key cannot be read: there is nothing to check with.
+        let lost = ProviderState { connected: false, ..ready() };
+        assert_eq!(link.phase(ours, &lost), Phase::SignedOut);
+        link.window_opened(ours, &lost, now);
+        assert_eq!((link.due(), link.phase(ours, &ready())), (None, Phase::Checking));
+        check(&mut link, false, Ok(()), now);
+        assert_eq!(link.phase(ours, &ready()), Phase::Working);
+        // Refused by a question, it stays refused: the list of models shows itself to anybody.
+        let refusal = Failure { said: Some("Invalid API key".into()), ..Failure::signed_out("Сервис не принял ключ") };
+        link.request_done(Err(&refusal), now);
+        check(&mut link, false, Ok(()), now);
+        assert_eq!(link.phase(ours, &ready()), Phase::SignedOut);
+        assert_eq!(link.reason().as_deref(), Some("Сервис не принял ключ. Ответ сервиса: Invalid API key"));
+        let text = Some("Перевод ждёт: DeepSeek не принимает ключ".into());
+        assert_eq!(link.wait("DeepSeek", ours, Phase::SignedOut, false), Some(Wait { text, keep_queue: false }));
+        // Only the person has the key tried again, and that is one more question.
+        assert!(link.check_started(true).by_hand && !link.check_started(false).by_hand);
+    }
+    #[test]
+    fn nothing_is_left_of_a_service_that_is_gone() {
+        let (now, mut links) = (Instant::now(), Links::default());
+        let going = links.of(Api(3)).check_started(false);
+        links.of(Api(4)).check_now(now);
+        links.forget(Api(3));
+        assert!(going.cancel.load(Ordering::Acquire), "её проверка остановлена");
+        assert!(!links.of(Api(3)).check_done(&going, Ok(()), now));
+        assert_eq!((links.of(Api(3)).checks(), links.of(Api(3)).due(), links.of(Api(4)).due()), (0, None, Some(now)));
+    }
+    #[test]
     fn translation_keeps_its_queue_for_two_pauses() {
         let (now, mut link) = (Instant::now(), Link::default());
         for keep_queue in [true, true, false] {
             check(&mut link, false, Err(silent()), now);
-            assert_eq!(link.wait(Claude, Phase::Unavailable, false), Some(Wait { text: Some("Перевод ждёт: Claude Code не отвечает".into()), keep_queue }));
+            assert_eq!(link.wait("Claude Code", Claude, Phase::Unavailable, false), Some(Wait { text: Some("Перевод ждёт: Claude Code не отвечает".into()), keep_queue }));
         }
-        let text = |phase, own_model| link.wait(Chatgpt, phase, own_model).map(|wait| (wait.text, wait.keep_queue));
+        let text = |phase, own_model| link.wait("ChatGPT", Chatgpt, phase, own_model).map(|wait| (wait.text, wait.keep_queue));
         assert_eq!(text(Phase::Checking, false), Some((None, true)));
         assert_eq!(text(Phase::Auth, false), Some((Some("Перевод ждёт: открыта страница входа".into()), true)));
         assert_eq!(text(Phase::SignedOut, false), Some((Some("Перевод ждёт: нужен вход в ChatGPT".into()), false)));
@@ -478,10 +506,10 @@ mod tests {
         assert_eq!(text(Phase::Model, false), Some((Some("Перевод ждёт: выбери модель".into()), false)));
         assert_eq!(text(Phase::Model, true), None, "у перевода своя модель");
         assert_eq!(text(Phase::Limits, false), Some((Some("Перевод ждёт: осталось проверить лимит".into()), false)));
-        assert_eq!(link.wait(Claude, Phase::Limits, true).unwrap().text.as_deref(), Some("Перевод ждёт: осталось проверить доплату"));
+        assert_eq!(link.wait("Claude Code", Claude, Phase::Limits, true).unwrap().text.as_deref(), Some("Перевод ждёт: осталось проверить доплату"));
         for phase in [Phase::Working, Phase::ExtraUsage] { assert_eq!(text(phase, false), None); }
         link.start_over(None);
         check(&mut link, false, Err(Failure::unsuitable("Нужна личная подписка")), now);
-        assert_eq!(link.wait(Claude, Phase::Unsuitable, false).unwrap().text.as_deref(), Some("Перевод ждёт. Нужна личная подписка"));
+        assert_eq!(link.wait("Claude Code", Claude, Phase::Unsuitable, false).unwrap().text.as_deref(), Some("Перевод ждёт. Нужна личная подписка"));
     }
 }

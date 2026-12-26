@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -11,6 +11,8 @@ use tokio::sync::Mutex;
 
 #[path = "providers/antigravity.rs"]
 mod antigravity;
+#[path = "providers/api.rs"]
+pub mod api;
 #[path = "providers/chatgpt.rs"]
 mod chatgpt;
 #[path = "providers/chatgpt_login.rs"]
@@ -46,12 +48,43 @@ use failure::{spawn_failure, OrUnavailable};
 pub type EventSink = Arc<dyn Fn(ProviderEvent) + Send + Sync>;
 pub type DeltaSink = Arc<dyn Fn(String) + Send + Sync>;
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
-#[serde(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[serde(try_from = "String", into = "String")]
 pub enum ProviderId {
     Chatgpt,
     Antigravity,
     Claude,
+    /// One of the connections by a key: its number.
+    Api(u32),
+}
+impl ProviderId {
+    /// The services that everybody has, in the order of the window.
+    pub const SUBSCRIPTIONS: [Self; 3] = [Self::Claude, Self::Chatgpt, Self::Antigravity];
+
+    /// What the window, the files and the journal call it.
+    pub fn code(self) -> String {
+        match self {
+            Self::Chatgpt => "chatgpt".into(),
+            Self::Antigravity => "antigravity".into(),
+            Self::Claude => "claude".into(),
+            Self::Api(id) => format!("api-{id}"),
+        }
+    }
+    pub fn parse(code: &str) -> Option<Self> {
+        let api = code.strip_prefix("api-").and_then(|id| id.parse().ok()).filter(|id| *id > 0).map(Self::Api);
+        Self::SUBSCRIPTIONS.into_iter().chain(api).find(|known| known.code() == code)
+    }
+}
+impl From<ProviderId> for String {
+    fn from(provider: ProviderId) -> Self {
+        provider.code()
+    }
+}
+impl TryFrom<String> for ProviderId {
+    type Error = &'static str;
+    fn try_from(code: String) -> Result<Self, Self::Error> {
+        Self::parse(&code).ok_or("Неизвестный сервис")
+    }
 }
 
 #[derive(Clone)]
@@ -100,12 +133,15 @@ pub struct Answer {
     pub usage: Value,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelOption {
     pub id: String,
     pub name: String,
     #[serde(default)]
     pub context_window: Option<usize>,
+    /// Whether it takes screenshots. `None`: nobody has told.
+    #[serde(default)]
+    pub pictures: Option<bool>,
 }
 
 /// What the app says while Claude Code reports Extra usage on.
@@ -174,6 +210,9 @@ pub struct Providers {
     login: chatgpt_login::LoginStore,
     antigravity: Mutex<antigravity::Antigravity>,
     claude: Mutex<claude::Claude>,
+    /// The connections by a key. A client is cloned out of here before it is asked, so nobody waits for this table.
+    apis: std::sync::Mutex<HashMap<u32, api::Api>>,
+    net: api::Net,
     work_dir: PathBuf,
     events: Events,
     closed: AtomicBool,
@@ -213,6 +252,8 @@ impl Providers {
             login,
             antigravity: Mutex::new(antigravity::Antigravity::new(agy_exe, work_dir.clone())),
             claude: Mutex::new(claude),
+            apis: Default::default(),
+            net: api::Net::new().map_err(Failure::unavailable)?,
             work_dir,
             events,
             closed: AtomicBool::new(false),
@@ -232,6 +273,32 @@ impl Providers {
     /// How long until the login of ChatGPT is to be renewed ahead. `None`: there is nothing to renew.
     pub fn chatgpt_renewal_in(&self) -> Option<Duration> {
         self.login.renewal_in()
+    }
+
+    /// A new connection by a key, or another key or address in the place of the old ones. `key`: an error if it cannot be read.
+    pub fn put_api(&self, connection: api::Connection, key: Result<String, String>) {
+        self.take_api(api::Api::new(self.net.clone(), connection, key));
+    }
+    /// The same for a connection that has been tried already: it keeps what was learned on the way.
+    pub fn take_api(&self, api: api::Api) {
+        self.apis().insert(api.connection().id, api);
+    }
+    pub fn drop_api(&self, id: u32) {
+        self.apis().remove(&id);
+    }
+    #[cfg(test)]
+    pub fn set_api_net(&mut self, net: api::Net) {
+        self.net = net;
+    }
+    /// How the connections by a key reach their services. A new one is tried the same way.
+    pub fn api_net(&self) -> api::Net {
+        self.net.clone()
+    }
+    fn apis(&self) -> std::sync::MutexGuard<'_, HashMap<u32, api::Api>> {
+        self.apis.lock().unwrap_or_else(|broken| broken.into_inner())
+    }
+    pub fn api(&self, id: u32) -> Result<api::Api, Failure> {
+        self.apis().get(&id).cloned().ok_or_else(|| Failure::refused(GONE))
     }
 
     /// Signs in through the browser: `emit` gets the page. The check after it loads the models.
@@ -263,8 +330,9 @@ impl Providers {
     }
 
     /// Checks the login and loads the models. A client taken for a moment, as a compression does, is waited for:
-    /// "busy" would look like a refusal of the service.
-    pub async fn refresh_models(&self, provider: ProviderId, cancel: Arc<AtomicBool>) -> Result<Catalog, Failure> {
+    /// "busy" would look like a refusal of the service. `by_hand`: the person asked for it, so a key that was refused is tried
+    /// once more, and that is a question to a model.
+    pub async fn refresh_models(&self, provider: ProviderId, by_hand: bool, cancel: Arc<AtomicBool>) -> Result<Catalog, Failure> {
         self.ensure_open()?;
         check_cancel(&cancel, &self.closed)?;
         match provider {
@@ -280,6 +348,7 @@ impl Providers {
                 let mut client = lock_unless_cancelled(&self.claude, &cancel, &self.closed).await?;
                 client.refresh(&cancel, &self.closed).await
             }
+            ProviderId::Api(id) => self.api(id)?.refresh(by_hand, &cancel, &self.closed).await,
         }
     }
 
@@ -302,6 +371,8 @@ impl Providers {
                     client.saved = model;
                 }
             }
+            // Its model comes with the connection.
+            ProviderId::Api(_) => {}
         }
     }
 
@@ -317,6 +388,7 @@ impl Providers {
                     .await
             }
             ProviderId::Claude => self.claude.try_lock().map_err(|_| busy())?.select(model).await,
+            ProviderId::Api(id) => self.api(id)?.select(model),
         }
     }
 
@@ -332,7 +404,7 @@ impl Providers {
     ) -> Result<Answer, Failure> {
         self.ensure_open()?;
         check_cancel(&cancel, &self.closed)?;
-        if !images.is_empty() && !accepts_images(provider) {
+        if !images.is_empty() && !accepts_images(provider, None) {
             return Err(Failure::refused("Выбранный сервис не принимает изображения. Для снимков экрана выбери ChatGPT или Claude"));
         }
         match provider {
@@ -356,12 +428,22 @@ impl Providers {
                 validate_prompt(prompt, selected_window(&client.catalog))?;
                 client.answer(prompt, images, on_delta, &cancel, &self.closed, think).await
             }
+            ProviderId::Api(id) => self.ask_api(id, None, chatgpt::ANSWER_INSTRUCTIONS, prompt, images, on_delta, &cancel).await,
         }
+    }
+    /// A question to a connection by a key. What is too long for its model does not go.
+    #[allow(clippy::too_many_arguments)]
+    async fn ask_api(&self, id: u32, model: Option<&str>, instructions: &str, prompt: &str, images: &[String], delta: DeltaSink, cancel: &AtomicBool) -> Result<Answer, Failure> {
+        let api = self.api(id)?;
+        let catalog = api.catalog();
+        validate_prompt(prompt, window_of(&catalog, model.or(catalog.selected.as_deref())))?;
+        api.ask(api::Question { model, instructions, prompt, images, delta }, cancel, &self.closed).await
     }
 
     /// One part of the history to compress, by the model for answers. Claude and ChatGPT compress on a copy of
     /// their client: the client is locked only to take the copy and, for Claude, to take back what the request changed,
-    /// so an answer or a translation goes beside the compression. Antigravity takes one request at a time.
+    /// so an answer or a translation goes beside the compression. Antigravity takes one request at a time. Whether a connection
+    /// by a key does, the caller knows.
     pub async fn compress(&self, provider: ProviderId, prompt: &str, cancel: Arc<AtomicBool>) -> Result<String, Failure> {
         self.ensure_open()?;
         check_cancel(&cancel, &self.closed)?;
@@ -394,6 +476,7 @@ impl Providers {
                 self.claude.lock().await.take_back(copy, identity_then);
                 result
             }
+            ProviderId::Api(id) => Ok(self.ask_api(id, None, chatgpt::ANSWER_INSTRUCTIONS, prompt, &[], no_delta(), &cancel).await?.text),
         }
     }
 
@@ -428,6 +511,7 @@ impl Providers {
                 validate_prompt(prompt, selected_window(&client.catalog))?;
                 client.translate(model, instructions, prompt, &cancel, &self.closed).await
             }
+            ProviderId::Api(id) => Ok(self.ask_api(id, model, instructions, prompt, &[], no_delta(), &cancel).await?.text),
         }
     }
 
@@ -469,6 +553,7 @@ impl Providers {
             ProviderId::Chatgpt => self.chatgpt.try_lock().map_err(|_| busy())?.catalog(),
             ProviderId::Antigravity => self.antigravity.try_lock().map_err(|_| busy())?.catalog.clone(),
             ProviderId::Claude => self.claude.try_lock().map_err(|_| busy())?.catalog.clone(),
+            ProviderId::Api(id) => self.api(id)?.catalog(),
         })
     }
     /// The catalog of `provider` once its client is free: a request still on its way finishes first.
@@ -478,6 +563,7 @@ impl Providers {
             ProviderId::Chatgpt => self.chatgpt.lock().await.catalog(),
             ProviderId::Antigravity => self.antigravity.lock().await.catalog.clone(),
             ProviderId::Claude => self.claude.lock().await.catalog.clone(),
+            ProviderId::Api(id) => self.api(id)?.catalog(),
         })
     }
     /// The word of the person that paid use is off. The caller checks the login first: Claude Code may have news of its own.
@@ -504,6 +590,7 @@ impl Providers {
                 *client = new;
             }
             ProviderId::Chatgpt => return Err(Failure::refused("ChatGPT не использует путь к CLI")),
+            ProviderId::Api(_) => return Err(Failure::refused("Подключение по API не использует путь к CLI")),
         }
         Ok(())
     }
@@ -516,6 +603,10 @@ impl Providers {
         }
     }
 }
+
+/// What a request to a connection that the person has removed ends with. It is a refusal: after a cancellation a translation
+/// would go again and again.
+pub const GONE: &str = "Этого подключения больше нет";
 
 fn busy() -> Failure {
     Failure::refused("Дождись окончания запроса или отмени его")
@@ -539,9 +630,10 @@ fn no_delta() -> DeltaSink {
     Arc::new(|_| {})
 }
 
-/// Whether a service shows screenshots to its model. The Antigravity CLI takes text only.
-pub fn accepts_images(provider: ProviderId) -> bool {
-    provider != ProviderId::Antigravity
+/// Whether a service shows screenshots to its model. The Antigravity CLI takes text only. `pictures`: what is known about the
+/// model itself. While nothing is, it gets them.
+pub fn accepts_images(provider: ProviderId, pictures: Option<bool>) -> bool {
+    provider != ProviderId::Antigravity && pictures != Some(false)
 }
 
 /// How many tokens of a window a request may take: the rest is for the words of the service and for the answer.
@@ -559,13 +651,11 @@ const LONGEST_REQUEST: usize = 800_000;
 const LEARN_FROM: usize = 20_000;
 
 /// How many bytes of text a request may carry beside its `pictures`. `density`: the bytes of a token, as `measured_density`
-/// found them for this model. A model that has not told its window gets a byte for a token.
+/// found them for this model. A model that has not told its window gets a byte for a token, and less after a refusal.
 pub fn request_budget(window: Option<usize>, density: Option<f64>, pictures: usize) -> usize {
     let tokens = input_budget(window).saturating_sub(pictures * crate::screenshot::BUDGET_PER_PICTURE);
-    if window.is_none() {
-        return tokens;
-    }
-    ((tokens as f64 * density.unwrap_or(USUAL_DENSITY)) as usize).min(tokens.max(LONGEST_REQUEST))
+    let bytes = if window.is_some() { density.unwrap_or(USUAL_DENSITY) } else { density.unwrap_or(1.0).min(1.0) };
+    ((tokens as f64 * bytes) as usize).min(tokens.max(LONGEST_REQUEST))
 }
 /// How many bytes of a request to count for a token of a model: what its service told.
 #[derive(Clone, Debug, PartialEq)]
@@ -586,11 +676,10 @@ pub fn measured_density(bytes: usize, usage: &Value) -> Option<f64> {
     (bytes >= LEARN_FROM && tokens > 0).then(|| (bytes as f64 / tokens as f64 * 0.75).clamp(1.0, MAX_DENSITY))
 }
 fn selected_window(catalog: &Catalog) -> Option<usize> {
-    catalog
-        .models
-        .iter()
-        .find(|m| Some(&m.id) == catalog.selected.as_ref())
-        .and_then(|m| m.context_window)
+    window_of(catalog, catalog.selected.as_deref())
+}
+fn window_of(catalog: &Catalog, model: Option<&str>) -> Option<usize> {
+    catalog.models.iter().find(|known| Some(known.id.as_str()) == model)?.context_window
 }
 fn validate_prompt(prompt: &str, window: Option<usize>) -> Result<(), Failure> {
     if prompt.trim().is_empty() {
@@ -631,6 +720,25 @@ async fn cancelled(cancel: &AtomicBool, closed: &AtomicBool) {
     while check_cancel(cancel, closed).is_ok() {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+}
+/// Version 4.
+fn random_uuid() -> String {
+    let mut bytes: [u8; 16] = rand::random();
+    bytes[6] = bytes[6] & 0x0f | 0x40;
+    bytes[8] = bytes[8] & 0x3f | 0x80;
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
+/// Somebody else may hold the file for a moment, an antivirus for example.
+fn read_file(file: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    const ATTEMPTS: usize = 5;
+    for _ in 1..ATTEMPTS {
+        match std::fs::read(file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(100)),
+            read => return read,
+        }
+    }
+    std::fs::read(file)
 }
 /// Writes a file of its own first, then puts it over the old one, so that no half of a record is left.
 /// On Linux only its owner may open it, from the first byte on.
@@ -699,6 +807,7 @@ fn chatgpt_models(data: &Value) -> Result<Vec<ModelOption>, String> {
                     .filter(|n| (1..=2_000_000).contains(n))
                     .map(|n| n as usize)
                     .or_else(|| codex_context_window(id)),
+                pictures: None,
             });
         }
     }
@@ -726,6 +835,7 @@ fn antigravity_models(data: &str) -> Result<Vec<ModelOption>, String> {
                 id: id.into(),
                 name: name.into(),
                 context_window: None,
+                pictures: None,
             });
         }
     }
@@ -910,6 +1020,7 @@ mod tests {
             id: id.into(),
             name: id.into(),
             context_window: None,
+            pictures: None,
         }
     }
 
@@ -1042,8 +1153,73 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.text.contains("изображения"), "{error}");
-        assert!(accepts_images(ProviderId::Chatgpt) && accepts_images(ProviderId::Claude));
-        assert!(!accepts_images(ProviderId::Antigravity));
+        assert!(accepts_images(ProviderId::Chatgpt, None) && accepts_images(ProviderId::Claude, None));
+        assert!(!accepts_images(ProviderId::Antigravity, None));
+        // Behind a key there are models of both kinds. One that is not known to take none is tried.
+        for (pictures, sees) in [(Some(true), true), (None, true), (Some(false), false)] {
+            assert_eq!(accepts_images(ProviderId::Api(1), pictures), sees);
+        }
+    }
+
+    #[test]
+    fn a_provider_is_written_as_the_window_knows_it() {
+        let named = [(ProviderId::Chatgpt, "chatgpt"), (ProviderId::Antigravity, "antigravity"), (ProviderId::Claude, "claude")];
+        for (provider, code) in named.into_iter().chain([(ProviderId::Api(3), "api-3"), (ProviderId::Api(u32::MAX), "api-4294967295")]) {
+            assert_eq!((provider.code().as_str(), ProviderId::parse(code)), (code, Some(provider)));
+            assert_eq!(serde_json::to_value(provider).unwrap(), json!(code));
+            assert_eq!(serde_json::from_value::<ProviderId>(json!(code)).unwrap(), provider);
+        }
+        // One service has one name.
+        for stranger in ["", "api", "api-", "api-0", "api-03", "api-+3", "API-3", "api-3 ", "api--3", "api-99999999999", "own-model"] {
+            assert!(ProviderId::parse(stranger).is_none() && serde_json::from_value::<ProviderId>(json!(stranger)).is_err(), "{stranger}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_connection_by_a_key_answers_translates_and_compresses() {
+        use api::fake_api::{FakeApi, Reply};
+        let fake = FakeApi::start(|asked| match asked.method.as_str() {
+            "GET" => Reply::json(200, json!({"data":[{"id":"m","context_length":64000},{"id":"small"}]})),
+            _ if asked.headers.get("authorization").is_some_and(|key| key.contains("key-2")) => Reply::json(401, json!({"error":{"message":"Invalid key"}})),
+            _ => Reply::json(200, json!({"choices":[{"message":{"content":"Готово"},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":1}})),
+        })
+        .await;
+        let providers = Providers::new(PathBuf::new(), "no-such-agy".into(), PathBuf::new(), "no-such-claude".into()).unwrap();
+        let ours = ProviderId::Api(3);
+        let no = || Arc::new(AtomicBool::new(false));
+        let gone = |failure: Failure| assert_eq!((failure.kind, failure.text.as_str()), (FailureKind::Refused, GONE));
+        gone(providers.catalog_snapshot(ours).unwrap_err());
+        gone(providers.answer(ours, "Вопрос", &[], no_delta(), no(), true).await.unwrap_err());
+        let connection = api::Connection { id: 3, service: "custom".into(), name: "Своя".into(), address: fake.address.clone(), model: Some("m".into()), ..Default::default() };
+        providers.put_api(connection, Ok("key-1".into()));
+        let catalog = providers.refresh_models(ours, false, no()).await.unwrap();
+        assert_eq!((catalog.selected.as_deref(), catalog.models[0].context_window, catalog.connected), (Some("m"), Some(64_000), true));
+        // The same words before the materials as the subscriptions have, and those of the translation for a translation.
+        let answer = providers.answer(ours, "Вопрос", &["AAAA".into()], no_delta(), no(), true).await.unwrap();
+        assert_eq!((answer.text.as_str(), input_tokens(&answer.usage)), ("Готово", 7));
+        assert_eq!(providers.compress(ours, "Сожми", no()).await.unwrap(), "Готово");
+        assert_eq!(providers.translate(ours, Some("small"), "Переводи.", "Hello", no()).await.unwrap(), "Готово");
+        let asked = fake.questions();
+        let sent = |index: usize| asked[index].body.clone();
+        assert_eq!((&sent(0)["messages"][0]["content"], &sent(0)["messages"][1]["content"][0]["text"]), (&json!(chatgpt::ANSWER_INSTRUCTIONS), &json!("Вопрос")));
+        assert_eq!((&sent(1)["messages"][0]["content"], &sent(1)["messages"][1]["content"]), (&json!(chatgpt::ANSWER_INSTRUCTIONS), &json!("Сожми")));
+        assert_eq!((&sent(2)["model"], &sent(2)["messages"][0]["content"]), (&json!("small"), &json!("Переводи.")));
+        // What is too long for the model is refused before it is sent. Nobody knows the memory of the small one.
+        assert!(providers.answer(ours, &"а".repeat(200_000), &[], no_delta(), no(), true).await.unwrap_err().is_too_long());
+        assert!(providers.translate(ours, Some("small"), "Переводи.", &"а".repeat(30_000), no()).await.unwrap_err().is_too_long());
+        providers.select_model(ours, "small").await.unwrap();
+        assert_eq!(providers.settled_catalog(ours).await.unwrap().selected.as_deref(), Some("small"));
+        providers.reset_context(ours).await.unwrap();
+        assert_eq!(fake.questions().len(), 3);
+        // Another key takes the place of the first. Once it is refused, only the person has it tried again.
+        providers.put_api(providers.api(3).unwrap().connection(), Ok("key-2".into()));
+        assert_eq!(providers.answer(ours, "Вопрос", &[], no_delta(), no(), true).await.unwrap_err().kind, FailureKind::SignedOut);
+        for (by_hand, questions) in [(false, 4), (true, 5)] {
+            assert_eq!(providers.refresh_models(ours, by_hand, no()).await.unwrap_err().kind, FailureKind::SignedOut);
+            assert_eq!(fake.questions().len(), questions, "{by_hand}");
+        }
+        providers.drop_api(3);
+        gone(providers.settled_catalog(ours).await.unwrap_err());
     }
 
     #[tokio::test]
@@ -1079,7 +1255,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("check-waits-{:032x}", rand::random::<u128>()));
         let providers = Providers::new(folder.clone(), "no-such-agy".into(), folder.join("work"), "no-such-claude".into()).unwrap();
         let taken = providers.claude.lock().await;
-        let check = providers.refresh_models(ProviderId::Claude, Arc::new(AtomicBool::new(false)));
+        let check = providers.refresh_models(ProviderId::Claude, false, Arc::new(AtomicBool::new(false)));
         tokio::pin!(check);
         assert!(tokio::time::timeout(Duration::from_millis(100), &mut check).await.is_err(), "ждёт, а не отвечает «занято»");
         drop(taken);
@@ -1103,11 +1279,13 @@ mod tests {
                     id: "gpt-astra".into(),
                     name: "Astra".into(),
                     context_window: None,
+                    pictures: None,
                 },
                 ModelOption {
                     id: "gpt-terra".into(),
                     name: "Terra".into(),
                     context_window: None,
+                    pictures: None,
                 }
             ]
         );

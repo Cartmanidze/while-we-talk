@@ -1,4 +1,34 @@
-export type ProviderId = 'chatgpt' | 'antigravity' | 'claude';
+export type Subscription = 'chatgpt' | 'antigravity' | 'claude';
+/** A service by a key, by the number of its connection. */
+export type ApiCode = `api-${number}`;
+export type ProviderId = Subscription | ApiCode;
+/** `Format` in providers/api.rs. */
+export type ApiFormat = 'openaiChat' | 'openaiResponses' | 'anthropic' | 'googleInteractions' | 'googleGenerate' | 'ollama' | 'cohere' | 'gigachat';
+/** A connection by a key: `ConnectionView` in core.rs. The key itself never comes here. */
+export interface ApiConnection {
+  id: number;
+  code: ApiCode;
+  /** The number of the service in the table of the app. */
+  service: string;
+  /** What the person calls it. */
+  name: string;
+  format: ApiFormat;
+  address: string;
+  /** What the service needs besides the key: a folder, a region. */
+  extra: string;
+  model: string | null;
+  translationModel: string | null;
+  /** The memory of its models in tokens, by the person. */
+  window: number | null;
+  /** There is a key. A service at home may answer without one. */
+  keyed: boolean;
+  /** Who answers, how and where. */
+  about: string;
+  /** The service has a page about the keys and the spending. */
+  page: boolean;
+  /** The model is at home. */
+  near: boolean;
+}
 export type AudioSource = 'microphone' | 'system';
 export type HistorySource = AudioSource | 'assistant' | 'user' | 'screenshot';
 /** The language a room is spoken in: Whisper decodes its speech in it. */
@@ -60,6 +90,8 @@ export interface Settings {
   chatgptTranslationModel?: string | null;
   antigravityTranslationModel?: string | null;
   claudeTranslationModel?: string | null;
+  /** The services by a key, in the order they were added. */
+  connections: ApiConnection[];
   antigravityPath: string;
   claudePath?: string;
   /** Names and terms the recogniser should expect. */
@@ -240,7 +272,7 @@ export const emptyState: AppState = {
   summaryBusy: false, historyTotal: 0, historyLimit: 200, contextStatus: '', limitText: '', compaction: null,
   listening: false, listeningNotice: null, audioReady: false, audioStatus: 'Готовлю распознавание речи…', recognition: null, turbo: null, busy: false,
   providers: { chatgpt: emptyProvider(), antigravity: emptyProvider(), claude: emptyProvider() },
-  settings: { micEnabled: true, systemEnabled: true, micDeviceId: null, systemDeviceId: null, provider: 'chatgpt', onlyTranscription: false, antigravityPath: '', hideFromCapture: true, windowOpacity: 100, loneKeys: true, answerOut: false },
+  settings: { micEnabled: true, systemEnabled: true, micDeviceId: null, systemDeviceId: null, provider: 'chatgpt', onlyTranscription: false, connections: [], antigravityPath: '', hideFromCapture: true, windowOpacity: 100, loneKeys: true, answerOut: false },
   devices: { microphones: [], system: [], defaultMicrophoneId: null, defaultSystemId: null },
   levels: { microphone: null, system: null },
   transcript: [], answer: { text: '', model: null, streaming: false, firstTokenMs: null, totalMs: null }, error: null,

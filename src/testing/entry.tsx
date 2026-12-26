@@ -4,9 +4,10 @@ import { mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { App } from '../app';
 import { AnswerWindow } from '../answer-window';
-import { emptyState, type AppState, type ChatInfo, type ExtraUsage, type LinkedChat, type Phase, type ProviderId, type ProviderState, type RecognitionCard, type RoomInfo, type RoomPrep, type SpeechLanguage, type TranscriptEntry, type TranslationState, type TurboView } from '../types';
-import { providerIds } from '../provider-connection';
-import { translationModelKey } from '../room-helpers';
+import { emptyState, type ApiCode, type ApiConnection, type AppState, type ChatInfo, type ExtraUsage, type LinkedChat, type Phase, type ModelOption, type ProviderId, type ProviderState, type RecognitionCard, type RoomInfo, type RoomPrep, type SpeechLanguage, type Subscription, type TranscriptEntry, type TranslationState, type TurboView } from '../types';
+import { connectionOf, isApi, serviceIds, serviceName } from '../provider-connection';
+import { CUSTOM, formats, type ApiDraft, type ApiField, type ApiFormError, type ApiPlace, type ApiService } from '../api-connections';
+import { savedModel } from '../model-choice';
 import { fieldsOverLimit } from '../room-prep';
 import { MAX_LINKED_CHATS } from '../linked-chats';
 import '../styles.css';
@@ -43,7 +44,7 @@ function phaseOf(id: ProviderId, provider: ProviderState): Phase {
   if (checking.has(id)) return 'checking';
   if (!provider.connected) return 'signedOut';
   if (provider.extraUsage === 'on') return 'extraUsage';
-  if (id !== 'antigravity' && !provider.budgetConfirmed) return 'limits';
+  if ((id === 'chatgpt' || id === 'claude') && !provider.budgetConfirmed) return 'limits';
   return provider.models.some(model => model.id === provider.selectedModel) ? 'working' : 'model';
 }
 /** CHATGPT_LIMIT in providers.rs. */
@@ -59,6 +60,53 @@ let claudeExtraUsage: ExtraUsage = 'unknown';
 function hearExtraUsage(provider: ProviderState) {
   if (claudeExtraUsage !== 'unknown') { provider.extraUsage = claudeExtraUsage; provider.budgetConfirmed = claudeExtraUsage === 'off'; }
   else if (provider.extraUsage === 'on') provider.extraUsage = 'unknown';
+}
+/** One service of each kind from the table in services.rs. */
+const plain = { also: '', extra: null, key: true, page: 'https://example.com/keys', typed: null };
+const API_SERVICES: ApiService[] = [
+  { ...plain, id: 'ollama', name: 'Ollama', group: 'На этом компьютере', address: 'http://127.0.0.1:11434', key: false, page: null },
+  { ...plain, id: 'gigachat', name: 'GigaChat', also: 'Сбер', group: 'Российские', address: 'https://api.giga.chat/v1' },
+  { ...plain, id: 'yandex', name: 'YandexGPT', also: 'Yandex AI Studio', group: 'Российские', address: 'https://ai.api.cloud.yandex.net/v1', extra: { label: 'Идентификатор каталога', hint: 'Стоит в консоли рядом с названием каталога, начинается с b1g' } },
+  { ...plain, id: 'deepseek', name: 'DeepSeek', group: 'Разработчики моделей', address: 'https://api.deepseek.com' },
+  { ...plain, id: 'openrouter', name: 'OpenRouter', group: 'Много моделей по одному ключу', address: 'https://openrouter.ai/api/v1' },
+  { ...plain, id: 'azure', name: 'Microsoft Azure', also: 'Azure OpenAI', group: 'Много моделей по одному ключу', address: 'https://{}.openai.azure.com/openai/v1', extra: { label: 'Имя ресурса', hint: 'Начало адреса ресурса, до .openai.azure.com' }, typed: 'Имя развёртывания (deployment), как оно названо в Azure' },
+  { ...plain, id: CUSTOM, name: 'Другой адрес', group: 'Другой адрес', address: '', key: false, page: null },
+];
+const apiModels = (service: string): ModelOption[] => service === 'azure' ? []
+  : service === 'openrouter' ? Array.from({ length: 412 }, (_, index) => ({ id: `maker-${index % 9}/model-${index}`, name: `Maker ${index % 9}: Model ${index}` }))
+  : service === 'ollama' ? [{ id: 'llama3.2:latest', name: 'llama3.2:latest' }, { id: 'gpt-oss:120b-cloud', name: 'gpt-oss:120b-cloud' }]
+  : [{ id: 'deepseek-chat', name: 'DeepSeek V3.2' }, { id: 'deepseek-reasoner', name: 'DeepSeek V3.2 Thinking' }];
+/** What the next command of the form comes to instead of its usual end. */
+let apiRefusal: { command: string; error: ApiFormError } | null = null;
+/** A new try of the form or its end: what goes on since before that is cancelled. */
+let apiTry = 0;
+const refuse = (field: ApiField | null, text: string): never => { throw { field, text } satisfies ApiFormError; };
+/** `Desk::read` in api_connections.rs, as far as the checks of the window need it. */
+function readDraft(draft: ApiDraft) {
+  const saved = state.settings.connections.find(known => known.id === draft.id) ?? null;
+  const service = API_SERVICES.find(service => service.id === (saved?.service ?? draft.service)) ?? refuse(null, 'Выбери сервис из списка');
+  if (service.extra && !draft.extra.trim()) refuse('extra', 'Без этого поля сервис не ответит');
+  if (service.id === CUSTOM && !draft.address.trim()) refuse('address', 'Вставь адрес');
+  const address = service.id === CUSTOM ? draft.address.trim() : service.address.replace('{}', draft.extra.trim());
+  if (!draft.key.trim() && saved?.keyed && new URL(address).origin !== new URL(saved.address).origin) refuse('key', 'Это другой сервер. Вставь ключ для него');
+  if (!draft.key.trim() && !saved && service.key) refuse('key', 'Вставь ключ');
+  return { saved, service, address };
+}
+/** What the window gets of a connection: `ConnectionView` in core.rs. */
+function putConnection(connection: Omit<ApiConnection, 'code' | 'about' | 'page' | 'near'>) {
+  const service = API_SERVICES.find(service => service.id === connection.service);
+  const { host, hostname } = new URL(connection.address);
+  const format = [...formats, ['gigachat', 'GigaChat']].find(([format]) => format === connection.format)![1];
+  const code: ApiCode = `api-${connection.id}`;
+  const view = { ...connection, code, about: [service?.name, format, host].filter(Boolean).join(', '), page: Boolean(service?.page), near: hostname === '127.0.0.1' };
+  const place = state.settings.connections.findIndex(known => known.code === code);
+  if (place < 0) state.settings.connections.push(view); else state.settings.connections[place] = view;
+  // A name that the list does not have stays in it, as `own_models` in api.rs.
+  const { model } = connection; const listed = apiModels(connection.service);
+  const own = model === null || listed.some(({ id }) => id === model) ? [] : [{ id: model, name: model }];
+  state.providers[code] = { ...structuredClone(emptyState.providers.antigravity), connected: true, models: [...listed, ...own], selectedModel: model };
+  forced.delete(code);
+  return code;
 }
 /** Turbo as the checks put it, before the talk and the card of recognition have their say. */
 let turbo: TurboView | null = null;
@@ -89,8 +137,10 @@ let deviceRefreshes = 0;
 const searchDelays = new Map<string, number>();
 const commandDelays = new Map<string, number>();
 const authDelays = new Map<ProviderId, number>();
+let lastApi = 0;
 function reset() {
   state = { ...structuredClone(emptyState), limitText: LIMIT_TEXT }; rooms = []; trashed = []; computerChats = []; calls.length = 0; serial = 0; generation++; deviceRefreshes = 0;
+  apiRefusal = null; apiTry++;
   searchDelays.clear(); commandDelays.clear(); authDelays.clear(); checking.clear(); forced.clear(); failCommand = null; claudeExtraUsage = 'unknown'; turbo = null;
   authGenerations.chatgpt++; authGenerations.antigravity++; authGenerations.claude++;
   state.audioReady = true; state.audioStatus = 'Тестовый звук · оборудование не используется';
@@ -105,10 +155,14 @@ function reset() {
   Object.assign(state.providers.antigravity, { connected: true, models: [{ id: 'fixture-model', name: 'Тестовая модель' }], selectedModel: 'fixture-model' });
 }
 reset();
+function saveModel(id: ProviderId, modelId: string) {
+  state.providers[id].selectedModel = modelId;
+  if (isApi(id)) connectionOf(state.settings, id)!.model = modelId; else state.settings[`${id}Model`] = modelId;
+}
 function current() { const room = rooms.find(room => room.info.id === state.activeRoomId); if (!room) throw new Error('Комната не открыта'); return room; }
 function sync() {
   state.rooms = rooms.map(room => ({ ...room.info, entryCount: room.entries.length }));
-  for (const id of providerIds) {
+  for (const id of serviceIds(state.settings)) {
     const provider = state.providers[id]; const phase = phaseOf(id, provider);
     Object.assign(provider, forced.get(id) ?? { phase, status: phase === 'extraUsage' ? paidUse(provider) : '' });
   }
@@ -138,6 +192,7 @@ mockIPC(async (command, payload) => {
   if (command === 'refresh_devices') { deviceRefreshes++; await publish(); return null; }
   calls.push({ command, args: structuredClone(args) });
   if (command === failCommand) { if (--failTimes <= 0) failCommand = null; throw new Error(failText); }
+  const thisTry = ['look_up_api', 'connect_api', 'cancel_api_check'].includes(command) ? ++apiTry : apiTry;
   const commandDelay = commandDelays.get(`${command}:${String(args.provider ?? '')}`) ?? 0;
   if (commandDelay && command !== 'refresh_models') await new Promise(resolve => setTimeout(resolve, commandDelay));
   switch (command) {
@@ -188,7 +243,7 @@ mockIPC(async (command, payload) => {
       // As update_settings in lib.rs: who answers, the models and the window's look have commands of their own. A browser
       // check of this proves nothing about the backend; the Rust test the_choice_never_comes_from_the_settings_form does.
       const previous = state.settings;
-      state.settings = { ...(args.settings as AppState['settings']), provider: previous.provider, onlyTranscription: previous.onlyTranscription, chatgptModel: previous.chatgptModel, antigravityModel: previous.antigravityModel, claudeModel: previous.claudeModel,
+      state.settings = { ...(args.settings as AppState['settings']), provider: previous.provider, onlyTranscription: previous.onlyTranscription, connections: previous.connections, chatgptModel: previous.chatgptModel, antigravityModel: previous.antigravityModel, claudeModel: previous.claudeModel,
         chatgptTranslationModel: previous.chatgptTranslationModel, antigravityTranslationModel: previous.antigravityTranslationModel, claudeTranslationModel: previous.claudeTranslationModel,
         hideFromCapture: previous.hideFromCapture, windowOpacity: previous.windowOpacity, loneKeys: previous.loneKeys, answerOut: previous.answerOut };
       break;
@@ -241,7 +296,7 @@ mockIPC(async (command, payload) => {
     case 'select_translation_model': {
       const id = args.provider as ProviderId; const modelId = args.modelId === null ? null : String(args.modelId);
       if (modelId !== null && !state.providers[id].models.some(model => model.id === modelId)) throw new Error('Модель отсутствует в каталоге. Обнови список моделей.');
-      state.settings[translationModelKey(id)] = modelId;
+      if (isApi(id)) connectionOf(state.settings, id)!.translationModel = modelId; else state.settings[`${id}TranslationModel`] = modelId;
       break;
     }
     case 'update_window_appearance':
@@ -255,8 +310,7 @@ mockIPC(async (command, payload) => {
     case 'select_model': {
       const id = args.provider as ProviderId; const modelId = String(args.modelId);
       if (!state.providers[id].models.some(model => model.id === modelId)) throw new Error('Модель отсутствует в тестовом каталоге');
-      state.providers[id].selectedModel = modelId;
-      state.settings[`${id}Model`] = modelId;
+      saveModel(id, modelId);
       break;
     }
     // As choose_service in lib.rs: a model of the list or the saved one, together with the service.
@@ -264,9 +318,9 @@ mockIPC(async (command, payload) => {
       const id = args.provider as ProviderId | null; const modelId = args.modelId as string | null;
       if (state.busy) throw new Error('Дождись ответа или отмени его');
       if (id !== null && modelId !== null) {
-        const known = state.settings[`${id}Model`] === modelId || state.providers[id].models.some(model => model.id === modelId);
+        const known = savedModel(state.settings, id) === modelId || state.providers[id].models.some(model => model.id === modelId);
         if (!known) throw new Error('Модель отсутствует в каталоге. Обнови список моделей.');
-        state.settings[`${id}Model`] = modelId; state.providers[id].selectedModel = modelId;
+        saveModel(id, modelId);
       }
       if (id !== null) state.settings.provider = id;
       state.settings.onlyTranscription = id === null;
@@ -304,9 +358,39 @@ mockIPC(async (command, payload) => {
     case 'confirm_claude_subscription':
       if (state.providers.claude.extraUsage === 'on' && !state.providers.claude.overageSeen) throw new Error(paidUse(state.providers.claude));
       Object.assign(state.providers.claude, { budgetConfirmed: true, extraUsage: 'unknown', overageSeen: false }); break;
+    // As the commands in api_connections.rs.
+    case 'api_services': return structuredClone(API_SERVICES);
+    case 'open_api_page': break;
+    case 'cancel_api_check': return null;
+    case 'look_up_api':
+    case 'connect_api': {
+      const draft = args.draft as ApiDraft;
+      if (thisTry !== apiTry) refuse(null, 'Запрос отменён');
+      const { saved, service, address } = readDraft(draft);
+      if (apiRefusal?.command === command) { const { field, text } = apiRefusal.error; apiRefusal = null; refuse(field, text); }
+      const format = draft.format ?? (service.id === 'ollama' ? 'ollama' : service.id === 'gigachat' ? 'gigachat' : 'openaiChat');
+      if (command === 'look_up_api') return { format, address, near: new URL(address).hostname === '127.0.0.1', models: apiModels(service.id) } satisfies ApiPlace;
+      const model = String(args.model).trim();
+      if (!model) refuse('model', 'Выбери модель или впиши её имя');
+      const others = serviceIds(state.settings).filter(id => id !== `api-${saved?.id}`).map(id => serviceName(state.settings, id));
+      let name = draft.name.trim() || service.name;
+      for (let number = 2; others.includes(name); number++) name = `${draft.name.trim() || service.name} ${number}`;
+      const code = putConnection({ ...(saved ?? { id: ++lastApi, translationModel: null }), service: service.id, name, format, address, extra: draft.extra.trim(), model,
+        window: draft.window, keyed: Boolean(draft.key.trim()) || (saved?.keyed ?? false) });
+      if (!saved && state.settings.onlyTranscription) Object.assign(state.settings, { provider: code, onlyTranscription: false });
+      await publish();
+      return code;
+    }
+    case 'disconnect_api': {
+      const id = args.provider as ApiCode;
+      state.settings.connections = state.settings.connections.filter(connection => connection.code !== id);
+      delete state.providers[id]; forced.delete(id);
+      if (state.settings.provider === id) Object.assign(state.settings, { provider: 'chatgpt', onlyTranscription: true });
+      break;
+    }
     case 'open_provider_usage': break;
     case 'refresh_models': {
-      const id = args.provider as 'chatgpt' | 'antigravity' | 'claude';
+      const id = args.provider as ProviderId;
       const provider = state.providers[id];
       checking.add(id); forced.delete(id); await publish();
       if (commandDelay) await new Promise(resolve => setTimeout(resolve, commandDelay));
@@ -407,6 +491,14 @@ Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
     else { create(); Object.assign(state, { focusEntryId: null }); }
     await publish();
   },
+  /** A connection by a key, as if it had been made before. */
+  putConnection: async (service: string, change: Partial<ApiConnection> = {}) => {
+    const known = API_SERVICES.find(known => known.id === service)!;
+    const code = putConnection({ id: ++lastApi, service, name: known.name, format: service === 'ollama' ? 'ollama' : 'openaiChat', address: known.address, extra: '', model: apiModels(service)[0]?.id ?? 'model', translationModel: null, window: null, keyed: known.key, ...change });
+    await publish(); return code;
+  },
+  /** What the next command of the form is refused with, and at which field. */
+  refuseApi: (command: 'look_up_api' | 'connect_api', field: ApiField | null, text: string) => { apiRefusal = { command, error: { field, text } }; },
   setProviderUnavailable: async () => {
     state.providers[state.settings.provider] = structuredClone(emptyState.providers.chatgpt);
     await publish();
@@ -476,7 +568,7 @@ Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
   },
   readyProviders: async () => {
     const names = { chatgpt: 'GPT — пример', antigravity: 'Gemini — пример', claude: 'Claude — пример' };
-    for (const id of ['chatgpt', 'antigravity', 'claude'] as ProviderId[]) {
+    for (const id of ['chatgpt', 'antigravity', 'claude'] as Subscription[]) {
       state.providers[id] = { ...structuredClone(emptyState.providers[id]), connected: true, budgetConfirmed: id !== 'antigravity', registered: id === 'chatgpt', selectedModel: `${id}-example`, models: [{ id: `${id}-example`, name: names[id] }, { id: `${id}-example-fast`, name: `${names[id]} · быстро` }] };
     }
     await publish();

@@ -16,6 +16,7 @@ import { ErrorBanner } from './error-banner';
 import { RecognitionCard } from './recognition-card';
 import { ModelSwitch } from './model-list';
 import { ModelsDialog } from './models-dialog';
+import { ApiConnectionDialog } from './api-connection-dialog';
 import { RoomsPanel } from './rooms-panel';
 import { RoomHeader } from './room-header';
 import { RoomLanguageBar } from './room-language-bar';
@@ -29,10 +30,10 @@ import { RoomRecoveryPanel } from './room-recovery-panel';
 import { RoomDeleteConfirm } from './room-delete-confirm';
 import { RoomTrashDialog } from './room-trash-dialog';
 import { RoomDeletionNotice } from './room-deletion-notice';
-import type { LinkedChat, ProviderId, RoomInfo, Settings } from './types';
+import type { ApiCode, LinkedChat, ProviderId, RoomInfo, Settings } from './types';
 import { nextRoomTab, type RoomTab } from './room-tabs';
 import { answerSetup, chosenService, summarySetup } from './model-choice';
-import { chatgptLimit, providerNames } from './provider-connection';
+import { chatgptLimit, serviceName } from './provider-connection';
 import type { CardAction } from './card-view';
 import { asksToChoose, cardView } from './recognition';
 import { ModelRows } from './model-rows';
@@ -48,6 +49,8 @@ export function App() {
   const [modelsOpen, setModelsOpen] = useState(false);
   /** The service the window «Модели» is opened on. null: the chosen one. */
   const [modelsFocus, setModelsFocus] = useState<ProviderId | null>(null);
+  /** The form of a connection by a key, over the window of models, which closes it too. null: it is closed. */
+  const [connectionForm, setConnectionForm] = useState<ApiCode | 'new' | null>(null);
   const [modelsListOpen, setModelsListOpen] = useState(false);
   const openModelsList = useCallback(() => setModelsListOpen(true), []);
   const closeModelsList = useCallback(() => setModelsListOpen(false), []);
@@ -216,8 +219,9 @@ export function App() {
       </main>
     </div>
     <ControlsDialog open={controlsOpen} state={state} connected={connected} pending={pending} run={run} changingSettings={changingSettings} error={error} limits={limits} onDismissError={dismissError} onChange={settings => void updateSettings(settings)} onClose={() => setControlsOpen(false)} onComponents={() => openComponents(false)} onModels={() => openModels(null)} onHotkeys={() => setHotkeysOpen(true)} />
-    <ModelsDialog open={modelsOpen} focus={modelsFocus} state={state} connected={connected} pending={pending} run={run} error={error} limits={limits} onDismissError={dismissError} onClose={() => setModelsOpen(false)} onPrograms={() => openComponents(true)} />
-    <LinkChatDialog open={chatsOpen} linked={state.linkedChats} service={nobody ? null : providerNames[state.settings.provider]} pending={pending} listChats={listChats} error={error} limits={limits} onDismissError={dismissError} onLink={chat => void changeChat('link_chat', chat)} onUnlink={chat => void changeChat('unlink_chat', chat)} onClose={() => setChatsOpen(false)} />
+    <ModelsDialog open={modelsOpen} focus={modelsFocus} state={state} connected={connected} pending={pending} run={run} error={error} limits={limits} onDismissError={dismissError} onClose={() => setModelsOpen(false)} onPrograms={() => openComponents(true)} onConnection={setConnectionForm} />
+    <ApiConnectionDialog target={modelsOpen ? connectionForm : null} state={state} onConnected={code => { if (connectionForm === 'new') setModelsFocus(code); setConnectionForm(null); }} onClose={() => setConnectionForm(null)} />
+    <LinkChatDialog open={chatsOpen} linked={state.linkedChats} service={nobody ? null : serviceName(state.settings, state.settings.provider)} pending={pending} listChats={listChats} error={error} limits={limits} onDismissError={dismissError} onLink={chat => void changeChat('link_chat', chat)} onUnlink={chat => void changeChat('unlink_chat', chat)} onClose={() => setChatsOpen(false)} />
     <RoomTrashDialog open={trashOpen} rooms={trashRooms} locked={roomLocked} lockedReason={roomBlockedReason} restoring={pending.has('restore_room')} error={error} limits={limits} onDismissError={dismissError} onRestore={restoreRoom} onClose={() => setTrashOpen(false)} />
     <SettingsDialog state={state} onPress={pressCard} onLicense={openLicense} open={settingsOpen} onPrograms={settingsOnPrograms} locked={!connected || state.listening || state.busy || state.summaryBusy || changingSettings} lockedReason={!connected ? 'Подожди, пока приложение откроется.' : 'Останови расшифровку и дождись окончания запроса.'} saving={pending.has('update_settings')} error={error} limits={limits} onDismissError={dismissError} onClose={() => setSettingsOpen(false)} onSave={updateSettings} />
     <HotkeysDialog open={hotkeysOpen} loneKeys={state.settings.loneKeys} platform={state.platform} hotkeyError={state.hotkeyError} onClose={() => setHotkeysOpen(false)} />

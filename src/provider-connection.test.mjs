@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canCheckNow, chatgptLimit, connectionPhase } from './provider-connection.ts';
+import { canCheckNow, chatgptLimit, connectionOf, connectionPhase, isApi, serviceIds, serviceName } from './provider-connection.ts';
 import { providerReady } from './ui-state.ts';
 
 const account = change => ({ connected: true, loading: false, authPending: false, models: [{ id: 'model', name: 'Model' }], selectedModel: 'model', status: '', budgetConfirmed: true, phase: 'working', ...change });
@@ -18,6 +18,22 @@ test('every state has one label and its own rules', () => {
     assert.equal(providerReady('chatgpt', account({ phase })), expected[2], phase);
   }
   assert.equal(connectionPhase('claude', account({ phase: 'limits' })).label, 'Осталось проверить доплату');
+});
+test('the services stand in one order: the subscriptions, then the keys as they were added', () => {
+  const settings = { connections: [{ code: 'api-3', name: 'DeepSeek' }, { code: 'api-12', name: 'Дома' }] };
+  const ids = serviceIds(settings);
+  assert.deepEqual(ids, ['claude', 'chatgpt', 'antigravity', 'api-3', 'api-12']);
+  assert.deepEqual(ids.map(id => serviceName(settings, id)), ['Claude Code', 'ChatGPT', 'Antigravity', 'DeepSeek', 'Дома']);
+  assert.deepEqual(ids.map(isApi), [false, false, false, true, true]);
+  assert.deepEqual(ids.map(id => connectionOf(settings, id)?.name ?? null), [null, null, null, 'DeepSeek', 'Дома']);
+  // A connection that has just gone.
+  assert.equal(connectionOf(settings, 'api-4'), null);
+});
+test('a key that the service has refused has words of its own, the other states are named as everywhere', () => {
+  for (const [phase, [label, canChoose, canAnswer]] of Object.entries(phases)) {
+    const wanted = { label: phase === 'signedOut' ? 'Ключ не принят' : label, canChoose, canAnswer };
+    assert.deepEqual(connectionPhase('api-3', account({ phase })), wanted, phase);
+  }
 });
 test('the state comes from the app: the window does not guess it from the card', () => {
   const bare = { connected: false, budgetConfirmed: false, models: [], selectedModel: null };
@@ -40,4 +56,7 @@ test('a check waits only for another change of the connection, and ChatGPT has n
   assert.equal(canCheckNow('claude', account({ loading: true })), false);
   for (const provider of ['antigravity', 'claude']) assert.equal(canCheckNow(provider, account({ phase: 'signedOut', connected: false })), true, 'вход мог быть выполнен в другой программе');
   assert.equal(canCheckNow('chatgpt', account({ phase: 'signedOut', connected: false })), false);
+  // The person may have paid the bill or lifted the ban on the page of the service.
+  assert.equal(canCheckNow('api-3', account({ phase: 'signedOut', connected: false })), true);
+  assert.equal(canCheckNow('api-3', account({ loading: true })), false);
 });

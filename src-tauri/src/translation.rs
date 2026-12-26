@@ -299,7 +299,7 @@ impl Translator {
             // nobody skipped them. `service_waits` tells how long.
             Outcome::Failed(failure) => {
                 let taken = running.cancel.load(Ordering::Acquire) || self.paused.contains_key(&running.provider);
-                if taken || failure.kind != FailureKind::Refused { self.requeue(running.live); } else { self.stop(&failure.text); }
+                if taken || failure.kind != FailureKind::Refused { self.requeue(running.live); } else { self.stop(&failure.told()); }
                 Finished::default()
             }
         }
@@ -614,8 +614,10 @@ mod tests {
         t.phrase_added("1");
         let batch = t.next_batch(ROOM, ProviderId::Claude, &entries).unwrap();
         t.phrase_added("2");
-        assert_eq!(t.finish(&batch, Outcome::Failed(Failure::refused(OVERAGE_ERROR))), Finished::default());
-        assert_eq!(t.view(&entries), TranslationView { stopped: Some(format!("Перевод остановлен: {OVERAGE_ERROR}")), missed: 2, ..Default::default() });
+        let refusal = Failure { said: Some("Insufficient balance".into()), ..Failure::refused(OVERAGE_ERROR) };
+        assert_eq!(t.finish(&batch, Outcome::Failed(refusal)), Finished::default());
+        let stopped = Some(format!("Перевод остановлен: {OVERAGE_ERROR}. Ответ сервиса: Insufficient balance"));
+        assert_eq!(t.view(&entries), TranslationView { stopped, missed: 2, ..Default::default() });
         // A phrase said while translation is stopped is missed too, and nothing is sent.
         entries.push(said(3, "Three")); t.phrase_added("3");
         assert_eq!(t.view(&entries).missed, 3);

@@ -3,6 +3,7 @@
 
 use crate::journal::{self, Part};
 use crate::recognition::{Card, OWN_MODEL};
+use crate::system_network::bad_certificate;
 use sha2::{Digest, Sha256};
 use std::error::Error;
 use std::fs;
@@ -339,14 +340,6 @@ pub async fn unless_cancelled<T>(cancel: &watch::Receiver<bool>, work: impl Futu
         if nobody_can { std::future::pending::<()>().await; }
     };
     tokio::select! { biased; () = cancelled => Err(Stop::Cancelled), done = work => Ok(done) }
-}
-
-/// The site did not prove who it is: a wrong date on the computer, or somebody between it and the app.
-fn bad_certificate(error: &(dyn Error + 'static)) -> bool {
-    if matches!(error.downcast_ref(), Some(rustls::Error::InvalidCertificate(_))) { return true; }
-    // An error of `io` skips the error inside it when it names its source.
-    let inside = error.downcast_ref::<io::Error>().and_then(|error| error.get_ref()).map(|inside| inside as &(dyn Error + 'static));
-    inside.or_else(|| error.source()).is_some_and(bad_certificate)
 }
 
 /// Every word of the library about the failure. Its address stays out: it may hold a key.
@@ -808,13 +801,6 @@ pub mod tests {
         assert_eq!(after(&Err(Stop::Cancelled), 4, 10, &offer), Card::Offer { unopened: true, manual: true, saved: 4, total: 10 }, "the same card comes back");
         assert_eq!(after(&Err(Stop::Cancelled), 4, 10, &broken), Card::Offer { unopened: false, manual: false, saved: 4, total: 10 });
         assert_eq!(after(&Err(Stop::Failed(Failure::Broken)), 4, 10, &offer), Card::DownloadFailed { reason: "Связь прервалась.".into(), saved: 4, total: 10 });
-    }
-    #[test]
-    fn a_bad_certificate_is_recognised_inside_the_error() {
-        let bad = || rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer);
-        let wrapped = |error: rustls::Error| std::io::Error::other(std::io::Error::new(ErrorKind::InvalidData, error));
-        assert!(bad_certificate(&bad()) && bad_certificate(&wrapped(bad())));
-        assert!(!bad_certificate(&wrapped(rustls::Error::HandshakeNotComplete)) && !bad_certificate(&std::io::Error::from(ErrorKind::TimedOut)));
     }
     #[test]
     fn the_journal_gets_the_site_without_the_address() {

@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { Icon } from './icons';
 import { ServiceState } from './service-state';
-import { buttonLabel, inSentence, isSelected, keepShown, modelList, NOBODY, reachable, startRow, troubleLine, type Row, type Shown } from './model-choice';
+import { buttonLabel, inSentence, isSelected, keepShown, modelList, moreModels, NOBODY, reachable, startRow, troubleLine, type Row, type Shown } from './model-choice';
 import type { AppState, ProviderId, RunCommand } from './types';
 
 interface ModelSwitchProps {
@@ -128,8 +128,9 @@ function QuickList({ state, pending, run, onClose, onSetup, button }: ModelSwitc
     {isSelected(row) && <Icon name="check" size={14} />}{children}
   </div>;
   const content = (row: Row) => {
-    if (row.kind === 'service') return option(row, <><span>{list.groups.find(group => group.id === row.id)!.name}</span><ServiceState id={row.id} provider={state.providers[row.id]} /></>, troubleLine(row.id, state.providers[row.id]));
+    if (row.kind === 'service') return option(row, <><span>{list.groups.find(group => group.id === row.id)!.name}</span><ServiceState id={row.id} provider={state.providers[row.id]} /></>, troubleLine(state, row.id));
     if (row.kind === 'usage') return option(row, <><span>Расходуется подписка ChatGPT</span> <span className="model-usage-link">Лимиты</span></>);
+    if (row.kind === 'more') return option(row, <span>{moreModels(row.count)}</span>);
     if (row.kind !== 'model') return option(row, <span>{row.kind === 'nobody' ? NOBODY : 'Подключить или настроить…'}</span>);
     const name = row.gone ? `${row.name} — нет в каталоге` : row.name;
     return option(row, <span className="model-name" title={name}>{name}</span>);

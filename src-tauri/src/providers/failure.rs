@@ -30,11 +30,17 @@ pub struct Failure {
     pub code: Option<String>,
     /// The check of the login before a request found it: the service itself has refused nothing.
     pub by_check: bool,
+    /// The words of the service itself. The person sees them, the journal does not: they may name an account.
+    pub said: Option<String>,
+    /// The model does not take the pictures of the request: without them it may go.
+    pub pictures: bool,
+    /// The service did not understand the request itself: a simpler one may go.
+    pub simpler: bool,
 }
 
 impl Failure {
     pub(super) fn new(kind: FailureKind, text: impl Into<String>) -> Self {
-        Self { kind, text: text.into(), code: None, by_check: false }
+        Self { kind, text: text.into(), code: None, by_check: false, said: None, pictures: false, simpler: false }
     }
     pub fn cancelled() -> Self {
         Self::new(FailureKind::Cancelled, "Запрос отменён")
@@ -74,8 +80,16 @@ impl Failure {
         let safe = (1..=64).contains(&code.len()) && code.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_');
         Self { code: safe.then(|| code.to_owned()), ..self }
     }
+    /// All that the person is told: our words and, after them, those of the service.
+    pub fn told(&self) -> String {
+        match &self.said {
+            Some(said) => format!("{}. Ответ сервиса: {said}", self.text),
+            None => self.text.clone(),
+        }
+    }
 }
 
+/// Our words alone.
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text)
@@ -84,7 +98,7 @@ impl std::fmt::Display for Failure {
 
 impl From<Failure> for String {
     fn from(failure: Failure) -> Self {
-        failure.text
+        failure.told()
     }
 }
 

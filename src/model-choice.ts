@@ -1,5 +1,5 @@
-import { connectionPhase, providerIds, providerNames } from './provider-connection.ts';
-import type { AppState, Phase, ProviderId, ProviderState, Settings } from './types';
+import { connectionOf, connectionPhase, isApi, serviceIds, serviceName } from './provider-connection.ts';
+import type { AppState, Phase, ProviderId, Settings } from './types';
 
 /** Who answers. null: nobody, only transcription. */
 export function chosenService(settings: Settings): ProviderId | null {
@@ -7,7 +7,11 @@ export function chosenService(settings: Settings): ProviderId | null {
 }
 /** The model saved for a service. It is known before the list of models comes. */
 export function savedModel(settings: Settings, id: ProviderId): string | null {
-  return settings[`${id}Model`] ?? null;
+  return (isApi(id) ? connectionOf(settings, id)?.model : settings[`${id}Model`]) ?? null;
+}
+/** The model that translates. null: the one that answers. */
+export function translationModel(settings: Settings, id: ProviderId): string | null {
+  return (isApi(id) ? connectionOf(settings, id)?.translationModel : settings[`${id}TranslationModel`]) ?? null;
 }
 /** The model a service answers with: the one its program holds, and before the first list the saved one. */
 export function currentModel(state: AppState, id: ProviderId): string | null {
@@ -18,8 +22,8 @@ export function inSentence(label: string): string {
   return label.charAt(0).toLocaleLowerCase('ru') + label.slice(1);
 }
 /** «Claude Code: нужен вход»: the same words on the button, in the answer panel and in the summary. */
-export function troubleLine(id: ProviderId, provider: ProviderState): string {
-  return `${providerNames[id]}: ${inSentence(connectionPhase(id, provider).label)}`;
+export function troubleLine(state: AppState, id: ProviderId): string {
+  return `${serviceName(state.settings, id)}: ${inSentence(connectionPhase(id, state.providers[id]).label)}`;
 }
 /** A label or a reason as a sentence of its own: with a full stop, unless it has a mark at the end. */
 export function asSentence(text: string): string {
@@ -32,7 +36,7 @@ export function answerSetup(state: AppState): AnswerSetup | null {
   if (id === null) return { title: 'Модель не выбрана', text: 'Расшифровка работает и без неё', action: 'Выбрать модель' };
   const provider = state.providers[id];
   if (connectionPhase(id, provider).canAnswer) return null;
-  return { title: troubleLine(id, provider), text: provider.status || 'Расшифровка работает и без этого', action: 'Открыть модели' };
+  return { title: troubleLine(state, id), text: provider.status || 'Расшифровка работает и без этого', action: 'Открыть модели' };
 }
 /** Why the summary cannot be asked for, as long as it is about the model. null: something else, or nothing. */
 export function summarySetup(state: AppState): string | null {
@@ -52,11 +56,12 @@ export function buttonLabel(state: AppState): { text: string; hint: string | nul
   if (id === null) return { text: 'Только расшифровка', hint: null, retrying: false };
   const provider = state.providers[id];
   const { label, canAnswer } = connectionPhase(id, provider);
-  if (!canAnswer) return { text: troubleLine(id, provider), hint: null, retrying: false };
+  if (!canAnswer) return { text: troubleLine(state, id), hint: null, retrying: false };
   const modelId = currentModel(state, id);
   const model = provider.models.find(model => model.id === modelId)?.name ?? modelId;
   const retrying = provider.phase === 'unavailable';
-  return { text: model ? `${providerNames[id]} · ${model}` : providerNames[id], hint: retrying ? label : null, retrying };
+  const name = serviceName(state.settings, id);
+  return { text: model ? `${name} · ${model}` : name, hint: retrying ? label : null, retrying };
 }
 
 export type Row =
@@ -65,6 +70,8 @@ export type Row =
   | { kind: 'model'; key: string; id: ProviderId; modelId: string; name: string; selected: boolean; gone: boolean; disabled: boolean }
   /** A service that lacks something: one line, it opens the window on this service. */
   | { kind: 'service'; key: string; id: ProviderId; disabled: false }
+  /** How many more models stand behind one key. The search brings them. */
+  | { kind: 'more'; key: string; id: ProviderId; count: number; disabled: true }
   /** ChatGPT answers, and OpenAI asks to say whose subscription that spends. */
   | { kind: 'usage'; key: string; disabled: false }
   | { kind: 'setup'; key: string; disabled: false };
@@ -75,7 +82,7 @@ export type Shown = Partial<Record<ProviderId, string[]>>;
 
 /** Shown models stay in their places, new ones go after them, vanished ones leave. */
 export function keepShown(state: AppState, shown: Shown): Shown {
-  return Object.fromEntries(providerIds.map(id => {
+  return Object.fromEntries(serviceIds(state.settings).map(id => {
     const { models } = state.providers[id];
     const saved = savedModel(state.settings, id);
     // No list of models in this run yet: the model chosen earlier may be chosen again.
@@ -89,6 +96,13 @@ export function keepShown(state: AppState, shown: Shown): Shown {
 const withModels: Phase[] = ['working', 'checking', 'unavailable', 'model'];
 /** With this many models one still looks through the list; with more there is a search. */
 const WITHOUT_SEARCH = 12;
+/** One key may bring hundreds of models. With more than this many only the chosen one is shown until something is typed. */
+const MANY_MODELS = 20;
+const plural = new Intl.PluralRules('ru');
+export function moreModels(count: number): string {
+  const form = plural.select(count);
+  return `Ещё ${count} ${form === 'one' ? 'модель' : form === 'few' ? 'модели' : 'моделей'}: начни вводить название`;
+}
 
 /** The quick list. `saving`: a choice is being saved. `run` would drop a second one without a word, so the models wait. */
 export function modelList(state: AppState, { shown, query, saving }: { shown: Shown; query: string; saving: boolean }): ModelList {
@@ -112,16 +126,24 @@ export function modelList(state: AppState, { shown, query, saving }: { shown: Sh
     const rows = listed.map(modelId => row(modelId, provider.models.find(model => model.id === modelId)?.name ?? modelId));
     return saved && !listed.includes(saved) ? [row(saved, saved, true), ...rows] : rows;
   }
+  /** Without a search hundreds of models would push the other services out of sight. */
+  function few(id: ProviderId, rows: Row[]): Row[] {
+    if (!isApi(id) || words.length || rows.length <= MANY_MODELS) return rows;
+    const shown = rows.filter(row => row.kind === 'model' && row.modelId === currentModel(state, id));
+    return [...shown, { kind: 'more', key: `${id}:more`, id, count: rows.length - shown.length, disabled: true }];
+  }
 
   let models = 0;
-  const groups = providerIds.map((id): Group => {
+  const groups = serviceIds(state.settings).map((id): Group => {
     const provider = state.providers[id];
+    const name = serviceName(state.settings, id);
     const all = withModels.includes(provider.phase) ? modelRows(id) : [];
     models += all.filter(row => row.kind === 'model' && !row.gone).length;
-    const rows: Row[] = (all.length ? all : [{ kind: 'service', key: id, id, disabled: false } as const])
-      .filter(row => fits(row.kind === 'model' ? `${providerNames[id]} ${row.name}` : providerNames[id]));
+    // The name of a model, and also the one its service knows it by: that one is in every manual.
+    const rows = few(id, all.length ? all : [{ kind: 'service', key: id, id, disabled: false }])
+      .filter(row => fits(row.kind === 'model' ? `${name} ${row.name} ${row.modelId}` : name));
     if (id === 'chatgpt' && chosen === id && all.length && rows.length) rows.push({ kind: 'usage', key: 'usage', disabled: false });
-    return { id, name: providerNames[id], phase: provider.phase, label: connectionPhase(id, provider).label, rows };
+    return { id, name, phase: provider.phase, label: connectionPhase(id, provider).label, rows };
   }).filter(group => group.rows.length > 0);
   // The search is for models. Letters that happen to fit these words must not bring up the row that turns the answers off.
   const nobody: Row | null = words.length ? null : { kind: 'nobody', key: 'nobody', selected: chosen === null, disabled: locked };
@@ -143,5 +165,7 @@ export function isSelected(row: Row): boolean { return 'selected' in row && row.
  *  row. Its own line goes before «Никто», the first of all: Enter pressed twice must not turn the answers off. */
 export function startRow(state: AppState, rows: Row[]): Row {
   const chosen = chosenService(state.settings);
-  return rows.find(isSelected) ?? rows.find(row => 'id' in row && row.id === chosen) ?? rows[0]!;
+  const [first] = rows;
+  // All the models of the chosen service may be behind the search: then the last row, the way to the window.
+  return rows.find(isSelected) ?? rows.find(row => 'id' in row && row.id === chosen) ?? (first!.kind === 'nobody' ? rows.at(-1)! : first!);
 }

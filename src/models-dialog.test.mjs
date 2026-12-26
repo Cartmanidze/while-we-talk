@@ -9,11 +9,12 @@ const server = await createServer({ configFile: false, cacheDir: 'node_modules/.
 after(() => server.close());
 const { ModelsDialog } = await server.ssrLoadModule('/src/models-dialog.tsx');
 const { ServiceRow } = await server.ssrLoadModule('/src/service-row.tsx');
-const { connectionPhase, providerNames } = await server.ssrLoadModule('/src/provider-connection.ts');
+const { connectionPhase, serviceName } = await server.ssrLoadModule('/src/provider-connection.ts');
 const { emptyState } = await server.ssrLoadModule('/src/types.ts');
 
 const services = ['claude', 'chatgpt', 'antigravity'];
 const phases = ['working', 'checking', 'unavailable', 'limits', 'extraUsage', 'model', 'auth', 'signedOut', 'missing', 'unsuitable'];
+const names = Object.fromEntries(services.map(id => [id, serviceName(emptyState.settings, id)]));
 /** Every service works, Antigravity answers. */
 function state() {
   const value = structuredClone(emptyState);
@@ -23,15 +24,23 @@ function state() {
   }
   return value;
 }
+/** DeepSeek is connected by a key as well. `card`: what its state is, `connection`: what is known of it. */
+function withKey(card = {}, connection = {}) {
+  const value = state();
+  value.settings.connections = [{ id: 3, code: 'api-3', service: 'deepseek', name: 'Работа', format: 'openaiChat', address: 'https://api.deepseek.com', extra: '', model: 'chat', translationModel: null, ownModels: [], window: null, keyed: true,
+    about: 'DeepSeek, OpenAI Chat Completions, api.deepseek.com', page: true, near: false, ...connection }];
+  value.providers['api-3'] = { ...value.providers.antigravity, selectedModel: 'chat', models: [{ id: 'chat', name: 'DeepSeek Chat' }, { id: 'coder', name: 'DeepSeek Coder' }], ...card };
+  return value;
+}
 function put(id, change) { const value = state(); Object.assign(value.providers[id], change, change.phase === 'auth' ? { authPending: true } : {}); return value; }
 let calls = 0;
 const run = async () => { calls++; return true; };
 const nothing = () => {};
 function dialog(value, extra = {}) {
-  return renderToStaticMarkup(createElement(ModelsDialog, { open: true, focus: null, state: value, connected: true, pending: new Set(), run, error: null, limits: null, onDismissError: nothing, onClose: nothing, onPrograms: nothing, ...extra }));
+  return renderToStaticMarkup(createElement(ModelsDialog, { open: true, focus: null, state: value, connected: true, pending: new Set(), run, error: null, limits: null, onDismissError: nothing, onClose: nothing, onPrograms: nothing, onConnection: nothing, ...extra }));
 }
 function row(id, value, extra = {}) {
-  return renderToStaticMarkup(createElement(ServiceRow, { id, state: value, connected: true, pending: new Set(), run, expanded: true, onExpand: nothing, onPrograms: nothing, ...extra }));
+  return renderToStaticMarkup(createElement(ServiceRow, { id, state: value, connected: true, pending: new Set(), run, expanded: true, onExpand: nothing, onPrograms: nothing, onConnection: nothing, ...extra }));
 }
 const text = html => html.replace(/<option[^]*?<\/option>/g, '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
 /** The button with these words, or null. */
@@ -91,7 +100,7 @@ test('on the right stands the one thing the state asks for', () => {
     const html = row(id, put(id, { phase }), { expanded: false });
     const wanted = id === 'chatgpt' && doing[phase] === 'Войти' ? 'Продолжить с ChatGPT' : doing[phase];
     assert.deepEqual(buttons(html), wanted ? [wanted] : [], `${id}: ${phase}`);
-    assert.equal(Boolean(select(html, `Модель ${providerNames[id]}`)), !wanted, `${id}: ${phase}`);
+    assert.equal(Boolean(select(html, `Модель ${names[id]}`)), !wanted, `${id}: ${phase}`);
     if (wanted) assert.deepEqual(button(html, wanted), { disabled: false }, `${id}: ${phase}`);
   }
 });
@@ -99,7 +108,7 @@ test('on the right stands the one thing the state asks for', () => {
 test('under the name stands the state, and the reason when there is one', () => {
   for (const id of services) for (const phase of phases) for (const expanded of [true, false]) {
     const value = put(id, { phase });
-    const name = providerNames[id]; const { label } = connectionPhase(id, value.providers[id]);
+    const name = names[id]; const { label } = connectionPhase(id, value.providers[id]);
     assert.ok(text(row(id, value, { expanded })).startsWith(`${name} ${label}`), `${id}: ${phase}`);
     assert.doesNotMatch(row(id, value, { expanded }), /class="service-reason"/);
     value.providers[id].status = 'Причина словами';
@@ -227,14 +236,14 @@ test('while a choice is being saved the circles wait, and nothing else does', ()
   const html = dialog(state(), { pending: new Set(['choose_service']) });
   // Not `disabled`: the circle under the keyboard would lose the focus at every choice.
   assert.deepEqual(circles(html).map(circle => [circle.disabled, circle.waits]), Array(4).fill([false, true]));
-  for (const name of services.map(id => `Модель ${providerNames[id]}`)) assert.equal(select(html, name).disabled, false, name);
+  for (const name of services.map(id => `Модель ${names[id]}`)) assert.equal(select(html, name).disabled, false, name);
 });
 
 test('a row is closed for other changes while one of them goes', () => {
   const left = (id, change = {}, pending = []) => {
     const html = row(id, put(id, { phase: 'limits', registered: true, budgetConfirmed: false, ...change }), { pending: new Set(pending) });
     const open = ['Войти другим аккаунтом', 'Выйти'].filter(words => button(html, words)?.disabled === false);
-    if (select(html, `Модель ${providerNames[id]}`)?.disabled === false) open.push('модель');
+    if (select(html, `Модель ${names[id]}`)?.disabled === false) open.push('модель');
     if (!checkbox(html)[0].includes('disabled')) open.push('галочка');
     return open;
   };
@@ -261,6 +270,51 @@ test('a service that waits for the browser offers only to cancel the sign-in', (
   }
   const cancelling = row('claude', put('claude', { phase: 'auth' }), { pending: new Set(['cancel_provider_login:claude']) });
   assert.deepEqual(button(cancelling, 'Отменить'), { disabled: true });
+});
+
+test('a connection by a key has a row after the subscriptions, with the same lists', () => {
+  const value = withKey({}, { translationModel: 'coder' });
+  const html = dialog(value, { focus: 'api-3' });
+  assert.deepEqual(circles(html).map(circle => circle.of), ['nobody', ...services, 'api-3']);
+  assert.deepEqual(opened(html), ['Работа']);
+  assert.equal(select(html, 'Модель Работа').chosen, 'DeepSeek Chat');
+  assert.deepEqual(select(html, 'Модель для перевода'), { disabled: false, options: ['Та же', 'DeepSeek Chat', 'DeepSeek Coder'], chosen: 'DeepSeek Coder', closed: [] });
+  value.settings.provider = 'api-3';
+  assert.deepEqual(circles(dialog(value)).filter(circle => circle.checked).map(circle => circle.of), ['api-3']);
+  assert.deepEqual(opened(dialog(value)), ['Работа']);
+});
+
+test('behind the arrow of a connection stands who answers and what may be done with the key', () => {
+  const html = row('api-3', withKey());
+  assert.match(text(html), /^Работа Работает .*DeepSeek, OpenAI Chat Completions, api\.deepseek\.com/);
+  assert.deepEqual(buttons(html), ['Проверить сейчас', 'Изменить', 'Ключи и расходы', 'Отключить']);
+  assert.deepEqual(buttons(row('api-3', withKey({}, { page: false }))), ['Проверить сейчас', 'Изменить', 'Отключить'], 'своя страница известна не у каждого сервиса');
+  // What belongs to a subscription has no place here.
+  assert.doesNotMatch(html, /Войти|Выйти|Лимит|доплат|подписк/);
+});
+
+test('in place of the models of a connection stands what it lacks', () => {
+  const lacks = { signedOut: 'Заменить ключ', unsuitable: 'Изменить' };
+  for (const phase of ['working', 'checking', 'unavailable', 'model', 'signedOut', 'unsuitable']) {
+    const value = withKey({ phase, status: 'Причина словами' });
+    const html = row('api-3', value, { expanded: false });
+    assert.deepEqual(buttons(html), lacks[phase] ? [lacks[phase]] : [], phase);
+    assert.equal(Boolean(select(html, 'Модель Работа')), !lacks[phase], phase);
+    assert.ok(text(html).startsWith(`Работа ${connectionPhase('api-3', value.providers['api-3']).label} Причина словами`), phase);
+    // A key that was refused may be checked again: the person may have mended it on the page of the service.
+    if (phase !== 'checking') assert.deepEqual(button(row('api-3', value), 'Проверить сейчас'), { disabled: false }, phase);
+  }
+});
+
+test('an answer on its way closes the changes of a connection, a check of it closes only its own', () => {
+  const closed = (value, extra) => { const html = dialog(value, { focus: 'api-3', ...extra }); return ['Проверить сейчас', 'Изменить', 'Ключи и расходы', 'Отключить', 'Подключить по API'].filter(words => button(html, words).disabled); };
+  assert.deepEqual(closed(withKey()), []);
+  for (const going of ['busy', 'summaryBusy']) assert.deepEqual(closed({ ...withKey(), [going]: true }), ['Проверить сейчас', 'Изменить', 'Отключить', 'Подключить по API'], going);
+  assert.deepEqual(closed(withKey({ loading: true })), ['Проверить сейчас', 'Изменить', 'Отключить']);
+  assert.deepEqual(closed(withKey(), { connected: false }), ['Проверить сейчас', 'Изменить', 'Отключить', 'Подключить по API']);
+  assert.deepEqual(closed(withKey(), { pending: new Set(['disconnect_api:api-3']) }), ['Проверить сейчас', 'Изменить', 'Отключить']);
+  assert.deepEqual(closed(withKey(), { pending: new Set(['disconnect_api:api-4', 'refresh_models:claude']) }), []);
+  assert.deepEqual(button(row('api-3', { ...withKey({ phase: 'signedOut' }), busy: true }), 'Заменить ключ'), { disabled: true });
 });
 
 test('no row keeps the words of the old window or guesses the gender of the person', () => {

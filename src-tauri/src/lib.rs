@@ -1,6 +1,7 @@
 mod audio;
 mod core;
 mod providers;
+mod api_connections;
 mod transcription;
 mod rooms;
 mod session;
@@ -29,8 +30,8 @@ mod chats;
 
 use crate::core::*;
 use chats::{ChatInfo, Chats, LinkedChat, Program};
-use connection::{service_title, Check, Link, Links, Phase, Wait};
-use providers::{Catalog, Failure, FailureKind, ProviderEvent, ProviderId, Providers};
+use connection::{Check, Link, Links, Phase, Wait};
+use providers::{api::store::Store, Catalog, Failure, FailureKind, ProviderEvent, ProviderId, Providers};
 use recognition::StartFailure;
 use std::{collections::HashMap, fs, path::{Path, PathBuf}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}, time::{Duration, Instant}};
 use tauri::{Emitter, Manager, State};
@@ -50,8 +51,6 @@ struct Backend {
     chats: Arc<Chats>,
     /// What is known about the connection of each service. Locked after `view`, never before it.
     links: Mutex<Links>,
-    /// Wakes the background checks of a service: the time of the next one may have changed.
-    check_wakes: [tokio::sync::Notify; 3],
     /// The list of models or the window with the services is on the screen.
     services_shown: AtomicBool,
     transcriber: Mutex<Option<Arc<Transcriber>>>,
@@ -59,6 +58,8 @@ struct Backend {
     capture_cancel: Mutex<Option<Arc<AtomicBool>>>,
     answer_cancel: Mutex<Arc<AtomicBool>>,
     login_cancel: Mutex<HashMap<ProviderId, Arc<AtomicBool>>>,
+    /// Stops what the form of a connection by a key has begun.
+    api_try: Mutex<Arc<AtomicBool>>,
     closing: Arc<AtomicBool>,
     close_requested: AtomicBool,
     menu_requests: AtomicU64,
@@ -70,6 +71,8 @@ struct Backend {
     turbo_downloads: model_download::DownloadGate,
     audio_init_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     settings_file: PathBuf,
+    /// Where the connections by a key lie, and the keys.
+    connections: Store,
     settings_lock: Mutex<()>,
     /// The answer goes into its window or out of it: one change at a time.
     answer_moves: tokio::sync::Mutex<()>,
@@ -226,23 +229,19 @@ impl Backend {
     }
     // The caller holds settings_lock from the settings mutation through persistence or rollback.
     fn persist_unlocked(&self) -> Result<(), String> {
-        let bytes = self.view.lock().unwrap().settings.to_file().map_err(|_| "Не удалось подготовить настройки")?;
-        let temp = self.settings_file.with_extension("tmp");
-        fs::write(&temp, bytes).map_err(|_| "Не удалось сохранить настройки")?;
-        fs::rename(temp, &self.settings_file).map_err(|_| "Не удалось заменить файл настроек".to_string())
-    }
-    fn provider_ui(view: &mut AppState, provider: ProviderId) -> &mut ProviderState {
-        match provider { ProviderId::Chatgpt => &mut view.providers.chatgpt, ProviderId::Antigravity => &mut view.providers.antigravity, ProviderId::Claude => &mut view.providers.claude }
+        let settings = self.view.lock().unwrap().settings.clone();
+        write_settings(&self.settings_file, &self.connections, &settings)
     }
     /// An answer keeps the service and the model it began with.
     fn refuse_during_answer(&self, view: &AppState) -> Result<(), String> {
-        if view.busy || self.closes() { Err("Дождись ответа или отмени его".into()) } else { Ok(()) }
+        if view.busy || self.closes() { Err(BUSY.into()) } else { Ok(()) }
     }
     /// The person acts on a connection. Refused during an answer, while another action with the service goes and while the window closes.
     fn begin_action(&self, provider: ProviderId, start: impl FnOnce(&mut ProviderState)) -> Result<(), String> {
         let mut view = self.view.lock().unwrap();
         self.refuse_during_answer(&view)?;
-        let card = Self::provider_ui(&mut view, provider);
+        if !view.settings.has(provider) { return Err(providers::GONE.into()); }
+        let card = view.providers.of_mut(provider);
         if card.loading || card.auth_pending { return Err("Подключение уже обновляется".into()); }
         start(card);
         view.clear_error_for_request();
@@ -258,7 +257,7 @@ impl Backend {
         let result = result.map_err(String::from);
         {
             let mut view = self.view.lock().unwrap();
-            Self::provider_ui(&mut view, provider).loading = false;
+            view.providers.of_mut(provider).loading = false;
             if let Err(error) = &result { view.error = Some(error.clone()); }
         }
         self.show_links(app);
@@ -289,7 +288,7 @@ impl Backend {
     }
     /// The journal line of a choice of `provider`, or of nobody.
     fn journal_choice(&self, provider: Option<ProviderId>) {
-        let details = choice_details(&mut self.view.lock().unwrap(), provider);
+        let details = choice_details(&self.view.lock().unwrap(), provider);
         journal::write(journal::Part::Connection, "выбор", &details);
     }
     /// Another model of `provider` for answers: `put` writes it into the settings, then the client takes it.
@@ -310,7 +309,7 @@ impl Backend {
                 }
                 Err(failure) => {
                     // The refusal is what the person has to read, even if the file could not take the old choice back.
-                    let _ = self.save_choice(app, |view| { keep_choice(&mut view.settings, &before); Ok(()) });
+                    let _ = self.save_choice(app, |view| { undo_choice(&mut view.settings, &before, provider); Ok(()) });
                     Err(failure)
                 }
             },
@@ -318,11 +317,11 @@ impl Backend {
         self.end_provider(app, provider, result)
     }
     fn apply_catalog(&self, provider: ProviderId, catalog: Catalog) {
-        show_catalog(Self::provider_ui(&mut self.view.lock().unwrap(), provider), catalog);
+        show_catalog(self.view.lock().unwrap().providers.of_mut(provider), catalog);
     }
     fn phase(&self, provider: ProviderId) -> Phase {
         let mut view = self.view.lock().unwrap();
-        let card = Self::provider_ui(&mut view, provider);
+        let card = view.providers.of_mut(provider);
         self.links.lock().unwrap().of(provider).phase(provider, card)
     }
     /// Puts the phases and their reasons into the window, tells translation whether its service takes requests now
@@ -336,12 +335,12 @@ impl Backend {
         };
         self.emit(app);
         if may_go { self.turns.wake(); }
-        for wake in &self.check_wakes { wake.notify_one(); }
+        self.turns.wake_checks();
     }
     /// Runs a started check under a turn already taken: catalog, `check_done`, card.
     async fn run_check(&self, app: &tauri::AppHandle, provider: ProviderId, check: Check) -> Result<(), Failure> {
         let started = Instant::now();
-        let result = self.clients().refresh_models(provider, check.cancel.clone()).await.map(drop);
+        let result = self.clients().refresh_models(provider, check.by_hand, check.cancel.clone()).await.map(drop);
         let took = started.elapsed();
         // A check that failed may have changed the client too: a login that is gone takes the models with it.
         if let Ok(catalog) = self.clients().settled_catalog(provider).await { self.apply_catalog(provider, catalog); }
@@ -365,7 +364,7 @@ impl Backend {
     async fn change_program(&self, provider: ProviderId, path: String) -> Result<(), Failure> {
         let _turn = self.hold_service(provider).await;
         self.clients().configure_cli(provider, PathBuf::from(path)).await?;
-        *Self::provider_ui(&mut self.view.lock().unwrap(), provider) = ProviderState::default();
+        *self.view.lock().unwrap().providers.of_mut(provider) = ProviderState::default();
         self.links.lock().unwrap().of(provider).start_over(Some(Instant::now()));
         Ok(())
     }
@@ -392,7 +391,7 @@ impl Backend {
         }
         {
             let mut view = self.view.lock().unwrap();
-            let card = Self::provider_ui(&mut view, provider);
+            let card = view.providers.of_mut(provider);
             card.auth_pending = false;
             let something_to_check = provider != ProviderId::Chatgpt || card.connected;
             let mut links = self.links.lock().unwrap();
@@ -401,7 +400,7 @@ impl Backend {
                 Ok(()) => link.start_over(Some(Instant::now())),
                 Err(failure) => {
                     if something_to_check { link.check_now(Instant::now()); }
-                    if failure.kind != FailureKind::Cancelled { view.error = Some(failure.text); }
+                    if failure.kind != FailureKind::Cancelled { view.error = Some(failure.told()); }
                 }
             }
         }
@@ -705,9 +704,18 @@ fn pause_unless(pause: Duration, stop: impl Fn() -> bool) -> bool {
     }
 }
 
+/// Puts the settings on the disk. The connections go first: the settings may name one of them.
+fn write_settings(file: &Path, connections: &Store, settings: &Settings) -> Result<(), String> {
+    let bytes = settings.to_file().map_err(|_| "Не удалось подготовить настройки")?;
+    connections.save(&settings.connections)?;
+    let temp = file.with_extension("tmp");
+    fs::write(&temp, bytes).map_err(|_| "Не удалось сохранить настройки")?;
+    fs::rename(temp, file).map_err(|_| "Не удалось заменить файл настроек".to_string())
+}
+
 /// The card of a service as its client knows the connection now. A sign-in or a short change that owns the card goes on.
 fn show_catalog(state: &mut ProviderState, catalog: Catalog) {
-    state.models = catalog.models.into_iter().map(|m| UiModel { id: m.id, name: m.name, context_window: m.context_window }).collect();
+    state.models = catalog.models.into_iter().map(UiModel::from).collect();
     state.selected_model = catalog.selected;
     state.connected = catalog.connected;
     state.budget_confirmed = catalog.budget_confirmed;
@@ -722,14 +730,14 @@ fn show_catalog(state: &mut ProviderState, catalog: Catalog) {
 /// The state of a service and the line under it: why it is so, or what the client has to say about the login.
 fn state_of(link: &Link, provider: ProviderId, card: &ProviderState) -> (Phase, String) {
     let phase = link.phase(provider, card);
-    let note = card.note.as_deref().unwrap_or_default();
+    let note = || card.note.clone().unwrap_or_default();
     let line = match phase {
-        Phase::ExtraUsage => providers::paid_use_text(card.overage_seen),
-        Phase::Unavailable | Phase::SignedOut | Phase::Missing | Phase::Unsuitable => link.reason().unwrap_or(note),
-        Phase::Working | Phase::Checking | Phase::Limits | Phase::Model => note,
-        Phase::Auth => "",
+        Phase::ExtraUsage => providers::paid_use_text(card.overage_seen).into(),
+        Phase::Unavailable | Phase::SignedOut | Phase::Missing | Phase::Unsuitable => link.reason().unwrap_or_else(note),
+        Phase::Working | Phase::Checking | Phase::Limits | Phase::Model => note(),
+        Phase::Auth => String::new(),
     };
-    (phase, line.into())
+    (phase, line)
 }
 
 /// Puts the phases and their reasons on the cards and tells translation whether the chosen service takes requests now.
@@ -737,13 +745,13 @@ fn state_of(link: &Link, provider: ProviderId, card: &ProviderState) -> (Phase, 
 fn apply_links(session: &mut RoomSession, view: &mut AppState, links: &mut Links) -> bool {
     let chosen = chosen_service(&view.settings);
     let mut may_go = false;
-    for provider in connection::SERVICES {
-        let own_model = translation_model(&view.settings, provider).is_some();
-        let card = Backend::provider_ui(view, provider);
+    for provider in view.settings.services() {
+        let (card, link) = (view.providers.of_mut(provider), links.of(provider));
         let before = card.phase;
-        (card.phase, card.status) = state_of(links.of(provider), provider, card);
+        (card.phase, card.status) = state_of(link, provider, card);
         if chosen != Some(provider) { continue; }
-        let wait = links.of(provider).wait(provider, card.phase, own_model);
+        let own_model = translation_model(&view.settings, provider).is_some();
+        let wait = link.wait(&view.settings.title_of(provider), provider, card.phase, own_model);
         may_go = wait.is_none() && (session.translator.waits_for_service() || card.phase != before);
         session.translator.service_waits(wait);
     }
@@ -753,50 +761,46 @@ fn apply_links(session: &mut RoomSession, view: &mut AppState, links: &mut Links
     may_go
 }
 
-/// The service as the journal names it.
-fn service_name(provider: ProviderId) -> &'static str {
-    match provider { ProviderId::Chatgpt => "chatgpt", ProviderId::Antigravity => "antigravity", ProviderId::Claude => "claude" }
-}
-
-/// What the journal says about a failure: the code of the service, if it gave one, and our own words.
+/// What the journal says about a failure: the code of the service, if it gave one, and our own words. The words of the service
+/// itself may name an account, so they do not go there.
 fn failure_details(failure: &Failure) -> Vec<(&'static str, String)> {
     let code = failure.code.iter().map(|code| ("код", code.clone()));
     code.chain([("ошибка", failure.text.clone())]).collect()
 }
 
+/// What the journal says about a connection by a key. An address of one's own and the name stay out of it.
+fn connection_details(known: &providers::api::Connection) -> [(&'static str, String); 3] {
+    [("сервис", ProviderId::Api(known.id).code()), ("вид", known.service.clone()), ("формат", known.format.title().into())]
+}
+
 /// How a check, a sign-in, a renewal or a signing out ended, for the journal.
 fn outcome_details(provider: ProviderId, took: Option<Duration>, result: Result<(), &Failure>) -> Vec<(&'static str, String)> {
+    [vec![("сервис", provider.code())], outcome(took, result)].concat()
+}
+fn outcome(took: Option<Duration>, result: Result<(), &Failure>) -> Vec<(&'static str, String)> {
     let failure = result.err();
     let cancelled = failure.is_some_and(|failure| failure.kind == FailureKind::Cancelled);
     let outcome = if cancelled { "отменён" } else if failure.is_some() { "ошибка" } else { "готов" };
-    let mut details = vec![("сервис", service_name(provider).to_string()), ("исход", outcome.to_string())];
+    let mut details = vec![("исход", outcome.to_string())];
     details.extend(took.map(|took| ("длительность", journal::seconds(took))));
     details.extend(failure.filter(|_| !cancelled).map(failure_details).unwrap_or_default());
     details
 }
 
-fn provider_id(name: &str) -> Result<ProviderId, String> {
-    match name { "chatgpt" => Ok(ProviderId::Chatgpt), "antigravity" => Ok(ProviderId::Antigravity), "claude" => Ok(ProviderId::Claude), _ => Err("Неизвестный сервис".into()) }
-}
-
 /// Who answers, sums up, translates and compresses. None: only transcription.
 fn chosen_service(settings: &Settings) -> Option<ProviderId> {
-    if settings.only_transcription { None } else { provider_id(&settings.provider).ok() }
+    settings.last_service().filter(|_| !settings.only_transcription)
 }
 
 /// Says in the rows of the linked chats how much of each goes with the next answer.
 fn show_chat_rooms(view: &mut AppState) {
     let Some(provider) = chosen_service(&view.settings) else { return };
     // Only the list of models tells the window of the chosen one.
-    let card = card_of(view, provider);
+    let card = view.providers.of(provider);
     if !card.models.iter().any(|model| Some(&model.id) == card.selected_model.as_ref()) { return; }
     let share = chats_share(&view.room_prep, view.history_total, budget_of(card, 0));
     let sizes: Vec<usize> = view.linked_chats.iter().map(|chat| chat.bytes).collect();
     for (chat, room) in view.linked_chats.iter_mut().zip(chats::section::rooms(&sizes, share)) { chat.room = Some(room); }
-}
-
-fn card_of(view: &AppState, provider: ProviderId) -> &ProviderState {
-    match provider { ProviderId::Chatgpt => &view.providers.chatgpt, ProviderId::Antigravity => &view.providers.antigravity, ProviderId::Claude => &view.providers.claude }
 }
 
 /// How long a request to the chosen model may be, in bytes.
@@ -811,9 +815,8 @@ struct Budget {
 
 /// The budget of a request with `pictures` to the model chosen on the card.
 fn budget_of(card: &ProviderState, pictures: usize) -> Budget {
-    let chosen = card.selected_model.as_ref();
-    let window = card.models.iter().find(|model| Some(&model.id) == chosen).and_then(|model| model.context_window);
-    let density = card.density.as_ref().filter(|density| Some(&density.model) == chosen).map(|density| density.bytes);
+    let window = card.model().and_then(|model| model.context_window);
+    let density = card.density.as_ref().filter(|density| Some(&density.model) == card.selected_model.as_ref()).map(|density| density.bytes);
     let whole = |pictures| providers::request_budget(window, density, pictures);
     Budget { whole: whole(pictures), chats: providers::input_budget(window).min(whole(0)) }
 }
@@ -825,7 +828,7 @@ fn learn_density(card: &mut ProviderState, model: Option<&str>, bytes: usize, us
     card.density = Some(providers::Density { model: model.into(), bytes: density, refused: false });
 }
 
-/// The service refused a request to `model` as too long, one with `pictures` under a budget of `limit` bytes. Until another
+/// The service refused a request to `model` as too long, one of up to `limit` bytes with `pictures`. Until another
 /// model answers or the app is closed, a token is a byte for this one. When that makes a request no shorter, the window
 /// is smaller than the service told, and a token takes even less. True: a request is now shorter than the refused one,
 /// so it is worth asking again.
@@ -903,9 +906,10 @@ async fn answer_request<F: std::future::Future<Output = Result<String, Failure>>
     Ok(AnswerRequest { chats_gave_way: linked.len() < takes, linked, prompt: newest.prompt, missing: newest.missing, failed })
 }
 
-/// What stands under an answer that went without a part of the conversation or with less of the linked chats than usual.
-/// `gave_up`: the button has failed to compress, now or for an answer before, and does not try again by itself.
-fn left_out(entries: &[core::TranscriptEntry], request: &AnswerRequest, gave_up: bool) -> Option<String> {
+/// What stands under an answer that went without a part of the conversation, with less of the linked chats than usual or
+/// without the screenshots. `gave_up`: the button has failed to compress, now or for an answer before, and does not try again
+/// by itself. `pictures`: what is said about the screenshots.
+fn left_out(entries: &[core::TranscriptEntry], request: &AnswerRequest, gave_up: bool, pictures: Option<&str>) -> Option<String> {
     let mut words = Vec::new();
     if let Some(missing) = request.missing {
         words.push(context::missing_note(entries, missing, &chrono::Local));
@@ -913,6 +917,7 @@ fn left_out(entries: &[core::TranscriptEntry], request: &AnswerRequest, gave_up:
         if gave_up { words.push("Сжать его не вышло. Чтобы попробовать ещё раз, нажми \"Подвести итог\".".into()); }
     }
     if request.chats_gave_way { words.push("Из привязанных чатов вошло меньше обычного: не хватило места.".into()); }
+    words.extend(pictures.map(str::to_owned));
     (!words.is_empty()).then(|| words.join(" "))
 }
 
@@ -922,33 +927,54 @@ fn service_to_ask(settings: &Settings, summary: bool) -> Result<ProviderId, Stri
     chosen_service(settings).ok_or_else(|| format!("Сейчас выбрана только расшифровка. Для {purpose} выбери модель"))
 }
 
-/// Whose turn it is to talk to a service. The gate is who talks to it now: an answer, a change of connection,
-/// a check in the background or translation. The lane is the background compression of Claude or ChatGPT, one per
-/// service, which goes beside the gate. A gate is always taken before a lane, and only background compression
+/// How requests go to one service. The gate is who talks to it now: an answer, a change of connection, a check in the
+/// background or translation. The lane is its background compression, which goes beside the gate.
+#[derive(Clone, Default)]
+struct Way {
+    gate: Arc<tokio::sync::Mutex<()>>,
+    lane: Arc<tokio::sync::Mutex<()>>,
+    /// Wakes its checks in the background: the time of the next one may have changed.
+    check: Arc<tokio::sync::Notify>,
+    /// It takes one request at a time, so its compression goes through the gate too: Antigravity, GigaChat, a model at home.
+    alone: bool,
+}
+
+/// Whose turn it is to talk to a service. A gate is always taken before a lane, and only background compression
 /// takes a lane without a gate, so the waits never close in a circle.
 #[derive(Clone)]
 struct Turns {
     session: Arc<Mutex<RoomSession>>,
-    gates: [Arc<tokio::sync::Mutex<()>>; 3],
-    lanes: [Arc<tokio::sync::Mutex<()>>; 3],
+    /// The services there are. Locked for a moment, and nothing else under it.
+    ways: Arc<Mutex<HashMap<ProviderId, Way>>>,
     /// Wakes the loop of translation.
     translate: Arc<tokio::sync::Notify>,
     /// Wakes the loop of background compression.
     compact: Arc<tokio::sync::Notify>,
 }
 
-fn service_slot(provider: ProviderId) -> usize {
-    match provider { ProviderId::Chatgpt => 0, ProviderId::Antigravity => 1, ProviderId::Claude => 2 }
-}
-
 impl Turns {
     fn new(session: Arc<Mutex<RoomSession>>) -> Self {
-        Self { session, gates: std::array::from_fn(|_| Arc::new(tokio::sync::Mutex::new(()))),
-            lanes: std::array::from_fn(|_| Arc::new(tokio::sync::Mutex::new(()))),
-            translate: Arc::new(tokio::sync::Notify::new()), compact: Arc::new(tokio::sync::Notify::new()) }
+        let turns = Self { session, ways: Default::default(),
+            translate: Arc::new(tokio::sync::Notify::new()), compact: Arc::new(tokio::sync::Notify::new()) };
+        for provider in ProviderId::SUBSCRIPTIONS { turns.add(provider, provider == ProviderId::Antigravity); }
+        turns
     }
-    fn gate(&self, provider: ProviderId) -> Arc<tokio::sync::Mutex<()>> { self.gates[service_slot(provider)].clone() }
-    fn lane(&self, provider: ProviderId) -> Arc<tokio::sync::Mutex<()>> { self.lanes[service_slot(provider)].clone() }
+    /// `provider` is there from now on. `alone`: it takes one request at a time. Added again, it keeps its turns: requests may
+    /// be on their way.
+    fn add(&self, provider: ProviderId, alone: bool) { self.ways.lock().unwrap().entry(provider).or_default().alone = alone; }
+    /// The person has removed it. Its checks in the background end.
+    fn remove(&self, provider: ProviderId) {
+        let way = self.ways.lock().unwrap().remove(&provider);
+        if let Some(way) = way { way.check.notify_one(); }
+    }
+    fn knows(&self, provider: ProviderId) -> bool { self.ways.lock().unwrap().contains_key(&provider) }
+    /// What still comes for a service that is gone gets a way of its own, and holds nobody.
+    fn way(&self, provider: ProviderId) -> Way { self.ways.lock().unwrap().get(&provider).cloned().unwrap_or_default() }
+    fn alone(&self, provider: ProviderId) -> bool { self.way(provider).alone }
+    fn check_wake(&self, provider: ProviderId) -> Arc<tokio::sync::Notify> { self.way(provider).check }
+    fn wake_checks(&self) {
+        for way in self.ways.lock().unwrap().values() { way.check.notify_one(); }
+    }
     /// Wakes both loops: translation and background compression.
     fn wake(&self) {
         self.translate.notify_one();
@@ -965,20 +991,22 @@ impl Turns {
         }
         // Made before the waits: a wait that is dropped still lifts the pauses.
         let mut hold = Hold { turns: self.clone(), provider, compaction: true, gate: None, lane: None };
-        hold.gate = Some(self.gate(provider).lock_owned().await);
-        hold.lane = Some(self.lane(provider).lock_owned().await);
+        let way = self.way(provider);
+        hold.gate = Some(way.gate.lock_owned().await);
+        hold.lane = Some(way.lane.lock_owned().await);
         hold
     }
     /// An answer or a summary: pauses translation for `provider` and waits for the gate. A background compression
-    /// of Claude or ChatGPT goes on beside it; on Antigravity, which takes one request at a time, it is cancelled.
+    /// goes on beside it; in a service that takes one request at a time it is cancelled.
     async fn hold_for_answer(&self, provider: ProviderId) -> Hold {
+        let way = self.way(provider);
         {
             let mut session = self.session.lock().unwrap();
             session.translator.pause(provider);
-            if provider == ProviderId::Antigravity { session.compactor.cancel(provider); }
+            if way.alone { session.compactor.cancel(provider); }
         }
         let mut hold = Hold { turns: self.clone(), provider, compaction: false, gate: None, lane: None };
-        hold.gate = Some(self.gate(provider).lock_owned().await);
+        hold.gate = Some(way.gate.lock_owned().await);
         hold
     }
     /// Nobody asks `provider` any more: its translation and its background compression stop at once, and nothing is
@@ -990,55 +1018,58 @@ impl Turns {
     }
     /// The service for one translation request, unless an answer or a change of connection holds it.
     fn try_translation(&self, provider: ProviderId) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        self.gate(provider).try_lock_owned().ok()
+        self.way(provider).gate.try_lock_owned().ok()
     }
-    /// Translation of `provider` has nothing to send now and gives the service back. On Antigravity background
-    /// compression waits while translation has work, so it may go now. Without this wake it would wait for the next
+    /// Translation of `provider` has nothing to send now and gives the service back. Where one request goes at a time,
+    /// background compression waits while translation has work, so it may go now. Without this wake it would wait for the next
     /// phrase, which makes translation wait again, and in a translated room it would never go.
     fn translation_idle(&self, provider: ProviderId, gate: tokio::sync::OwnedMutexGuard<()>) {
         drop(gate);
-        if provider == ProviderId::Antigravity { self.compact.notify_one(); }
+        if self.alone(provider) { self.compact.notify_one(); }
     }
-    /// The service for a background compression: the free lane of Claude or ChatGPT, the free gate of Antigravity.
+    /// The service for a background compression: its free lane, or its free gate if it takes one request at a time.
     fn try_compaction(&self, provider: ProviderId) -> Option<Lane> {
-        let way = if provider == ProviderId::Antigravity { self.gate(provider) } else { self.lane(provider) };
-        Some(Lane { turns: self.clone(), guard: Some(way.try_lock_owned().ok()?), wake: true })
+        let way = self.way(provider);
+        let turn = if way.alone { way.gate } else { way.lane };
+        Some(Lane { turns: self.clone(), guard: Some(turn.try_lock_owned().ok()?), wake: true })
     }
     /// The service for a check in the background: only when no request uses it. Nothing is cancelled for it.
     fn try_check(&self, provider: ProviderId) -> Option<Quiet> {
-        let gate = self.gate(provider).try_lock_owned().ok()?;
-        let lane = self.lane(provider).try_lock_owned().ok()?;
+        let way = self.way(provider);
+        let gate = way.gate.try_lock_owned().ok()?;
+        let lane = way.lane.try_lock_owned().ok()?;
         Some(Quiet { turns: self.clone(), gate: Some(gate), lane: Some(lane) })
     }
     /// The next background compression of `provider` and the lane it goes on. None: the lane is taken or there is no job.
     /// `chosen` is asked under the lock of the session, for the same reason as in `next_translation`.
     fn background_job(&self, provider: ProviderId, budget: usize, chosen: impl FnOnce() -> bool) -> Option<(Lane, compaction::Job)> {
-        let lane = self.try_compaction(provider)?;
+        let (alone, lane) = (self.alone(provider), self.try_compaction(provider)?);
         let job = {
             let mut session = self.session.lock().unwrap();
-            if chosen() { session.next_compaction(provider, budget) } else { None }
+            if chosen() { session.next_compaction(provider, alone, budget) } else { None }
         };
         let Some(job) = job else {
             lane.idle();
-            // On Antigravity the try held the service translation takes too: a phrase that came meanwhile found it
-            // taken, and its translation waits for a wake. Only a translation that can send now is woken: waking one
-            // that cannot would bring both loops back to each other without end.
-            let ready = provider == ProviderId::Antigravity && self.session.lock().unwrap().translator.ready(provider);
+            // Where one request goes at a time, the try held the service translation takes too: a phrase that came
+            // meanwhile found it taken, and its translation waits for a wake. Only a translation that can send now is
+            // woken: waking one that cannot would bring both loops back to each other without end.
+            let ready = alone && self.session.lock().unwrap().translator.ready(provider);
             if ready { self.translate.notify_one(); }
             return None;
         };
         Some((lane, job))
     }
-    /// «Получить ответ» compresses the history itself: no background compression begins meanwhile, and on Claude
-    /// and ChatGPT it waits for the one on its way. On Antigravity nothing is waited for: the answer holds the gate,
-    /// and `hold_for_answer` cancelled the background compression. `stop` ends the wait: the answer was cancelled.
+    /// The answer button compresses the history itself: no background compression begins meanwhile, and it waits for the
+    /// one on its way. Where one request goes at a time nothing is waited for: the answer holds the gate, and
+    /// `hold_for_answer` cancelled the background compression. `stop` ends the wait: the answer was cancelled.
     async fn await_compaction(&self, provider: ProviderId, stop: impl Fn() -> bool) -> Result<ButtonCompaction, Failure> {
         self.session.lock().unwrap().compactor.set_button(true);
         // Made before the wait: a wait that stops or is dropped still lifts the flag.
         let mut button = ButtonCompaction { turns: self.clone(), lane: None };
-        if provider == ProviderId::Antigravity { return Ok(button); }
+        let way = self.way(provider);
+        if way.alone { return Ok(button); }
         tokio::select! {
-            lane = self.lane(provider).lock_owned() => {
+            lane = way.lane.lock_owned() => {
                 button.lane = Some(lane);
                 Ok(button)
             }
@@ -1140,40 +1171,39 @@ fn check_nap(due: Option<Instant>, allowed: bool, now: Instant) -> Duration {
     due.filter(|_| allowed).map_or(CHECK_NAP, |due| due.saturating_duration_since(now).min(CHECK_NAP))
 }
 
-/// Checks each service in the background when its link says so: at the start, after a pause, when the services are shown.
+/// Checks a service in the background when its link says so: at the start, after a pause, when the services are shown.
 /// A check goes only while nobody uses the service and gives way to everyone. Its failure shows only on the card.
-fn spawn_checks(this: Arc<Backend>, app: tauri::AppHandle) {
-    for provider in connection::SERVICES {
-        let (this, app) = (this.clone(), app.clone());
-        tauri::async_runtime::spawn(async move {
-            while !this.closing.load(Ordering::Acquire) {
-                if provider == ProviderId::Chatgpt && renewal_due(&this.view.lock().unwrap(), this.clients().chatgpt_renewal_in()) {
-                    this.links.lock().unwrap().of(provider).login_ends(Instant::now());
-                }
-                let allowed = checks_allowed(&this.view.lock().unwrap().settings, this.services_shown.load(Ordering::Acquire));
-                let nap = check_nap(this.links.lock().unwrap().of(provider).due(), allowed, Instant::now());
-                if !nap.is_zero() {
-                    let _ = tokio::time::timeout(nap, this.check_wakes[service_slot(provider)].notified()).await;
-                    continue;
-                }
-                let Some(turn) = this.turns.try_check(provider) else {
-                    tokio::time::sleep(CHECK_RETRY).await;
-                    continue;
-                };
-                let check = {
-                    let mut links = this.links.lock().unwrap();
-                    let link = links.of(provider);
-                    // It may have been called off since: the person signed out or another check was made.
-                    link.due().is_some_and(|due| due <= Instant::now()).then(|| link.check_started(false))
-                };
-                if let Some(check) = check { let _ = this.run_check(&app, provider, check).await; }
-                drop(turn);
+/// The checks end with the app or when the person removes the service.
+fn spawn_checks(this: Arc<Backend>, app: tauri::AppHandle, provider: ProviderId) {
+    let wake = this.turns.check_wake(provider);
+    tauri::async_runtime::spawn(async move {
+        while !this.closing.load(Ordering::Acquire) && this.turns.knows(provider) {
+            if provider == ProviderId::Chatgpt && renewal_due(&this.view.lock().unwrap(), this.clients().chatgpt_renewal_in()) {
+                this.links.lock().unwrap().of(provider).login_ends(Instant::now());
             }
-        });
-    }
+            let allowed = checks_allowed(&this.view.lock().unwrap().settings, this.services_shown.load(Ordering::Acquire));
+            let nap = check_nap(this.links.lock().unwrap().of(provider).due(), allowed, Instant::now());
+            if !nap.is_zero() {
+                let _ = tokio::time::timeout(nap, wake.notified()).await;
+                continue;
+            }
+            let Some(turn) = this.turns.try_check(provider) else {
+                tokio::time::sleep(CHECK_RETRY).await;
+                continue;
+            };
+            let check = {
+                let mut links = this.links.lock().unwrap();
+                let link = links.of(provider);
+                // It may have been called off since: the person signed out or another check was made.
+                link.due().is_some_and(|due| due <= Instant::now()).then(|| link.check_started(false))
+            };
+            if let Some(check) = check { let _ = this.run_check(&app, provider, check).await; }
+            drop(turn);
+        }
+    });
 }
 
-/// A background compression owns the lane of Claude or ChatGPT, or the gate of Antigravity, while this lives.
+/// A background compression owns the lane of its service while this lives, or the gate of one that takes a request at a time.
 /// Going, it wakes both loops; given back with `idle`, it wakes nobody.
 struct Lane { turns: Turns, guard: Option<tokio::sync::OwnedMutexGuard<()>>, wake: bool }
 
@@ -1208,15 +1238,18 @@ fn answer_model(settings: &Settings, provider: ProviderId) -> Option<String> {
         ProviderId::Chatgpt => settings.chatgpt_model.clone(),
         ProviderId::Antigravity => settings.antigravity_model.clone(),
         ProviderId::Claude => settings.claude_model.clone(),
+        ProviderId::Api(_) => settings.connection(provider)?.model.clone(),
     }
 }
 
-fn answer_model_slot(settings: &mut Settings, provider: ProviderId) -> &mut Option<String> {
-    match provider {
+/// None: the connection is gone.
+fn answer_model_slot(settings: &mut Settings, provider: ProviderId) -> Option<&mut Option<String>> {
+    Some(match provider {
         ProviderId::Chatgpt => &mut settings.chatgpt_model,
         ProviderId::Antigravity => &mut settings.antigravity_model,
         ProviderId::Claude => &mut settings.claude_model,
-    }
+        ProviderId::Api(_) => &mut settings.connection_mut(provider)?.model,
+    })
 }
 
 /// The model that translates for `provider`. None: its model for answers.
@@ -1225,18 +1258,22 @@ fn translation_model(settings: &Settings, provider: ProviderId) -> Option<String
         ProviderId::Chatgpt => settings.chatgpt_translation_model.clone(),
         ProviderId::Antigravity => settings.antigravity_translation_model.clone(),
         ProviderId::Claude => settings.claude_translation_model.clone(),
+        ProviderId::Api(_) => settings.connection(provider)?.translation_model.clone(),
     }
 }
 
-fn translation_model_slot(settings: &mut Settings, provider: ProviderId) -> &mut Option<String> {
-    match provider {
+/// None: the connection is gone.
+fn translation_model_slot(settings: &mut Settings, provider: ProviderId) -> Option<&mut Option<String>> {
+    Some(match provider {
         ProviderId::Chatgpt => &mut settings.chatgpt_translation_model,
         ProviderId::Antigravity => &mut settings.antigravity_translation_model,
         ProviderId::Claude => &mut settings.claude_translation_model,
-    }
+        ProviderId::Api(_) => &mut settings.connection_mut(provider)?.translation_model,
+    })
 }
 
-/// Who answers and the six models, for answers and for translation, have commands of their own: they always come from `current`.
+/// Who answers, the six models, for answers and for translation, and the connections with theirs have commands of their own:
+/// they always come from `current`.
 fn keep_choice(new: &mut Settings, current: &Settings) {
     new.provider = current.provider.clone();
     new.only_transcription = current.only_transcription;
@@ -1246,6 +1283,16 @@ fn keep_choice(new: &mut Settings, current: &Settings) {
     new.chatgpt_translation_model = current.chatgpt_translation_model.clone();
     new.antigravity_translation_model = current.antigravity_translation_model.clone();
     new.claude_translation_model = current.claude_translation_model.clone();
+    new.connections = current.connections.clone();
+}
+
+/// The client of `provider` has refused a model that is saved already: the choice becomes what it was `before`. Connections
+/// may have come and gone since, so of them only the model goes back.
+fn undo_choice(now: &mut Settings, before: &Settings, provider: ProviderId) {
+    let connections = std::mem::take(&mut now.connections);
+    keep_choice(now, before);
+    now.connections = connections;
+    if let Some(slot) = answer_model_slot(now, provider) { *slot = answer_model(before, provider); }
 }
 
 /// What changes past the settings form: the look of the windows, the two keys and the window with the answer.
@@ -1267,7 +1314,7 @@ fn hears_other_programs(view: &AppState) -> bool {
 /// Changes the choice and saves it. `change` refuses before it changes anything. A choice that is not saved goes back,
 /// the other settings stay. Returns the settings as they were.
 fn change_choice(lock: &Mutex<()>, view: &Mutex<AppState>, change: impl FnOnce(&mut AppState) -> Result<(), String>,
-    persist: impl FnOnce() -> Result<(), String>) -> Result<Settings, String> {
+    persist: impl Fn() -> Result<(), String>) -> Result<Settings, String> {
     let _write = lock.lock().unwrap();
     let before = {
         let mut view = view.lock().unwrap();
@@ -1277,22 +1324,36 @@ fn change_choice(lock: &Mutex<()>, view: &Mutex<AppState>, change: impl FnOnce(&
     };
     if let Err(error) = persist() {
         keep_choice(&mut view.lock().unwrap().settings, &before);
+        // Of the two files the first may have taken the new choice.
+        let _ = persist();
         return Err(error);
     }
     Ok(before)
 }
 
+const BUSY: &str = "Дождись ответа или отмени его";
 const NO_SUCH_MODEL: &str = "Модель отсутствует в каталоге. Обнови список моделей.";
 
-fn listed(view: &mut AppState, provider: ProviderId, model: &str) -> bool {
-    Backend::provider_ui(view, provider).models.iter().any(|listed| listed.id == model)
+fn listed(view: &AppState, provider: ProviderId, model: &str) -> bool {
+    view.providers.of(provider).models.iter().any(|listed| listed.id == model)
 }
 
 /// `model` becomes the model of `provider` for answers: one from its list or the one saved earlier.
 fn put_model(view: &mut AppState, provider: ProviderId, model: &str) -> Result<(), String> {
     if answer_model(&view.settings, provider).as_deref() == Some(model) { return Ok(()); }
-    if !listed(view, provider, model) { return Err(NO_SUCH_MODEL.into()); }
-    *answer_model_slot(&mut view.settings, provider) = Some(model.into());
+    let known = listed(view, provider, model);
+    let slot = answer_model_slot(&mut view.settings, provider).ok_or(providers::GONE)?;
+    if !known { return Err(NO_SUCH_MODEL.into()); }
+    *slot = Some(model.into());
+    Ok(())
+}
+
+/// The model of `provider` for translation. None: the one that answers.
+fn put_translation_model(view: &mut AppState, provider: ProviderId, model: Option<String>) -> Result<(), String> {
+    let known = model.as_ref().is_none_or(|model| listed(view, provider, model));
+    let slot = translation_model_slot(&mut view.settings, provider).ok_or(providers::GONE)?;
+    if !known { return Err(NO_SUCH_MODEL.into()); }
+    *slot = model;
     Ok(())
 }
 
@@ -1300,8 +1361,9 @@ fn put_model(view: &mut AppState, provider: ProviderId, model: &str) -> Result<(
 /// Like `put_model`, refuses before it changes anything.
 fn put_service(view: &mut AppState, provider: Option<ProviderId>, model: Option<&str>) -> Result<(), String> {
     if let Some(provider) = provider {
+        if !view.settings.has(provider) { return Err(providers::GONE.into()); }
         if let Some(model) = model { put_model(view, provider, model)?; }
-        view.settings.provider = service_name(provider).into();
+        view.settings.provider = provider.code();
     }
     view.settings.only_transcription = provider.is_none();
     Ok(())
@@ -1310,7 +1372,7 @@ fn put_service(view: &mut AppState, provider: Option<ProviderId>, model: Option<
 /// A sign-in is done: if nobody was chosen, its service answers from now on, and the settings as they were come back.
 /// None: a service answers already, also when it was chosen at this very moment.
 fn choose_after_login(lock: &Mutex<()>, view: &Mutex<AppState>, provider: ProviderId,
-    persist: impl FnOnce() -> Result<(), String>) -> Result<Option<Settings>, String> {
+    persist: impl Fn() -> Result<(), String>) -> Result<Option<Settings>, String> {
     let mut chosen = false;
     let before = change_choice(lock, view, |view| {
         chosen = chosen_service(&view.settings).is_some();
@@ -1330,10 +1392,15 @@ fn lift_stops(session: &mut RoomSession, before: &Settings, now: &Settings) {
 }
 
 /// What the journal says about a choice: the service and its model for answers, saved or picked by its client.
-fn choice_details(view: &mut AppState, provider: Option<ProviderId>) -> Vec<(&'static str, String)> {
+fn choice_details(view: &AppState, provider: Option<ProviderId>) -> Vec<(&'static str, String)> {
     let Some(provider) = provider else { return vec![("сервис", "никто".into())] };
-    let model = answer_model(&view.settings, provider).or_else(|| Backend::provider_ui(view, provider).selected_model.clone());
-    vec![("сервис", service_name(provider).into()), ("модель", model.unwrap_or_else(|| "нет".into()))]
+    let model = answer_model(&view.settings, provider).or_else(|| view.providers.of(provider).selected_model.clone());
+    vec![("сервис", provider.code()), ("модель", model_name(model.as_deref()))]
+}
+
+/// A model as the journal names it. A program at home may call it by its file, and the folders may have the name of the person.
+fn model_name(model: Option<&str>) -> String {
+    model.and_then(|model| model.rsplit(['/', '\\']).next()).unwrap_or("нет").into()
 }
 
 /// The next translation request for `provider`. None also when another choice was made since the loop looked:
@@ -1364,7 +1431,7 @@ fn spawn_translation(this: Arc<Backend>, app: tauri::AppHandle) {
                 };
                 this.emit(&app);
                 let Some(batch) = batch else { this.turns.translation_idle(provider, gate); break };
-                let service = ("сервис", service_name(batch.provider).to_string());
+                let service = ("сервис", batch.provider.code());
                 journal::write(journal::Part::Translation, "начат", &[service.clone()]);
                 let started = Instant::now();
                 let reply = this.clients().translate(batch.provider, model.as_deref(), translation::INSTRUCTIONS, &batch.prompt, batch.cancel.clone()).await;
@@ -1397,7 +1464,7 @@ fn spawn_translation(this: Arc<Backend>, app: tauri::AppHandle) {
 /// an answer, and `Compactor` knows about listening.
 fn compaction_service(view: &AppState) -> Option<(ProviderId, Budget)> {
     let provider = chosen_service(&view.settings)?;
-    let card = card_of(view, provider);
+    let card = view.providers.of(provider);
     // A short change of connection would cancel it at once.
     if card.phase != Phase::Working || card.loading { return None; }
     card.selected_model.as_ref()?;
@@ -1405,8 +1472,8 @@ fn compaction_service(view: &AppState) -> Option<(ProviderId, Budget)> {
 }
 
 /// Compresses the beginning of a long conversation in the background while listening runs, so «Получить ответ»
-/// finds a request that already fits: one job at a time, beside answers and translation on Claude and ChatGPT,
-/// only while the service is free on Antigravity.
+/// finds a request that already fits: one job at a time, beside answers and translation, or only while the service is free
+/// if it takes one request at a time.
 fn spawn_compaction(this: Arc<Backend>, app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
@@ -1420,7 +1487,7 @@ fn spawn_compaction(this: Arc<Backend>, app: tauri::AppHandle) {
                 // Only a job that began changes the footer.
                 this.sync_room(&this.session.lock().unwrap());
                 this.emit(&app);
-                let service = ("сервис", service_name(job.provider).to_string());
+                let service = ("сервис", job.provider.code());
                 journal::write(journal::Part::Compression, "начато", &[service.clone()]);
                 let started = Instant::now();
                 let result = run_compaction(&this, &app, &job, budget.whole).await;
@@ -1448,7 +1515,7 @@ fn spawn_compaction(this: Arc<Backend>, app: tauri::AppHandle) {
 fn part_details(provider: ProviderId, chunk: &context::SummaryChunk, took: Duration, result: &Result<String, Failure>) -> Vec<(&'static str, String)> {
     let last = (chunk.to_entry + usize::from(chunk.to_byte > 0)).saturating_sub(1);
     let mut details = vec![
-        ("сервис", service_name(provider).to_string()), ("часть", chunk.id.to_string()), ("реплики", format!("{}-{last}", chunk.from_entry)),
+        ("сервис", provider.code()), ("часть", chunk.id.to_string()), ("реплики", format!("{}-{last}", chunk.from_entry)),
         ("запрос", format!("{}Б", chunk.prompt.len())), ("пересказ", result.as_ref().map_or("нет".into(), |text| format!("{}Б", text.len()))),
         ("предел", format!("{}Б", chunk.limit)), ("длительность", journal::seconds(took)),
     ];
@@ -1468,7 +1535,7 @@ async fn run_compaction(this: &Arc<Backend>, app: &tauri::AppHandle, job: &compa
                 journal::write(journal::Part::Compression, "часть", &part_details(provider, &chunk, started.elapsed(), &result));
                 if result.as_ref().is_err_and(Failure::is_too_long) {
                     let mut view = this.view.lock().unwrap();
-                    let card = Backend::provider_ui(&mut view, provider);
+                    let card = view.providers.of_mut(provider);
                     let model = card.selected_model.clone();
                     shorten_requests(card, model.as_deref(), 0, limit);
                 }
@@ -1612,15 +1679,13 @@ fn translate_missed(room_id: String, app: tauri::AppHandle, backend: State<'_, A
 /// The model that translates in `provider`. `model_id: None` means «Та же»: the one that answers.
 #[tauri::command]
 fn select_translation_model(provider: ProviderId, model_id: Option<String>, app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
-    let model = model_id.clone().unwrap_or_else(|| "как для ответов".into());
+    let model = model_id.as_deref().map_or("как для ответов".into(), |model| model_name(Some(model)));
     let before = backend.save_choice(&app, |view| {
         if backend.closes() { return Err("Окно закрывается".into()); }
-        if model_id.as_ref().is_some_and(|id| !listed(view, provider, id)) { return Err(NO_SUCH_MODEL.into()); }
-        *translation_model_slot(&mut view.settings, provider) = model_id;
-        Ok(())
+        put_translation_model(view, provider, model_id)
     })?;
     backend.take_choice(&before);
-    journal::write(journal::Part::Connection, "выбор", &[("сервис", service_name(provider).to_string()), ("модель_перевода", model)]);
+    journal::write(journal::Part::Connection, "выбор", &[("сервис", provider.code()), ("модель_перевода", model)]);
     // With a model of its own translation does not wait for the model for answers.
     backend.show_links(&app);
     backend.turns.wake();
@@ -2049,12 +2114,12 @@ fn summarize_room(app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Re
     begin_generation(app, backend.inner().clone(), true, true)
 }
 
-/// Why an answer cannot go in this phase, or None. `reason` is the line of the card.
-fn not_ready(provider: ProviderId, phase: Phase, reason: &str) -> Option<Failure> {
-    let name = service_title(provider);
+/// Why an answer cannot go in this phase, or None. `name`: what the person calls the service. `reason` is the line of the card.
+fn not_ready(name: &str, provider: ProviderId, phase: Phase, reason: &str) -> Option<Failure> {
     Some(Failure::refused(match phase {
         Phase::Working => return None,
         Phase::Checking | Phase::Unavailable => return Some(Failure::unavailable(format!("{name} не отвечает. Попробуй ещё раз"))),
+        Phase::SignedOut if matches!(provider, ProviderId::Api(_)) => format!("{name} не принимает ключ. Открой \"Модели\""),
         Phase::SignedOut => format!("Нужен вход в {name}"),
         Phase::Limits if provider == ProviderId::Chatgpt => "Осталось проверить лимит. Открой «Модели»".into(),
         Phase::Limits => "Осталось проверить доплату. Открой «Модели»".into(),
@@ -2080,16 +2145,17 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
         if view.busy || this.closes() { return Err("Дождись окончания запроса".into()); }
         if view.active_room_id.is_none() || view.history_total == 0 { return Err("Сначала сохрани реплику или включи расшифровку".into()); }
         if summary && view.listening { return Err("Останови расшифровку, чтобы подвести итог".into()); }
-        let card = Backend::provider_ui(&mut view, provider);
+        let name = view.settings.title_of(provider);
+        let card = view.providers.of(provider);
         if card.loading { return Err("Подключение обновляется. Попробуй ещё раз".into()); }
         let (phase, reason) = state_of(this.links.lock().unwrap().of(provider), provider, card);
         // A silent or unchecked service does not refuse the button: the answer goes after a check.
-        if let (false, Some(refusal)) = (phase.can_answer(), not_ready(provider, phase, &reason)) { return Err(refusal.text); }
+        if let (false, Some(refusal)) = (phase.can_answer(), not_ready(&name, provider, phase, &reason)) { return Err(refusal.text); }
         let model = card.selected_model.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         *this.answer_cancel.lock().unwrap() = cancel.clone();
         view.busy = true; view.summary_busy = summary; view.clear_error_for_request();
-        view.context_status = if phase == Phase::Working { gathering.into() } else { format!("Проверяю {}…", service_title(provider)) };
+        view.context_status = if phase == Phase::Working { gathering.into() } else { format!("Проверяю {name}…") };
         if !summary { view.answer = AnswerState { model: model.clone(), streaming: true, ..Default::default() }; }
         (provider, cancel, model)
     };
@@ -2107,7 +2173,7 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
         let mut asked = false;
         let result: Result<(), Failure> = async {
             // The answer owns the service: a translation request on its way is cancelled and goes again after it.
-            // A background compression of Claude or ChatGPT goes on beside the answer.
+            // A background compression goes on beside the answer, unless the service takes one request at a time.
             let (hold, phase) = turn_for_answer(&this.turns, &this.links, provider, || this.phase(provider), || async {
                 let check = this.links.lock().unwrap().of(provider).check_started(false);
                 let _ = this.run_check(&app, provider, check).await;
@@ -2117,8 +2183,8 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
             // Only a check tells the models of a service and their windows.
             {
                 let mut view = this.view.lock().unwrap();
-                let card = Backend::provider_ui(&mut view, provider);
-                if let Some(refusal) = not_ready(provider, phase, &card.status) { return Err(refusal); }
+                let card = view.providers.of(provider);
+                if let Some(refusal) = not_ready(&view.settings.title_of(provider), provider, phase, &card.status) { return Err(refusal); }
                 chosen_model = card.selected_model.clone();
                 view.context_status = gathering.into();
                 if !summary { view.answer.model = chosen_model.clone(); }
@@ -2135,8 +2201,8 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
             let (room, store) = { let session = this.session.lock().unwrap();
                 (session.room.clone().ok_or_else(|| Failure::refused("Комната не открыта"))?, session.store.clone()) };
             // An answer shows the model the screenshots it has not seen; a summary works with the text.
-            let (images, note, seen) = if summary { (Vec::new(), String::new(), false) } else { screenshots_for(&store, &room, provider) };
-            let note = task_note(summary, detailed, &note);
+            let pictures = this.view.lock().unwrap().providers.of(provider).model().and_then(|model| model.pictures);
+            let mut shots = if summary { Screenshots::default() } else { screenshots_for(&store, &room, provider, pictures) };
             // The linked chats go on beside the room: an answer takes what was said there up to now. A summary is about the room alone.
             if !summary && !room.linked_chats.is_empty() {
                 let reading = Instant::now();
@@ -2146,10 +2212,12 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
                 check_generation(&this, &cancel)?;
                 chats_sent = Some((0, reading.elapsed()));
             }
-            let (through, picture_total) = (room.entries.len(), images.len());
+            let through = room.entries.len();
             let (answer, unseen) = loop {
+                let mut sent = None;
                 let attempt: Result<_, Failure> = async {
-                    let budget = budget_of(card_of(&this.view.lock().unwrap(), provider), picture_total);
+                    let note = task_note(summary, detailed, &shots.note);
+                    let budget = budget_of(this.view.lock().unwrap().providers.of(provider), shots.images.len());
                     limit = budget.whole;
                     // The budget counts the whole note.
                     let budget = Budget { whole: budget.whole.saturating_sub(note.len() + 1), ..budget };
@@ -2162,9 +2230,9 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
                         if let Some(failure) = &request.failed {
                             // The next answers do not wait for it again, even if this one never comes.
                             this.session.lock().unwrap().compactor.button_failed();
-                            journal::write(journal::Part::Compression, "не удалось", &[vec![("сервис", service_name(provider).into())], failure_details(failure)].concat());
+                            journal::write(journal::Part::Compression, "не удалось", &[vec![("сервис", provider.code())], failure_details(failure)].concat());
                         }
-                        let unseen = left_out(&room.entries, &request, this.session.lock().unwrap().compactor.button_gave_up());
+                        let unseen = left_out(&room.entries, &request, this.session.lock().unwrap().compactor.button_gave_up(), shots.left_out);
                         missing = request.missing.map_or(0, |(first, last)| last + 1 - first);
                         if let Some((bytes, _)) = &mut chats_sent { *bytes = request.linked.len(); }
                         // The person reads the answer as it comes, so what it goes without stands under it from the start.
@@ -2177,22 +2245,23 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
                     // Explicit room history is authoritative; CLI hidden history must not leak between tasks.
                     this.clients().reset_context(provider).await?;
                     check_generation(&this, &cancel)?;
-                    (request_bytes, picture_count) = (prompt.len(), picture_total);
-                    let answer = this.clients().answer(provider, &prompt, &images, on_delta.clone(), cancel.clone(), detailed).await?;
+                    (request_bytes, picture_count) = (prompt.len(), shots.images.len());
+                    sent = Some(request_bytes);
+                    let answer = this.clients().answer(provider, &prompt, &shots.images, on_delta.clone(), cancel.clone(), detailed).await?;
                     Ok((answer, unseen))
                 }.await;
-                match attempt {
-                    // The service counts more tokens than the app, or its model takes less than it told: once more, shorter.
-                    // It may be a part of the compression, so the journal names the budget and not the size.
-                    Err(failure) if failure.is_too_long() && shorten_requests(Backend::provider_ui(&mut this.view.lock().unwrap(), provider), chosen_model.as_deref(), picture_total, limit) =>
-                        journal::write(journal::Part::Answer, "запрос слишком длинный", &[("сервис", service_name(provider).into()), ("предел", format!("{limit}Б"))]),
-                    attempt => break attempt?,
-                }
+                let failure = match attempt { Ok(answered) => break answered, Err(failure) => failure };
+                let less = go_with_less(this.view.lock().unwrap().providers.of_mut(provider), chosen_model.as_deref(), &failure, &mut shots, limit, sent);
+                let Some(why) = less else { return Err(failure) };
+                // What came of this attempt is no beginning of the next one. A summary leaves the answer on the screen alone.
+                if !summary { let mut view = this.view.lock().unwrap(); view.answer.text.clear(); view.answer.first_token_ms = None; }
+                // It may be a part of the compression, so the journal names the budget and not the size.
+                journal::write(journal::Part::Answer, why, &[("сервис", provider.code()), ("предел", format!("{limit}Б"))]);
             };
             letters = answer.text.chars().count();
             tokens = providers::input_tokens(&answer.usage);
             // Pictures take tokens that are not of the text.
-            if images.is_empty() { learn_density(Backend::provider_ui(&mut this.view.lock().unwrap(), provider), chosen_model.as_deref(), request_bytes, &answer.usage); }
+            if shots.images.is_empty() { learn_density(this.view.lock().unwrap().providers.of_mut(provider), chosen_model.as_deref(), request_bytes, &answer.usage); }
             check_generation(&this, &cancel)?;
             let mut session = this.session.lock().unwrap();
             check_generation(&this, &cancel)?;
@@ -2200,7 +2269,7 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
                 session.set_summary(answer.text, through)
             } else {
                 // Screenshots taken while the answer was written come after `through` and wait for the next one.
-                if seen { session.screenshots_shown(through); }
+                if shots.seen { session.screenshots_shown(through); }
                 let first_ms = this.view.lock().unwrap().answer.first_token_ms;
                 session.add_answer(AnswerState { text: answer.text, model: Some(answer.model), streaming: false,
                     first_token_ms: first_ms, total_ms: Some(started.elapsed().as_secs_f64() * 1000.0), left_out: unseen })
@@ -2217,7 +2286,7 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
         let cancelled = result.as_ref().is_err_and(|failure| failure.kind == FailureKind::Cancelled);
         {
             let first = if summary { None } else { this.view.lock().unwrap().answer.first_token_ms };
-            let mut details = vec![("сервис", service_name(provider).to_string()), ("модель", chosen_model.unwrap_or_else(|| "нет".into()))];
+            let mut details = vec![("сервис", provider.code()), ("модель", model_name(chosen_model.as_deref()))];
             if !summary { details.push(("режим", if detailed { "подробный" } else { "быстрый" }.to_string())); }
             details.extend([
                 ("запрос", format!("{request_bytes}Б")), ("предел", format!("{limit}Б")), ("токенов", if tokens > 0 { tokens.to_string() } else { "нет".into() }),
@@ -2239,7 +2308,7 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
         view.context_status = if cancelled { "Запрос отменён" }
             else if result.is_err() { "Запрос не завершён" } else { "История сохранена" }.into();
         if let Err(failure) = result {
-            if !cancelled { view.error = Some(failure.text); }
+            if !cancelled { view.error = Some(failure.told()); }
         }
         if let Some(previous) = previous { view.answer = previous; }
         drop(view); this.show_links(&app);
@@ -2251,16 +2320,36 @@ fn check_generation(this: &Backend, cancel: &AtomicBool) -> Result<(), Failure> 
     if cancel.load(Ordering::Acquire) || this.closing.load(Ordering::Acquire) { Err(Failure::cancelled()) } else { Ok(()) }
 }
 
-/// The unseen screenshots of `room` for an answer from `provider`: the pictures in base64, what the task says
-/// about them, and whether the answer counts them as seen. A service without pictures sees none of them,
-/// so they wait for one that does. A picture that cannot be read stays behind, so one lost file does not block every answer.
-fn screenshots_for(store: &rooms::RoomStore, room: &rooms::Room, provider: ProviderId) -> (Vec<String>, String, bool) {
+const NO_PICTURES: &str = "Снимки экрана модель не увидела: она их не принимает.";
+const LARGE_PICTURES: &str = "Снимки экрана модель не увидела: для сервиса они слишком большие.";
+
+/// The screenshots of an answer.
+#[derive(Default)]
+struct Screenshots {
+    /// The pictures in base64.
+    images: Vec<String>,
+    /// What the task says about them.
+    note: String,
+    /// The answer counts them as seen.
+    seen: bool,
+    /// What stands under the answer when they did not go with it.
+    left_out: Option<&'static str>,
+}
+impl Screenshots {
+    /// None goes with the answer, so they wait for another one.
+    fn kept_back(left_out: Option<&'static str>) -> Self {
+        Self { note: screenshot::NOT_ACCEPTED.into(), left_out, ..Self::default() }
+    }
+}
+
+/// The unseen screenshots of `room` for an answer from `provider`. A model without pictures sees none of them, so they wait
+/// for one that does. `pictures`: what is known about the model. A picture that cannot be read stays behind, so one lost file
+/// does not block every answer.
+fn screenshots_for(store: &rooms::RoomStore, room: &rooms::Room, provider: ProviderId, pictures: Option<bool>) -> Screenshots {
     use base64::Engine;
     let unseen = room.unseen_screenshots();
-    if !providers::accepts_images(provider) {
-        let places: Vec<usize> = unseen.iter().map(|(index, _)| *index).collect();
-        return (Vec::new(), screenshot::note(&places, 0, false), false);
-    }
+    if unseen.is_empty() { return Screenshots::default(); }
+    if !providers::accepts_images(provider, pictures) { return Screenshots::kept_back(pictures.map(|_| NO_PICTURES)); }
     let (mut images, mut places) = (Vec::new(), Vec::new());
     for (index, name) in screenshot::chosen(&unseen) {
         if let Ok(bytes) = store.read_screenshot(&room.id, name) {
@@ -2268,8 +2357,22 @@ fn screenshots_for(store: &rooms::RoomStore, room: &rooms::Room, provider: Provi
             places.push(*index);
         }
     }
-    let note = screenshot::note(&places, unseen.len() - places.len(), true);
-    (images, note, true)
+    let note = screenshot::note(&places, unseen.len() - places.len());
+    Screenshots { images, note, seen: true, left_out: None }
+}
+
+/// The service has turned down a request for an answer from `model` under a budget of `limit` bytes. Why the next try goes
+/// with less, in the words of the journal. None: it would be the same request. `sent`: how long the refused one was,
+/// or None when it was a part of the compression, which takes up to the whole budget.
+fn go_with_less(card: &mut ProviderState, model: Option<&str>, failure: &Failure, shots: &mut Screenshots, limit: usize, sent: Option<usize>) -> Option<&'static str> {
+    if failure.pictures && !shots.images.is_empty() {
+        *shots = Screenshots::kept_back(Some(if providers::api::is_about_size(failure) { LARGE_PICTURES } else { NO_PICTURES }));
+        return Some("снимки не приняты");
+    }
+    // The service counts more tokens than the app, or its model takes less than it told. A shorter budget helps only when it
+    // cuts this very request: what still fits goes the same, and is refused again while the person waits.
+    let refused = sent.map_or(limit, |sent| sent.min(limit));
+    (failure.is_too_long() && shorten_requests(card, model, shots.images.len(), refused)).then_some("запрос слишком длинный")
 }
 
 /// The memory of `room` as it is saved now: the background compression moves it on while a request is made.
@@ -2643,7 +2746,12 @@ fn open_journal_folder(app: tauri::AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 fn connect_provider(provider: ProviderId, app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
-    if provider == ProviderId::Chatgpt { return connect_chatgpt(None, app, backend); }
+    match provider {
+        ProviderId::Chatgpt => return connect_chatgpt(None, app, backend),
+        // The window opens a form for the key.
+        ProviderId::Api(_) => return Err("Сюда входят по ключу. Открой \"Модели\"".into()),
+        ProviderId::Claude | ProviderId::Antigravity => {}
+    }
     let this = backend.inner().clone();
     let cancel = this.begin_login(provider)?; this.show_links(&app);
     tauri::async_runtime::spawn(async move {
@@ -2675,6 +2783,7 @@ fn open_provider_usage(provider: ProviderId, app: tauri::AppHandle) -> Result<()
         ProviderId::Chatgpt => "https://chatgpt.com/settings/usage",
         ProviderId::Claude => "https://claude.ai/settings/usage",
         ProviderId::Antigravity => return Err("Лимиты Antigravity доступны в официальном клиенте".into()),
+        ProviderId::Api(_) => return Err("Расходы показывает сам сервис".into()),
     };
     app.opener().open_url(url, None::<&str>).map_err(|_| "Не удалось открыть настройки подписки".into())
 }
@@ -2705,10 +2814,10 @@ async fn refresh_models(provider: ProviderId, app: tauri::AppHandle, backend: St
 fn show_services(shown: bool, app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) {
     backend.services_shown.store(shown, Ordering::Release);
     if shown {
-        let mut view = backend.view.lock().unwrap();
+        let view = backend.view.lock().unwrap();
         let mut links = backend.links.lock().unwrap();
-        for provider in connection::SERVICES {
-            links.of(provider).window_opened(provider, Backend::provider_ui(&mut view, provider), Instant::now());
+        for provider in view.settings.services() {
+            links.of(provider).window_opened(provider, view.providers.of(provider), Instant::now());
         }
     }
     backend.show_links(&app);
@@ -2740,7 +2849,6 @@ async fn select_model(provider: ProviderId, model_id: String, app: tauri::AppHan
 
 #[tauri::command]
 async fn update_settings(mut settings: Settings, app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
-    settings.validate()?;
     let old = {
         let mut view = backend.view.lock().unwrap();
         let capture_change = view.settings.mic_enabled != settings.mic_enabled || view.settings.system_enabled != settings.system_enabled
@@ -2753,6 +2861,7 @@ async fn update_settings(mut settings: Settings, app: tauri::AppHandle, backend:
         }
         // Who answers and the models are owned by their own commands, never by an older settings dialog snapshot.
         keep_choice(&mut settings, &view.settings);
+        settings.validate()?;
         view.busy = true;
         view.settings.clone()
     };
@@ -3008,7 +3117,8 @@ pub fn run() {
             set_answer_out, set_lone_keys, show_models,
             set_room_language, set_room_translation, set_room_prep, list_chats, link_chat, unlink_chat, continue_translation, translate_missed, select_translation_model,
             open_journal_folder, retry_recognition, install_recognition, cancel_recognition_install,
-            turbo_action, open_nvidia_license])
+            turbo_action, open_nvidia_license, api_connections::api_services, api_connections::look_up_api, api_connections::connect_api,
+            api_connections::cancel_api_check, api_connections::disconnect_api, api_connections::open_api_page])
         .setup(|app| {
             let workspace = workspace_path();
             let config_dir = app.path().app_config_dir()?;
@@ -3023,7 +3133,9 @@ pub fn run() {
             let registration_dir = config_dir.join("chatgpt");
             let saved_settings = fs::read(&settings_file).ok();
             let by_hand = saved_settings.as_deref().is_some_and(core::recognition_by_hand);
-            let mut settings = Settings::at_start(saved_settings.as_deref(), &workspace, registration_dir.join("registration.json").is_file());
+            let connections = Store::new(&config_dir);
+            let (known, trouble) = connections.load();
+            let mut settings = Settings::at_start(saved_settings.as_deref(), &workspace, registration_dir.join("registration.json").is_file(), known);
             let resource_dir = app.path().resource_dir()?;
             #[cfg(windows)]
             let bundled_agy = resource_dir.join("vendor/agy.exe");
@@ -3053,23 +3165,34 @@ pub fn run() {
             for (provider, model) in [(ProviderId::Chatgpt, &settings.chatgpt_model), (ProviderId::Antigravity, &settings.antigravity_model), (ProviderId::Claude, &settings.claude_model)] {
                 clients.remember_model(provider, model.clone());
             }
+            for known in &settings.connections { clients.put_api(known.clone(), connections.key(known)); }
             let room_store = rooms::RoomStore::open(config_dir.join("rooms"))?;
             // Only here: a second copy of the app has stopped above, so it never spends the key of this login.
             clients.open_login();
             let mut initial_view = AppState::new(settings);
-            if let Ok(catalog) = clients.catalog_snapshot(ProviderId::Chatgpt) { show_catalog(&mut initial_view.providers.chatgpt, catalog); }
-            match room_store.list_available() { Ok((rooms, recoveries)) => { initial_view.rooms = rooms; initial_view.room_recoveries = recoveries; }, Err(error) => initial_view.error = Some(error) }
-            match room_store.trash_list() { Ok(rooms) => initial_view.trash_rooms = rooms, Err(error) => initial_view.error = Some(error) }
+            // The clients know these from the disk: ChatGPT its login, a connection its key and its models.
+            for provider in initial_view.settings.services().into_iter().filter(|provider| matches!(provider, ProviderId::Chatgpt | ProviderId::Api(_))) {
+                if let Ok(catalog) = clients.catalog_snapshot(provider) { show_catalog(initial_view.providers.of_mut(provider), catalog); }
+            }
+            let mut troubles = Vec::from_iter(trouble);
+            match room_store.list_available() { Ok((rooms, recoveries)) => { initial_view.rooms = rooms; initial_view.room_recoveries = recoveries; }, Err(error) => troubles.push(error) }
+            match room_store.trash_list() { Ok(rooms) => initial_view.trash_rooms = rooms, Err(error) => troubles.push(error) }
+            if !troubles.is_empty() { initial_view.error = Some(troubles.join("\n")); }
             let session = Arc::new(Mutex::new(RoomSession::new(room_store)));
+            let turns = Turns::new(session.clone());
+            for known in &initial_view.settings.connections {
+                turns.add(ProviderId::Api(known.id), known.alone());
+                journal::write(journal::Part::Connection, "подключение", &connection_details(known));
+            }
             let backend = Arc::new(Backend {
-                view: Mutex::new(initial_view), emit_lock: Mutex::new(()), session: session.clone(), turns: Turns::new(session),
-                providers: clients, chats: Arc::new(Chats::new(chats::Homes::of_user())), links: Mutex::default(), check_wakes: Default::default(), services_shown: AtomicBool::new(false), transcriber: Mutex::new(None), capture_stop: Mutex::new(None),
+                view: Mutex::new(initial_view), emit_lock: Mutex::new(()), session, turns,
+                providers: clients, chats: Arc::new(Chats::new(chats::Homes::of_user())), links: Mutex::default(), services_shown: AtomicBool::new(false), transcriber: Mutex::new(None), capture_stop: Mutex::new(None),
                 capture_cancel: Mutex::new(None), answer_cancel: Mutex::new(Arc::new(AtomicBool::new(false))),
-                login_cancel: Mutex::new(HashMap::new()),
+                login_cancel: Mutex::new(HashMap::new()), api_try: Mutex::default(),
                 closing: Arc::new(AtomicBool::new(false)), close_requested: AtomicBool::new(false), menu_requests: AtomicU64::new(0), audio_generation: AtomicU64::new(0),
                 starts: recognition::StartGate::default(), downloads: model_download::DownloadGate::default(), turbo,
                 turbo_downloads: model_download::DownloadGate::default(), audio_init_threads: Mutex::new(Vec::new()),
-                settings_file, settings_lock: Mutex::new(()), answer_moves: tokio::sync::Mutex::new(()), answer_place_waits: AtomicBool::new(false),
+                settings_file, connections, settings_lock: Mutex::new(()), answer_moves: tokio::sync::Mutex::new(()), answer_place_waits: AtomicBool::new(false),
                 #[cfg(windows)]
                 lone_keys: Mutex::default(),
                 places, by_hand, screenshot_busy: AtomicBool::new(false),
@@ -3128,14 +3251,17 @@ pub fn run() {
                     ProviderEvent::AuthUrl { .. } => {}
                 }));
             }
-            let (chosen, signed_in) = { let view = backend.view.lock().unwrap(); (chosen_service(&view.settings), view.providers.chatgpt.connected) };
-            // Nobody answers: the services wait until the person looks at them.
-            for provider in connection::SERVICES.into_iter().filter(|_| chosen.is_some()) {
-                // Without a login there is nothing to check in ChatGPT.
-                if provider != ProviderId::Chatgpt || signed_in { backend.links.lock().unwrap().of(provider).check_now(Instant::now()); }
+            {
+                let view = backend.view.lock().unwrap();
+                let mut links = backend.links.lock().unwrap();
+                // Nobody answers: the services wait until the person looks at them.
+                for provider in view.settings.services().into_iter().filter(|_| chosen_service(&view.settings).is_some()) {
+                    links.of(provider).window_opened(provider, view.providers.of(provider), Instant::now());
+                }
             }
             backend.show_links(app.handle());
-            spawn_checks(backend.clone(), app.handle().clone());
+            let services = backend.view.lock().unwrap().settings.services();
+            for provider in services { spawn_checks(backend.clone(), app.handle().clone(), provider); }
             Ok(())
         })
         .build(tauri::generate_context!())
@@ -3169,10 +3295,13 @@ mod close_tests {
         assert_eq!(line(Err(&Failure::signed_out("Вход истёк").with_code("401"))), "сервис=claude исход=ошибка длительность=1.24с код=401 ошибка=Вход истёк");
         assert_eq!(line(Err(&Failure::unavailable("Нет связи"))), "сервис=claude исход=ошибка длительность=1.24с ошибка=Нет связи");
         assert_eq!(line(Err(&Failure::cancelled())), "сервис=claude исход=отменён длительность=1.24с");
+        // The words of the service may name an account.
+        let told = Failure { said: Some("Organization org-123 is over its limit".into()), ..Failure::refused("Кончились деньги на счёте") };
+        assert_eq!(line(Err(&told)), "сервис=claude исход=ошибка длительность=1.24с ошибка=Кончились деньги на счёте");
     }
     fn ready() -> ProviderState {
         ProviderState { connected: true, budget_confirmed: true, selected_model: Some("example".into()),
-            models: vec![UiModel { id: "example".into(), name: "Example".into(), context_window: None }], ..Default::default() }
+            models: vec![UiModel { id: "example".into(), name: "Example".into(), ..Default::default() }], ..Default::default() }
     }
     #[test]
     fn a_refused_background_request_shows_on_the_card_unless_a_login_owns_it() {
@@ -3197,7 +3326,7 @@ mod close_tests {
         let mut card = ready();
         show_catalog(&mut card, Catalog { note: Some(note.into()), connected: true, budget_confirmed: true, selected: Some("example".into()),
             registered: true, app_name: Some("While We Talk".into()),
-            models: vec![providers::ModelOption { id: "example".into(), name: "Example".into(), context_window: None }], ..Default::default() });
+            models: vec![providers::ModelOption { id: "example".into(), name: "Example".into(), context_window: None, pictures: None }], ..Default::default() });
         assert_eq!(state_of(&link, ProviderId::Chatgpt, &card), (Phase::Working, note.into()));
         assert_eq!((card.registered, card.app_name.as_deref()), (true, Some("While We Talk")), "имя приложения для настроек ChatGPT");
         let check = link.check_started(false);
@@ -3233,8 +3362,16 @@ mod close_tests {
     /// ChatGPT answers. Claude lists sonnet and opus, and nothing of it is saved yet.
     fn choosing() -> AppState {
         let mut view = AppState::new(Settings::defaults(Path::new("C:/test")));
-        let models = ["sonnet", "opus"].map(|id| UiModel { id: id.into(), name: id.into(), context_window: None });
+        let models = ["sonnet", "opus"].map(|id| UiModel { id: id.into(), name: id.into(), ..Default::default() });
         view.providers.claude = ProviderState { selected_model: Some("sonnet".into()), models: models.into(), ..ready() };
+        view
+    }
+    /// DeepSeek is connected by a key and answers. It lists two models.
+    pub(super) fn connected() -> AppState {
+        let connection = providers::api::Connection { id: 3, service: "deepseek".into(), name: "DeepSeek".into(), model: Some("chat".into()), ..Default::default() }.settled();
+        let mut view = AppState::new(Settings { connections: vec![connection], provider: "api-3".into(), ..Settings::defaults(Path::new("C:/test")) });
+        let models = ["chat", "coder"].map(|id| UiModel { id: id.into(), name: id.into(), ..Default::default() });
+        *view.providers.of_mut(ProviderId::Api(3)) = ProviderState { selected_model: Some("chat".into()), models: models.into(), ..ready() };
         view
     }
     /// The last service, whether nobody answers, the saved model of Claude.
@@ -3296,9 +3433,90 @@ mod close_tests {
         assert_eq!(choice(&view.lock().unwrap()), ("claude", false, None));
     }
     #[test]
+    fn a_connection_is_chosen_with_its_models_like_a_subscription() {
+        let (ours, mut view) = (ProviderId::Api(3), connected());
+        assert_eq!(chosen_service(&view.settings), Some(ours));
+        put_service(&mut view, Some(ours), Some("coder")).unwrap();
+        put_translation_model(&mut view, ours, Some("chat".into())).unwrap();
+        assert_eq!([answer_model(&view.settings, ours), translation_model(&view.settings, ours)], [Some("coder".into()), Some("chat".into())]);
+        let kept = &view.settings.connections[0];
+        assert_eq!((kept.model.as_deref(), kept.translation_model.as_deref()), (Some("coder"), Some("chat")), "обе модели лежат в подключении");
+        for refused in [put_model(&mut view, ours, "gone"), put_translation_model(&mut view, ours, Some("gone".into()))] {
+            assert_eq!(refused, Err(NO_SUCH_MODEL.into()));
+        }
+        let line = choice_details(&view, Some(ours)).iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join(" ");
+        assert_eq!(line, "сервис=api-3 модель=coder");
+        // The form of the settings knows nothing of connections, so they come from what is now.
+        let mut form = Settings::defaults(Path::new("C:/test"));
+        keep_choice(&mut form, &view.settings);
+        assert_eq!((form.provider.as_str(), &form.connections), ("api-3", &view.settings.connections));
+        assert!(form.validate().is_ok());
+        // One that is gone is neither chosen nor changed.
+        view.settings.connections.clear();
+        assert_eq!(chosen_service(&view.settings), None);
+        for refused in [put_service(&mut view, Some(ours), None), put_model(&mut view, ours, "chat"), put_translation_model(&mut view, ours, None)] {
+            assert_eq!(refused, Err(providers::GONE.into()));
+        }
+    }
+    #[test]
+    fn the_journal_gets_a_model_without_the_folders_on_the_way_to_it() {
+        let mut view = connected();
+        // The programs at home name a model by its file, and the folder may have the name of the person.
+        for (model, named) in [("C:\\Users\\Ivan\\models\\qwen.gguf", "qwen.gguf"), ("/home/ivan/qwen.gguf", "qwen.gguf"), ("@cf/meta/llama", "llama"), ("chat", "chat")] {
+            view.settings.connections[0].model = Some(model.into());
+            assert_eq!(choice_details(&view, Some(ProviderId::Api(3)))[1], ("модель", named.to_string()));
+        }
+        assert_eq!(model_name(None), "нет");
+    }
+    #[test]
+    fn a_model_that_the_client_refuses_goes_back_and_takes_no_connection_with_it() {
+        let (ours, before) = (ProviderId::Api(3), connected());
+        let mut view = connected();
+        put_service(&mut view, Some(ours), Some("coder")).unwrap();
+        // Another service was connected while the client thought.
+        view.settings.connections.push(providers::api::Connection { id: 4, ..Default::default() });
+        undo_choice(&mut view.settings, &before.settings, ours);
+        assert_eq!(answer_model(&view.settings, ours).as_deref(), Some("chat"));
+        assert_eq!(view.settings.connections.iter().map(|known| known.id).collect::<Vec<_>>(), [3, 4]);
+        // A model of a subscription leaves the connections alone.
+        put_model(&mut view, ours, "coder").unwrap();
+        view.settings.claude_model = Some("opus".into());
+        undo_choice(&mut view.settings, &before.settings, ProviderId::Claude);
+        assert_eq!([answer_model(&view.settings, ours).as_deref(), view.settings.claude_model.as_deref()], [Some("coder"), None]);
+    }
+    #[test]
+    fn a_model_of_a_connection_that_is_not_saved_goes_back_on_the_disk_too() {
+        let (lock, view, written) = (Mutex::new(()), Mutex::new(connected()), Mutex::new(Vec::new()));
+        // The connections are written before the settings, and it is the settings that fail.
+        let saved = change_choice(&lock, &view, |view| put_model(view, ProviderId::Api(3), "coder"), || {
+            written.lock().unwrap().push(answer_model(&view.lock().unwrap().settings, ProviderId::Api(3)).unwrap());
+            Err("Не удалось сохранить настройки".into())
+        });
+        assert_eq!(saved.unwrap_err(), "Не удалось сохранить настройки");
+        assert_eq!(written.into_inner().unwrap(), ["coder", "chat"]);
+        assert_eq!(answer_model(&view.lock().unwrap().settings, ProviderId::Api(3)).as_deref(), Some("chat"));
+    }
+    #[test]
+    fn the_connections_are_written_before_the_settings_that_name_them() {
+        let folder = std::env::temp_dir().join(format!("wwt-settings-{:032x}", rand::random::<u128>()));
+        fs::create_dir_all(&folder).unwrap();
+        let (file, store, settings) = (folder.join("settings.json"), Store::new(&folder), connected().settings);
+        write_settings(&file, &store, &settings).unwrap();
+        let again = Settings::at_start(Some(&fs::read(&file).unwrap()), Path::new("C:/test"), true, Store::new(&folder).load().0);
+        assert_eq!((again.provider.as_str(), again.only_transcription, again.connections), ("api-3", false, settings.connections.clone()));
+        // A list that cannot be written leaves the settings as they were.
+        fs::remove_file(folder.join("connections.json")).unwrap();
+        fs::create_dir(folder.join("connections.json")).unwrap();
+        let mut changed = Settings { whisper_hint: "Омск".into(), ..settings };
+        changed.connections[0].model = Some("coder".into());
+        assert!(write_settings(&file, &store, &changed).is_err());
+        assert!(!fs::read_to_string(&file).unwrap().contains("Омск"));
+        fs::remove_dir_all(&folder).unwrap();
+    }
+    #[test]
     fn the_journal_names_the_choice() {
-        let mut view = choosing();
-        let mut line = |provider| choice_details(&mut view, provider).iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join(" ");
+        let view = choosing();
+        let line = |provider| choice_details(&view, provider).iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join(" ");
         assert_eq!(line(Some(ProviderId::Claude)), "сервис=claude модель=sonnet");
         assert_eq!(line(Some(ProviderId::Chatgpt)), "сервис=chatgpt модель=нет");
         assert_eq!(line(None), "сервис=никто");
@@ -3320,7 +3538,7 @@ mod close_tests {
         let mut view = AppState::new(Settings::defaults(Path::new("C:/test")));
         view.settings.provider = "claude".into();
         view.providers.claude = ProviderState { phase: Phase::Working, selected_model: Some("sonnet".into()),
-            models: vec![UiModel { id: "sonnet".into(), name: "Sonnet".into(), context_window: Some(200_000) }], ..Default::default() };
+            models: vec![UiModel { id: "sonnet".into(), name: "Sonnet".into(), context_window: Some(200_000), ..Default::default() }], ..Default::default() };
         let budget = Budget { whole: 320_000, chats: 160_000 };
         assert_eq!(compaction_service(&view), Some((ProviderId::Claude, budget)));
         view.busy = true;
@@ -3334,13 +3552,13 @@ mod close_tests {
         }
         view.settings.provider = "antigravity".into();
         view.providers.antigravity = ProviderState { phase: Phase::Working, selected_model: Some("agy".into()),
-            models: vec![UiModel { id: "agy".into(), name: "Agy".into(), context_window: None }], ..Default::default() };
+            models: vec![UiModel { id: "agy".into(), name: "Agy".into(), ..Default::default() }], ..Default::default() };
         assert_eq!(compaction_service(&view), Some((ProviderId::Antigravity, Budget { whole: 52_428, chats: 52_428 })));
     }
     #[test]
     fn the_tokens_told_for_one_model_do_not_count_for_another() {
         let mut card = ProviderState { selected_model: Some("sonnet".into()),
-            models: ["sonnet", "opus"].map(|id| UiModel { id: id.into(), name: id.into(), context_window: Some(200_000) }).into(), ..Default::default() };
+            models: ["sonnet", "opus"].map(|id| UiModel { id: id.into(), name: id.into(), context_window: Some(200_000), ..Default::default() }).into(), ..Default::default() };
         let told = |tokens: usize| serde_json::json!({ "input_tokens": tokens });
         assert_eq!(budget_of(&card, 0), Budget { whole: 320_000, chats: 160_000 });
         learn_density(&mut card, Some("sonnet"), 60_000, &told(15_000));
@@ -3354,13 +3572,13 @@ mod close_tests {
         assert_eq!(budget_of(&card, 0).whole, 320_000);
         // The catalog of a check leaves it on the card.
         card.selected_model = Some("sonnet".into());
-        let models = vec![providers::ModelOption { id: "sonnet".into(), name: "Sonnet".into(), context_window: Some(200_000) }];
+        let models = vec![providers::ModelOption { id: "sonnet".into(), name: "Sonnet".into(), context_window: Some(200_000), pictures: None }];
         show_catalog(&mut card, Catalog { connected: true, selected: Some("sonnet".into()), models, ..Default::default() });
         assert_eq!(budget_of(&card, 0).whole, 480_000);
     }
     fn told_window(context_window: Option<usize>) -> ProviderState {
         ProviderState { selected_model: Some("sonnet".into()),
-            models: vec![UiModel { id: "sonnet".into(), name: "Sonnet".into(), context_window }], ..Default::default() }
+            models: vec![UiModel { id: "sonnet".into(), name: "Sonnet".into(), context_window, ..Default::default() }], ..Default::default() }
     }
     #[test]
     fn a_request_refused_as_too_long_makes_the_next_ones_shorter_for_good() {
@@ -3376,6 +3594,21 @@ mod close_tests {
         learn_density(&mut card, Some("opus"), 60_000, &serde_json::json!({ "input_tokens": 15_000 }));
         assert_eq!(budget_of(&card, 0).whole, 320_000);
         assert!(!shorten_requests(&mut card, None, 0, 320_000));
+    }
+    /// Many services behind a key say nothing about the memory of a model, and it may be a small one.
+    #[test]
+    fn a_window_that_nobody_told_is_found_step_by_step() {
+        let mut card = told_window(None);
+        for (limit, next) in [(52_428, 26_214), (26_214, 13_107)] {
+            assert_eq!(budget_of(&card, 0).whole, limit);
+            assert!(shorten_requests(&mut card, Some("sonnet"), 0, limit));
+            assert_eq!(budget_of(&card, 0).whole, next);
+        }
+        assert!(!shorten_requests(&mut card, Some("sonnet"), 0, 13_107));
+        // What the service counted never makes a request longer than the careful one.
+        let mut card = told_window(None);
+        learn_density(&mut card, Some("sonnet"), 60_000, &serde_json::json!({ "input_tokens": 15_000 }));
+        assert_eq!(budget_of(&card, 0).whole, 52_428);
     }
     #[test]
     fn a_window_smaller_than_the_service_told_is_found_step_by_step() {
@@ -3397,15 +3630,29 @@ mod close_tests {
         let limit = budget_of(&card, 2).whole;
         assert!((154_001..160_000).contains(&limit) && shorten_requests(&mut card, Some("sonnet"), 2, limit), "{limit}");
         assert_eq!(budget_of(&card, 2), Budget { whole: 154_000, chats: 160_000 });
-        // A model that has not told its window gets the least at once. Once it tells, a byte is a token.
-        let mut card = told_window(None);
-        assert!(!shorten_requests(&mut card, Some("sonnet"), 0, 52_428));
-        card.models[0].context_window = Some(200_000);
-        assert_eq!(budget_of(&card, 0).whole, 160_000);
+    }
+    /// The person waits for each refusal, and the same words meet the same one.
+    #[test]
+    fn a_refused_request_does_not_go_again_unless_it_gets_shorter() {
+        let go = |card: &mut ProviderState, limit, sent| go_with_less(card, Some("sonnet"), &Failure::too_long(), &mut Screenshots::default(), limit, sent);
+        let mut card = told_window(Some(200_000));
+        assert_eq!(budget_of(&card, 0).whole, 320_000);
+        // A byte for a token would give 160 000: this request fits there as it is.
+        assert!(go(&mut card, 320_000, Some(112_727)).is_some());
+        assert_eq!(budget_of(&card, 0).whole, 80_000);
+        // No budget cuts this one, so it is about something else, and the next requests stay as long as they were.
+        assert_eq!(go(&mut card, 80_000, Some(2_774)), None);
+        assert_eq!(budget_of(&card, 0).whole, 80_000);
+        // A part of the compression was refused, and the answer has not gone yet: a part takes up to the whole budget.
+        assert!(go(&mut card, 80_000, None).is_some());
+        assert_eq!(budget_of(&card, 0).whole, 40_000);
+        // A request that came out longer than its budget is not asked again for ever.
+        assert_eq!(go(&mut card, 40_000, Some(41_000)), None);
     }
     #[test]
     fn the_answer_button_says_what_is_missing() {
         use ProviderId::*;
+        let not_ready = |provider, phase, reason: &str| not_ready(&connected().settings.title_of(provider), provider, phase, reason);
         assert_eq!(not_ready(Claude, Phase::Working, ""), None);
         for phase in [Phase::Unavailable, Phase::Checking] {
             assert_eq!(not_ready(Claude, phase, "Нет связи с Claude"), Some(Failure::unavailable("Claude Code не отвечает. Попробуй ещё раз")));
@@ -3419,6 +3666,8 @@ mod close_tests {
             (Claude, Phase::Missing, "Claude Code не найден. Проверь путь к программе в настройках"),
             (Claude, Phase::ExtraUsage, "причина"),
             (Claude, Phase::Unsuitable, "причина"),
+            (Api(3), Phase::SignedOut, "DeepSeek не принимает ключ. Открой \"Модели\""),
+            (Api(3), Phase::Model, "Выбери модель DeepSeek"),
         ] {
             assert_eq!(not_ready(provider, phase, "причина").map(|failure| failure.text).as_deref(), Some(text), "{phase:?}");
         }
@@ -3429,7 +3678,7 @@ mod close_tests {
         let link = checked();
         let mut card = ProviderState::default();
         let mut shown = |extra_usage: ExtraUsage, budget_confirmed, overage_seen| {
-            let model = providers::ModelOption { id: "sonnet".into(), name: "Sonnet".into(), context_window: Some(200_000) };
+            let model = providers::ModelOption { id: "sonnet".into(), name: "Sonnet".into(), context_window: Some(200_000), pictures: None };
             show_catalog(&mut card, Catalog { connected: true, budget_confirmed, extra_usage, overage_seen, selected: Some("sonnet".into()), models: vec![model], ..Default::default() });
             assert_eq!((card.extra_usage, card.budget_confirmed, card.overage_seen), (extra_usage, budget_confirmed, overage_seen));
             assert_eq!(card.models[0].context_window, Some(200_000), "узнанное окно модели видно на карточке");
@@ -3480,7 +3729,7 @@ mod chat_tests {
     fn answering(window: Option<usize>) -> AppState {
         let mut view = AppState::new(Settings::defaults(Path::new("C:/test")));
         view.settings.provider = "claude".into();
-        let opus = UiModel { id: "opus".into(), name: "Opus".into(), context_window: window };
+        let opus = UiModel { id: "opus".into(), name: "Opus".into(), context_window: window, ..Default::default() };
         view.providers.claude = ProviderState { selected_model: Some("opus".into()), models: vec![opus], ..Default::default() };
         let link = LinkedChat { program: Program::ClaudeCode, id: ID.into(), title: "Чат".into(), project: "shop".into() };
         view.linked_chats = [(ChatState::Ready, 10_000), (ChatState::Missing, 0), (ChatState::Ready, 500_000)]
@@ -3575,9 +3824,9 @@ mod chat_tests {
         let (folder, chats, mut session) = linked_room();
         for index in 0..45 { session.add_utterance("user", &format!("{index}: {}", "слово ".repeat(25)), Instant::now()).unwrap(); }
         session.compactor.set_listening(true);
-        assert!(session.next_compaction(ProviderId::Claude, UNKNOWN.whole).is_none(), "без чатов история ещё помещается");
+        assert!(session.next_compaction(ProviderId::Claude, false, UNKNOWN.whole).is_none(), "без чатов история ещё помещается");
         let left = room_for_chats(&chats, session.room.as_ref().unwrap(), UNKNOWN).1;
-        assert!(session.next_compaction(ProviderId::Claude, left).is_some());
+        assert!(session.next_compaction(ProviderId::Claude, false, left).is_some());
         drop(session);
         fs::remove_dir_all(folder).unwrap();
     }
@@ -3703,7 +3952,8 @@ mod chat_tests {
     #[test]
     fn an_answer_says_what_the_model_did_not_see() {
         let entries = [0, 1, 2].map(|_| core::TranscriptEntry { at: "2026-12-25T10:00:00Z".into(), ..Default::default() });
-        let said = |missing, gave_up, chats_gave_way| left_out(&entries, &AnswerRequest { linked: String::new(), prompt: String::new(), chats_gave_way, missing, failed: None }, gave_up);
+        let request = |missing, chats_gave_way| AnswerRequest { linked: String::new(), prompt: String::new(), chats_gave_way, missing, failed: None };
+        let said = |missing, gave_up, chats_gave_way| left_out(&entries, &request(missing, chats_gave_way), gave_up, None);
         let missing = context::missing_note(&entries, (0, 1), &chrono::Local);
         assert_eq!(said(None, false, false), None);
         assert_eq!(said(None, true, false), None, "всё вошло: сжимать было незачем");
@@ -3712,6 +3962,9 @@ mod chat_tests {
         assert_eq!(said(Some((0, 1)), true, false), Some(format!("{missing} Сжать его не вышло. Чтобы попробовать ещё раз, нажми \"Подвести итог\".")));
         assert_eq!(said(None, false, true).as_deref(), Some("Из привязанных чатов вошло меньше обычного: не хватило места."));
         assert_eq!(said(Some((0, 1)), false, true), Some(format!("{missing} Из привязанных чатов вошло меньше обычного: не хватило места.")));
+        let pictures = |missing| left_out(&entries, &request(missing, false), false, Some(NO_PICTURES));
+        assert_eq!(pictures(None).as_deref(), Some(NO_PICTURES));
+        assert_eq!(pictures(Some((0, 1))), Some(format!("{missing} {NO_PICTURES}")));
     }
 
     #[tokio::test]
@@ -3739,9 +3992,9 @@ mod chat_tests {
         // The model retold more than it was asked for, and then the person linked a big chat.
         session.set_memory("п".repeat(10_000), 52).unwrap();
         session.compactor.set_listening(true);
-        assert!(session.next_compaction(ProviderId::Claude, UNKNOWN.whole).is_none());
+        assert!(session.next_compaction(ProviderId::Claude, false, UNKNOWN.whole).is_none());
         let left = room_for_chats(&chats, session.room.as_ref().unwrap(), UNKNOWN).1;
-        let job = session.next_compaction(ProviderId::Claude, left).unwrap();
+        let job = session.next_compaction(ProviderId::Claude, false, left).unwrap();
         let (session, covered) = (Mutex::new(session), Mutex::new(Vec::new()));
         compress_job(&session, &job, |_, _| std::future::ready(Ok("к".repeat(5_000))),
             |session, saved| { covered.lock().unwrap().push(memory_of(session).through); saved }, || {}, || false).await.unwrap();
@@ -3749,7 +4002,7 @@ mod chat_tests {
         let mut session = session.into_inner().unwrap();
         assert_eq!(memory_of(&session).memory.len(), 10_000);
         session.finish_compaction(&job, Ok(()));
-        assert!(session.next_compaction(ProviderId::Claude, left).is_none(), "больше сжимать нечего");
+        assert!(session.next_compaction(ProviderId::Claude, false, left).is_none(), "больше сжимать нечего");
         drop(session);
         fs::remove_dir_all(folder).unwrap();
     }
@@ -3763,7 +4016,7 @@ mod chat_tests {
         let job = |session: &mut RoomSession, card: &ProviderState| {
             let budget = budget_of(card, 0);
             let left = room_for_chats(&chats, session.room.as_ref().unwrap(), budget).1;
-            (session.next_compaction(ProviderId::Claude, left), budget.whole)
+            (session.next_compaction(ProviderId::Claude, false, left), budget.whole)
         };
         let (first, limit) = job(&mut session, &card);
         let first = first.unwrap();
@@ -3788,7 +4041,7 @@ mod chat_tests {
             session.compactor.set_listening(true);
             let left = room_for_chats(&chats, session.room.as_ref().unwrap(), budget).1;
             // The history after the memory is short: to start now is to start from the first entry.
-            assert!(session.next_compaction(ProviderId::Claude, left).is_none(), "{window:?}: {left}");
+            assert!(session.next_compaction(ProviderId::Claude, false, left).is_none(), "{window:?}: {left}");
         }
         drop(session);
         fs::remove_dir_all(folder).unwrap();
@@ -3885,7 +4138,7 @@ mod turn_tests {
     async fn an_answer_does_not_wait_for_a_background_compression() {
         let (directory, session, turns) = long_room();
         let lane = turns.try_compaction(ProviderId::Claude).expect("дорожка свободна");
-        let job = session.lock().unwrap().next_compaction(ProviderId::Claude, BUDGET).expect("история перешла порог");
+        let job = session.lock().unwrap().next_compaction(ProviderId::Claude, false, BUDGET).expect("история перешла порог");
         let answer = tokio::time::timeout(Duration::from_secs(1), turns.hold_for_answer(ProviderId::Claude)).await.expect("ответ не ждёт сжатия");
         assert!(!job.cancel.load(Ordering::Acquire), "ответ не отменяет сжатие");
         assert!(turns.try_compaction(ProviderId::Claude).is_none(), "второе сжатие не начинается");
@@ -3897,9 +4150,9 @@ mod turn_tests {
         session.lock().unwrap().finish_compaction(&job, Err(Failure::cancelled()));
         drop(lane);
         let change = tokio::time::timeout(Duration::from_secs(1), change).await.expect("подключение меняется после сжатия").unwrap();
-        assert!(session.lock().unwrap().next_compaction(ProviderId::Claude, BUDGET).is_none(), "пока меняется подключение, сжатие не начинается");
+        assert!(session.lock().unwrap().next_compaction(ProviderId::Claude, false, BUDGET).is_none(), "пока меняется подключение, сжатие не начинается");
         drop(change);
-        assert!(session.lock().unwrap().next_compaction(ProviderId::Claude, BUDGET).is_some());
+        assert!(session.lock().unwrap().next_compaction(ProviderId::Claude, false, BUDGET).is_some());
         drop(turns); drop(session);
         fs::remove_dir_all(directory).unwrap();
     }
@@ -3911,7 +4164,7 @@ mod turn_tests {
         let waiting = tokio::spawn({ let turns = turns.clone(); async move { turns.await_compaction(ProviderId::Claude, || false).await } });
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!waiting.is_finished(), "кнопка ждёт идущее сжатие");
-        assert!(session.lock().unwrap().next_compaction(ProviderId::Claude, BUDGET).is_none(), "пока ждёт кнопка, новое сжатие не начинается");
+        assert!(session.lock().unwrap().next_compaction(ProviderId::Claude, false, BUDGET).is_none(), "пока ждёт кнопка, новое сжатие не начинается");
         drop(lane);
         let button = tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("кнопка дождалась").unwrap().unwrap();
         assert!(turns.try_compaction(ProviderId::Claude).is_none(), "кнопка держит дорожку");
@@ -3919,7 +4172,7 @@ mod turn_tests {
         let _ = tokio::time::timeout(Duration::from_millis(50), turns.compact.notified()).await;
         drop(button);
         tokio::time::timeout(Duration::from_secs(1), turns.compact.notified()).await.expect("конец кнопки будит фоновое сжатие");
-        assert!(session.lock().unwrap().next_compaction(ProviderId::Claude, BUDGET).is_some());
+        assert!(session.lock().unwrap().next_compaction(ProviderId::Claude, false, BUDGET).is_some());
         drop(turns); drop(session);
         fs::remove_dir_all(directory).unwrap();
     }
@@ -3938,7 +4191,7 @@ mod turn_tests {
         let stopped = tokio::time::timeout(Duration::from_secs(1), waiting).await.expect("отмена прекращает ожидание").unwrap();
         assert_eq!(stopped.unwrap_err(), Failure::cancelled());
         drop(lane);
-        assert!(session.lock().unwrap().next_compaction(ProviderId::Claude, BUDGET).is_some(), "отменённая кнопка не держит сжатие");
+        assert!(session.lock().unwrap().next_compaction(ProviderId::Claude, false, BUDGET).is_some(), "отменённая кнопка не держит сжатие");
         drop(turns); drop(session);
         fs::remove_dir_all(directory).unwrap();
     }
@@ -3947,13 +4200,77 @@ mod turn_tests {
     async fn an_antigravity_compression_gives_way_to_an_answer() {
         let (directory, session, turns) = long_room();
         let lane = turns.try_compaction(ProviderId::Antigravity).expect("сервис свободен");
-        let job = session.lock().unwrap().next_compaction(ProviderId::Antigravity, BUDGET).unwrap();
+        let job = session.lock().unwrap().next_compaction(ProviderId::Antigravity, true, BUDGET).unwrap();
         assert!(turns.try_translation(ProviderId::Antigravity).is_none(), "у Antigravity один запрос за раз");
         let answer = tokio::spawn({ let turns = turns.clone(); async move { turns.hold_for_answer(ProviderId::Antigravity).await } });
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(job.cancel.load(Ordering::Acquire), "ответ отменяет сжатие");
         drop(lane);
         drop(tokio::time::timeout(Duration::from_secs(1), answer).await.expect("ответ получил сервис").unwrap());
+        drop(turns); drop(session);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_service_of_ones_own_computer_takes_one_request_at_a_time() {
+        for (provider, alone) in [(ProviderId::Api(1), true), (ProviderId::Api(2), false)] {
+            let (directory, session, turns) = long_room();
+            turns.add(provider, alone);
+            let (lane, job) = turns.background_job(provider, BUDGET, || true).expect("история перешла порог");
+            assert_eq!((job.alone, turns.try_translation(provider).is_none()), (alone, alone), "перевод рядом со сжатием");
+            let answer = tokio::spawn({ let turns = turns.clone(); async move { turns.hold_for_answer(provider).await } });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!((job.cancel.load(Ordering::Acquire), answer.is_finished()), (alone, !alone), "ответ рядом со сжатием");
+            session.lock().unwrap().finish_compaction(&job, Err(Failure::cancelled()));
+            drop(lane);
+            let answer = tokio::time::timeout(Duration::from_secs(1), answer).await.expect("ответ получил сервис").unwrap();
+            // The button waits for a compression beside it only where there may be one.
+            let button = turns.await_compaction(provider, || false).await.unwrap();
+            assert_eq!(button.lane.is_none(), alone);
+            drop(button); drop(answer);
+            {
+                let mut room = session.lock().unwrap();
+                let id = room.room.as_ref().unwrap().id.clone();
+                room.set_translate(&id, true).unwrap();
+                room.add_speech("system", "How are you?", "en", Instant::now()).unwrap();
+            }
+            assert_eq!(turns.background_job(provider, BUDGET, || true).is_none(), alone, "перевод идёт раньше сжатия");
+            // Another address is another way to take requests, but a request on its way keeps its turn.
+            let gate = turns.try_translation(provider).expect("сервис свободен");
+            turns.add(provider, !alone);
+            assert_eq!((turns.alone(provider), turns.try_translation(provider).is_none()), (!alone, true));
+            drop(gate); drop(turns); drop(session);
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn what_comes_for_a_removed_connection_changes_nothing() {
+        let (directory, session, turns) = long_room();
+        let (gone, now) = (ProviderId::Api(3), Instant::now());
+        let (mut view, mut links) = (super::close_tests::connected(), Links::default());
+        turns.add(gone, false);
+        let wake = turns.check_wake(gone);
+        let check = links.of(gone).check_started(false);
+        let (lane, job) = turns.background_job(gone, BUDGET, || true).expect("история перешла порог");
+        turns.remove(gone);
+        links.forget(gone);
+        view.providers.remove(gone);
+        view.settings.connections.clear();
+        tokio::time::timeout(Duration::from_secs(1), wake.notified()).await.expect("проверки в фоне кончаются сразу");
+        assert!(!turns.knows(gone) && check.cancel.load(Ordering::Acquire));
+        apply_links(&mut session.lock().unwrap(), &mut view, &mut links);
+        let before = serde_json::to_value(&view).unwrap();
+        // All that was on its way ends only now.
+        assert!(!links.of(gone).check_done(&check, Ok(()), now));
+        links.of(gone).request_done(Err(&Failure::signed_out("Сервис не принял ключ")), now);
+        let model = providers::ModelOption { id: "chat".into(), name: "Chat".into(), context_window: Some(64_000), pictures: None };
+        show_catalog(view.providers.of_mut(gone), Catalog { connected: true, selected: Some("chat".into()), models: vec![model], ..Default::default() });
+        learn_density(view.providers.of_mut(gone), Some("chat"), 100_000, &serde_json::json!({"input_tokens": 90_000}));
+        session.lock().unwrap().finish_compaction(&job, Err(Failure::cancelled()));
+        drop(lane);
+        assert!(!apply_links(&mut session.lock().unwrap(), &mut view, &mut links));
+        assert_eq!(serde_json::to_value(&view).unwrap(), before);
         drop(turns); drop(session);
         fs::remove_dir_all(directory).unwrap();
     }
@@ -3980,7 +4297,7 @@ mod turn_tests {
     #[tokio::test]
     async fn a_part_of_a_compression_leaves_its_sizes_in_the_journal_and_no_text() {
         let (directory, session, turns) = long_room();
-        let job = session.lock().unwrap().next_compaction(ProviderId::Claude, 30_000).expect("история перешла порог");
+        let job = session.lock().unwrap().next_compaction(ProviderId::Claude, false, 30_000).expect("история перешла порог");
         let written = Mutex::new(Vec::new());
         let took = Duration::from_millis(58_140);
         let _ = compress_job(&session, &job, |chunk, _| {
@@ -4004,7 +4321,7 @@ mod turn_tests {
     async fn a_compression_sends_no_new_part_once_listening_stops() {
         let (directory, session, turns) = long_room();
         // A smaller window: the beginning of the room takes several parts.
-        let job = session.lock().unwrap().next_compaction(ProviderId::Claude, 30_000).expect("история перешла порог");
+        let job = session.lock().unwrap().next_compaction(ProviderId::Claude, false, 30_000).expect("история перешла порог");
         let sent = std::sync::atomic::AtomicUsize::new(0);
         let result = compress_job(&session, &job,
             |_prompt, _cancel| {
@@ -4033,7 +4350,7 @@ mod turn_tests {
             room.next_translation(ProviderId::Antigravity).expect("фраза ждёт перевода")
         };
         // While the phrase is translated, Antigravity does not compress.
-        assert!(session.lock().unwrap().next_compaction(ProviderId::Antigravity, BUDGET).is_none());
+        assert!(session.lock().unwrap().next_compaction(ProviderId::Antigravity, true, BUDGET).is_none());
         let reply = format!("{{\"{}\":\"Как дела?\"}}", batch.ids[0]);
         session.lock().unwrap().finish_translation(&batch, Outcome::Reply(reply)).unwrap();
         // The translation loop finds nothing more to send and gives the service back.
@@ -4076,7 +4393,7 @@ mod turn_tests {
         let mut view = AppState::new(Settings::defaults(Path::new("C:/test")));
         view.settings.provider = "claude".into();
         let card = ProviderState { connected: true, budget_confirmed: true, selected_model: Some("m".into()),
-            models: vec![UiModel { id: "m".into(), name: "M".into(), context_window: None }], ..Default::default() };
+            models: vec![UiModel { id: "m".into(), name: "M".into(), ..Default::default() }], ..Default::default() };
         view.providers.claude = card.clone();
         view.providers.antigravity = card;
         let mut links = Links::default();
@@ -4122,6 +4439,28 @@ mod turn_tests {
         drop(session); fs::remove_dir_all(folder).unwrap();
     }
 
+    #[test]
+    fn a_connection_shows_on_its_own_card_and_holds_translation_like_a_subscription() {
+        let folder = std::env::temp_dir().join(format!("wwt-key-{:032x}", rand::random::<u128>()));
+        let mut session = RoomSession::new(rooms::RoomStore::open(folder.clone()).unwrap());
+        session.create().unwrap();
+        let room_id = session.room.as_ref().unwrap().id.clone();
+        session.set_translate(&room_id, true).unwrap();
+        let (ours, mut view, mut links) = (ProviderId::Api(3), super::close_tests::connected(), Links::default());
+        let refusal = Failure { said: Some("Invalid API key".into()), ..Failure::signed_out("Сервис не принял ключ") };
+        links.of(ours).request_done(Err(&refusal), Instant::now());
+        assert!(!apply_links(&mut session, &mut view, &mut links));
+        let card = view.providers.of(ours);
+        assert_eq!((card.phase, card.status.as_str()), (Phase::SignedOut, "Сервис не принял ключ. Ответ сервиса: Invalid API key"));
+        assert_eq!(view.translation.waiting.as_deref(), Some("Перевод ждёт: DeepSeek не принимает ключ"));
+        // The person has the key tried once more, and the service takes it.
+        let check = links.of(ours).check_started(true);
+        links.of(ours).check_done(&check, Ok(()), Instant::now());
+        assert!(apply_links(&mut session, &mut view, &mut links));
+        assert_eq!((view.providers.of(ours).phase, view.translation.waiting.as_deref()), (Phase::Working, None));
+        drop(session); fs::remove_dir_all(folder).unwrap();
+    }
+
     /// A talk with translation on. Claude answers; Claude and Antigravity work.
     struct Talk { folder: PathBuf, session: Arc<Mutex<RoomSession>>, turns: Turns, view: Mutex<AppState>, links: Mutex<Links>, room_id: String }
     impl Talk {
@@ -4134,7 +4473,7 @@ mod turn_tests {
             let mut view = AppState::new(Settings::defaults(Path::new("C:/test")));
             view.settings.provider = "claude".into();
             let card = |models: &[&str]| ProviderState { connected: true, budget_confirmed: true, selected_model: Some(models[0].to_string()),
-                models: models.iter().map(|id| UiModel { id: id.to_string(), name: id.to_string(), context_window: None }).collect(), ..Default::default() };
+                models: models.iter().map(|id| UiModel { id: id.to_string(), name: id.to_string(), ..Default::default() }).collect(), ..Default::default() };
             view.settings.claude_model = Some("sonnet".into());
             view.providers.claude = card(&["sonnet", "opus"]);
             view.settings.antigravity_model = Some("gemini".into());
@@ -4485,18 +4824,27 @@ mod screenshot_request_tests {
         for picture in ["one", "two", "three", "four"] { session.add_screenshot(picture.as_bytes()).unwrap(); }
         let room = session.room.clone().unwrap();
         let encoded = |picture: &str| base64::engine::general_purpose::STANDARD.encode(picture);
-        let (images, note, seen) = screenshots_for(&session.store, &room, ProviderId::Claude);
+        let shots = |provider, pictures| screenshots_for(&session.store, &room, provider, pictures);
+        let Screenshots { images, note, seen, left_out } = shots(ProviderId::Claude, None);
         assert_eq!(images, ["two", "three", "four"].map(encoded));
         assert!(note.contains("реплики #2, #3, #4 в истории") && note.contains("Остальные снимки (1) не приложены."), "{note}");
-        assert!(seen);
-        // A service without pictures leaves them for the next answer from one that sees them.
-        let (images, note, seen) = screenshots_for(&session.store, &room, ProviderId::Antigravity);
-        assert!(images.is_empty() && note.contains("не принимает изображения") && !seen, "{note}");
+        assert!(seen && left_out.is_none());
+        // A service without pictures leaves them for the next answer from one that sees them. A model behind a key says so under its answer.
+        for (provider, pictures, line) in [(ProviderId::Antigravity, None, None), (ProviderId::Api(1), Some(false), Some(NO_PICTURES))] {
+            let Screenshots { images, note, seen, left_out } = shots(provider, pictures);
+            assert!(images.is_empty() && note.contains("не принимает изображения") && !seen, "{note}");
+            assert_eq!(left_out, line);
+        }
+        assert_eq!(shots(ProviderId::Api(1), None).images.len(), 3, "nobody has told that it takes none");
         // A lost picture stays behind, and the others still go.
         fs::remove_file(directory.join("screenshots").join(&room.id).join(room.entries[3].image.as_deref().unwrap())).unwrap();
-        let (images, note, _) = screenshots_for(&session.store, &room, ProviderId::Chatgpt);
+        let Screenshots { images, note, .. } = shots(ProviderId::Chatgpt, None);
         assert_eq!(images, ["two", "four"].map(encoded));
         assert!(note.contains("реплики #2, #4 в истории") && note.contains("Остальные снимки (2) не приложены."), "{note}");
+        // Where there is nothing to see, nothing is said.
+        let empty = session.store.create().unwrap();
+        let Screenshots { note, left_out, .. } = screenshots_for(&session.store, &empty, ProviderId::Api(1), Some(false));
+        assert_eq!((note.as_str(), left_out), ("", None));
         drop(session); fs::remove_dir_all(directory).unwrap();
     }
 }
