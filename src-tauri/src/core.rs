@@ -12,7 +12,7 @@ pub struct Settings {
     pub system_device_id: Option<String>,
     /// The service that answers. With `only_transcription` nobody does, and this stays the last one.
     pub provider: String,
-    /// Nobody answers, sums up or translates: only transcription works.
+    /// Nobody answers or sums up. Nobody translates either, unless a service is chosen for that alone.
     #[serde(default)]
     pub only_transcription: bool,
     pub antigravity_path: String,
@@ -31,6 +31,10 @@ pub struct Settings {
     pub antigravity_translation_model: Option<String>,
     #[serde(default)]
     pub claude_translation_model: Option<String>,
+    /// The service that translates speech when it is not simply the one that answers, or `NOBODY_TRANSLATES`.
+    /// None: the one that answers.
+    #[serde(default)]
+    pub translation_provider: Option<String>,
     #[serde(default = "default_hide_from_capture")]
     pub hide_from_capture: bool,
     #[serde(default = "default_window_opacity")]
@@ -81,6 +85,9 @@ fn for_the_window<S: Serializer>(connections: &[Connection], to: S) -> Result<S:
 
 /// Stands in the file until the person chooses.
 const FIRST_SERVICE: ProviderId = ProviderId::Chatgpt;
+/// Stands in `Settings::translation_provider` when the service chosen for translation is gone: nobody translates until
+/// the person chooses again.
+const NOBODY_TRANSLATES: &str = "nobody";
 const DEVICE_CHOICE_VERSION: u8 = 1;
 const MAX_HINT_CHARS: usize = 400;
 
@@ -113,6 +120,7 @@ impl Settings {
             claude_path: default_claude_path(),
             chatgpt_model: None, antigravity_model: None, claude_model: None,
             chatgpt_translation_model: None, antigravity_translation_model: None, claude_translation_model: None,
+            translation_provider: None,
             hide_from_capture: default_hide_from_capture(), window_opacity: 100,
             lone_keys: default_lone_keys(), answer_out: false, answer_place: None,
             whisper_hint: String::new(),
@@ -128,6 +136,10 @@ impl Settings {
     pub fn has(&self, provider: ProviderId) -> bool { self.services().contains(&provider) }
     /// The service that answers or answered last. None: it is there no more.
     pub fn last_service(&self) -> Option<ProviderId> { ProviderId::parse(&self.provider).filter(|provider| self.has(*provider)) }
+    /// The service chosen for translation alone. None: there is none, or it is there no more.
+    pub fn own_translator(&self) -> Option<ProviderId> {
+        self.translation_provider.as_deref().and_then(ProviderId::parse).filter(|provider| self.has(*provider))
+    }
     /// `None` for a subscription and for a connection that is gone.
     pub fn connection(&self, provider: ProviderId) -> Option<&Connection> {
         self.connections.iter().find(|known| ProviderId::Api(known.id) == provider)
@@ -159,9 +171,7 @@ impl Settings {
     /// does not know, or a connection that is gone, costs only the choice: nobody answers until the person chooses again.
     pub fn load(bytes: &[u8], connections: Vec<Connection>) -> Option<Self> {
         let mut settings = Self { connections, ..serde_json::from_slice(bytes).ok()? };
-        if settings.last_service().is_none() {
-            settings.nobody_answers();
-        }
+        settings.forget_gone();
         settings.validate().ok()?;
         if settings.device_choice_version < DEVICE_CHOICE_VERSION {
             // Older versions stored whichever device was the default on first launch, without
@@ -172,10 +182,17 @@ impl Settings {
         }
         Some(settings)
     }
-    /// The service that answered is there no more.
-    pub fn nobody_answers(&mut self) {
-        self.provider = FIRST_SERVICE.code();
-        self.only_transcription = true;
+    /// A service that is there no more neither answers nor translates, and no other one takes its place: it may cost money.
+    /// Its code goes too. Once the list of the connections is lost, their numbers start anew, and a new connection with
+    /// the old number would get the work of the lost one.
+    pub fn forget_gone(&mut self) {
+        if self.last_service().is_none() {
+            self.provider = FIRST_SERVICE.code();
+            self.only_transcription = true;
+        }
+        if self.translation_provider.is_some() && self.own_translator().is_none() {
+            self.translation_provider = Some(NOBODY_TRANSLATES.into());
+        }
     }
     /// What goes into the settings file. Versions up to 0.11.0 do not open a file without the paths of recognition, so it
     /// has the ones that name the parts of the app. This version reads none of them.
@@ -935,6 +952,32 @@ mod tests {
         let restored = Settings::load(&serde_json::to_vec(&legacy).unwrap(), vec![]).expect("старый файл настроек читается");
         assert_eq!(restored.claude_model.as_deref(), Some("claude-answers"));
         assert_eq!((restored.chatgpt_translation_model, restored.antigravity_translation_model, restored.claude_translation_model), (None, None, None));
+    }
+    #[test]
+    fn settings_of_0_14_0_translate_with_the_service_that_answers() {
+        let mut file = serde_json::to_value(Settings::defaults(Path::new("C:/test"))).unwrap();
+        assert!(file.as_object_mut().unwrap().remove("translationProvider").is_some(), "поле видно окну");
+        let settings = Settings::load(file.to_string().as_bytes(), vec![]).expect("файл 0.14.0 читается");
+        assert_eq!((settings.translation_provider.as_deref(), settings.own_translator()), (None, None));
+    }
+    #[test]
+    fn a_translator_of_its_own_outlives_a_restart_and_nobody_takes_its_place() {
+        let at_home = || vec![Connection { id: 1, name: "Дома".into(), ..Default::default() }];
+        let mut settings = Settings { connections: at_home(), provider: "claude".into(), whisper_hint: "Омск".into(), ..Settings::defaults(Path::new("C:/test")) };
+        for (chosen, kept, translator) in [
+            (None, None, None),
+            (Some("claude"), Some("claude"), Some(ProviderId::Claude)),
+            (Some("api-1"), Some("api-1"), Some(ProviderId::Api(1))),
+            // Gone, unknown to this version, or nobody already. The one that answers may cost money, so it does not step in.
+            (Some("api-7"), Some("nobody"), None),
+            (Some("future-ai"), Some("nobody"), None),
+            (Some("nobody"), Some("nobody"), None),
+        ] {
+            settings.translation_provider = chosen.map(Into::into);
+            let restored = Settings::load(&settings.to_file().unwrap(), at_home()).expect("файл читается");
+            assert_eq!((restored.translation_provider.as_deref(), restored.own_translator()), (kept, translator), "{chosen:?}");
+            assert_eq!((restored.provider.as_str(), restored.only_transcription, restored.whisper_hint.as_str()), ("claude", false, "Омск"));
+        }
     }
     #[test]
     fn settings_of_0_12_0_open_with_the_two_keys_on_and_the_answer_in_the_main_window() {

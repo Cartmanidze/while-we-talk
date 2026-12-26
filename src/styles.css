@@ -169,7 +169,9 @@ input::placeholder, textarea::placeholder { color: var(--subtle); }
 .language-choice, .translate-choice, .translation-working, .translation-missed { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
 .room-language-bar select { width: auto; min-height: 30px; padding: 4px 28px 4px 8px; background: var(--surface); font-size: 12px; }
 .room-language-bar .select-wrap > svg { right: 9px; }
-.translate-choice { color: var(--text); }
+.translate-choice { min-width: 0; max-width: 100%; color: var(--text); }
+/* The name goes with the words before it, and a long one is cut. */
+.translator-name { max-width: 24ch; margin-left: -4px; overflow: hidden; text-overflow: ellipsis; }
 .translate-choice input { margin: 0; accent-color: var(--accent); }
 .translate-choice:not(.waiting):has(input:disabled) > span { opacity: .45; }
 .translate-choice.waiting > span { color: var(--muted); }
@@ -456,6 +458,10 @@ option { color: var(--text); background: var(--surface); }
 .disconnect-question > p { flex-basis: 100%; margin: 0; color: var(--text); }
 .disconnect-question > .button { min-height: 32px; font-size: 12px; }
 .connect-api { margin-top: 16px; }
+/* Its list stands under the lists of the models. */
+.translator-choice { display: grid; grid-template-columns: minmax(0, 1fr) 196px; align-items: center; gap: 8px 10px; margin-top: 22px; padding-right: 52px; }
+.translator-choice > h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.translator-choice > p { grid-column: 1 / -1; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
 .api-dialog { width: min(520px, calc(100vw - 40px)); }
 .api-form { margin-top: 18px; }
 .api-field { margin-bottom: 14px; }

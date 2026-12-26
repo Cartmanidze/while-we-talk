@@ -322,6 +322,38 @@ async fn a_disconnected_service_leaves_no_key() {
 }
 
 #[tokio::test]
+async fn a_disconnected_translator_leaves_nobody_in_its_place() {
+    let (bench, fake) = (Bench::new(), server().await);
+    let roles = |settings: &Settings| [chosen_service(settings), translating_service(settings)];
+    // Claude answers, and it was never asked to translate: every phrase would cost its limit.
+    for (answers, after) in [(ProviderId::Claude, [Some(ProviderId::Claude), None]), (ProviderId::Api(2), [None, None])] {
+        let translator = bench.connect(&draft(&fake), "chat").await.unwrap().provider();
+        {
+            let mut view = bench.view.lock().unwrap();
+            put_service(&mut view, Some(answers), None).unwrap();
+            put_translator(&mut view, Some(translator)).unwrap();
+        }
+        let before = bench.desk().disconnect(translator).unwrap();
+        assert_eq!(roles(&before), [Some(answers), Some(translator)]);
+        assert_eq!(roles(&bench.settings()), after, "{answers:?}");
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&bench.settings_file).unwrap()).unwrap();
+        assert_eq!(saved["translationProvider"], "nobody");
+    }
+}
+
+#[tokio::test]
+async fn a_new_connection_with_the_number_of_a_lost_translator_does_not_translate() {
+    let (bench, fake) = (Bench::new(), server().await);
+    bench.connect(&draft(&fake), "chat").await.unwrap();
+    put_translator(&mut bench.view.lock().unwrap(), Some(OURS)).unwrap();
+    // The list of the connections is lost with the keys: the next start finds the settings alone.
+    let next = Bench::new();
+    next.view.lock().unwrap().settings = Settings::load(&bench.settings().to_file().unwrap(), next.store.load().0).unwrap();
+    assert_eq!(next.connect(&draft(&fake), "chat").await.unwrap().provider(), OURS, "номера начались заново");
+    assert_eq!(translating_service(&next.settings()), None);
+}
+
+#[tokio::test]
 async fn a_key_shows_nowhere() {
     let (bench, fake) = (Bench::new(), server().await);
     let mut shown = Vec::new();

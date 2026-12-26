@@ -4,16 +4,21 @@ import type { Phase, RunCommand, SpeechLanguage, TranslationState } from './type
 
 /**
  * The line under the room title: the language the room is spoken in, whether its speech is
- * translated, and how translation goes. Listening, an answer and a summary leave it open.
+ * translated and by whom, and how translation goes. Listening, an answer and a summary leave it open.
  */
-export function RoomLanguageBar({ roomId, language, translate, translation, nobody, servicePhase, limits, locked, pending, run }: {
+export function RoomLanguageBar({ roomId, language, translate, translation, servicePhase, translator, translatorGone, onTranslator, limits, locked, pending, run }: {
   roomId: string; language: SpeechLanguage; translate: boolean; translation: TranslationState;
-  /** Only transcription is chosen. The room keeps its setting, and translation waits for a model. */
-  nobody: boolean; servicePhase: Phase;
+  /** The state of the service that translates. null: nobody does. The room keeps its setting, and translation waits. */
+  servicePhase: Phase | null;
+  /** The name of the service that translates, when it is not the one that answers. */
+  translator: string | null;
+  /** The service that translated was removed: the person has to choose another one, and `onTranslator` leads there. */
+  translatorGone: boolean; onTranslator: () => void;
   /** The limit of ChatGPT stopped translation: opens its limits. null: something else did, or nothing. */
   limits: (() => void) | null;
   locked: boolean; pending: Set<string>; run: RunCommand;
 }) {
+  const words = translatorGone ? 'Перевод: выбери, кто переводит' : servicePhase === null ? 'Перевод: нужна модель' : translationLabel(language);
   return <div className="room-language-bar" role="group" aria-label="Язык и перевод комнаты">
     <div className="language-choice">
       <label htmlFor="room-language">Язык речи</label>
@@ -22,9 +27,11 @@ export function RoomLanguageBar({ roomId, language, translate, translation, nobo
         {speechLanguages.map(item => <option key={item.value} value={item.value}>{item.label}</option>)}
       </select><Icon name="chevron" size={13} /></div>
     </div>
-    <label className={nobody ? 'translate-choice waiting' : 'translate-choice'}><input type="checkbox" checked={translate} disabled={nobody || locked || pending.has('set_room_translation')}
-      onChange={event => void run('set_room_translation', { roomId, translate: event.target.checked })} /><span>{nobody ? 'Перевод: нужна модель' : translationLabel(language)}</span></label>
-    {translate && !nobody && <TranslationStatus roomId={roomId} translation={translation} servicePhase={servicePhase} limits={limits} locked={locked} pending={pending} run={run} />}
+    <label className={servicePhase === null ? 'translate-choice waiting' : 'translate-choice'}><input type="checkbox" checked={translate} disabled={servicePhase === null || locked || pending.has('set_room_translation')}
+      onChange={event => void run('set_room_translation', { roomId, translate: event.target.checked })} /><span>{words}</span>
+      {translator !== null && <span className="translator-name" title={translator}>· {translator}</span>}</label>
+    {translatorGone && <button className="text-button" type="button" onClick={onTranslator}>Открыть модели</button>}
+    {translate && servicePhase !== null && <TranslationStatus roomId={roomId} translation={translation} servicePhase={servicePhase} limits={limits} locked={locked} pending={pending} run={run} />}
   </div>;
 }
 

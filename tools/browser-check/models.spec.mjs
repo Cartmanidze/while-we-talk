@@ -303,12 +303,46 @@ test('a model in a row does not change who answers', async ({ page }) => {
   expect((await inspect(page)).calls.some(call => ['update_settings', 'request_answer', 'summarize_room', 'start_listening'].includes(call.command))).toBe(false);
 });
 
-test('the arrows choose who answers, and the circle keeps the focus', async ({ page }) => {
+// A choice is kept at once, so a model on the way to the wanted one would answer or translate, and it may cost more.
+test('a key only opens a closed list of models, and Enter chooses there', async ({ page }) => {
+  await harness(page, 'readyProviders'); await openModels(page);
+  // Antigravity answers, so its row is open and has both lists.
+  for (const [name, command, modelId] of [['Модель Antigravity', 'select_model', 'antigravity-example-fast'], ['Модель для перевода', 'select_translation_model', 'antigravity-example']]) {
+    const list = row(page, 'Antigravity').getByRole('combobox', { name, exact: true });
+    const expectOpen = (wanted, after) => expect.poll(() => list.evaluate(element => element.matches(':open')), { message: `${name}: is it open after ${after}` }).toBe(wanted);
+    await list.focus();
+    for (const key of ['ArrowDown', 'ArrowUp', 'End', 'g']) {
+      await page.keyboard.press(key); await expectOpen(true, key);
+      await page.keyboard.press('Escape'); await expectOpen(false, `${key} and Escape`);
+      await expect(list, key).toBeFocused();
+    }
+    expect(await calls(page, command), name).toEqual([]);
+    await page.keyboard.press('ArrowDown'); await expectOpen(true, 'ArrowDown');
+    await page.keyboard.press('ArrowDown'); await page.keyboard.press('Enter');
+    await expect.poll(() => calls(page, command), name).toEqual([{ provider: 'antigravity', modelId }]);
+    await expect(list).toHaveValue(modelId);
+  }
+});
+
+// An arrow is pressed to go down the window too, and the service it passes would get the next answer and the phrases to translate.
+test('the arrows only walk the circles, and a space or Enter chooses who answers', async ({ page }) => {
+  const NOBODY = 'Никто, только расшифровка';
   await harness(page, 'readyProviders');
-  await harness(page, 'delayCommand', 'choose_service', 'chatgpt', 300);
+  await harness(page, 'forcePhase', 'claude', 'signedOut');
+  // Long enough for a look at the wait on a busy computer.
+  await harness(page, 'delayCommand', 'choose_service', 'chatgpt', 1500);
   await openModels(page);
-  await circle(page, 'Antigravity').focus();
-  await page.keyboard.press('ArrowUp');
+  await circle(page, 'Antigravity').click();
+  // Past the last circle comes the first one. Claude Code cannot be chosen now, so the arrows pass it by.
+  for (const [key, name] of [['ArrowDown', NOBODY], ['ArrowUp', 'Antigravity'], ['ArrowLeft', 'ChatGPT'], ['ArrowUp', NOBODY], ['ArrowRight', 'ChatGPT']]) {
+    await page.keyboard.press(key);
+    await expect(circle(page, name), key).toBeFocused();
+    // The person sees where the keyboard is, and that the choice is the same.
+    expect(await circle(page, name).evaluate(element => element.matches(':focus-visible')), key).toBe(true);
+    await expect(answers(page), key).toHaveAccessibleName('Antigravity');
+  }
+  expect(await calls(page, 'choose_service')).toEqual([]);
+  await page.keyboard.press('Space');
   // While the choice is being saved the circle waits, and the keyboard stays on it.
   await expect(circle(page, 'ChatGPT')).toHaveAttribute('aria-disabled', 'true');
   await expect(circle(page, 'ChatGPT')).toBeFocused();
@@ -316,10 +350,10 @@ test('the arrows choose who answers, and the circle keeps the focus', async ({ p
   await expect(circle(page, 'ChatGPT')).not.toHaveAttribute('aria-disabled', 'true');
   await expect(circle(page, 'ChatGPT')).toBeFocused();
   await page.keyboard.press('ArrowUp');
-  await expect(answers(page)).toHaveAccessibleName('Claude Code');
-  await page.keyboard.press('ArrowUp');
-  await expect(answers(page)).toHaveAccessibleName('Никто, только расшифровка');
-  expect((await calls(page, 'choose_service')).map(call => call.provider)).toEqual(['chatgpt', 'claude', null]);
+  await page.keyboard.press('Enter');
+  await expect(answers(page)).toHaveAccessibleName(NOBODY);
+  await expect(circle(page, NOBODY)).toBeFocused();
+  expect((await calls(page, 'choose_service')).map(call => call.provider)).toEqual(['chatgpt', null]);
 });
 
 test('a sign-in without a chosen model makes its service answer', async ({ page }) => {

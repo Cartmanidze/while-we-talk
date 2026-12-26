@@ -83,6 +83,8 @@ export interface Settings {
   /** The service that answers. With `onlyTranscription` nobody does, and this stays the last one. */
   provider: ProviderId;
   onlyTranscription: boolean;
+  /** The service that translates the phrases; empty means the one that answers. `nobody`: it was removed, and no other is chosen yet. */
+  translationProvider?: ProviderId | 'nobody' | null;
   chatgptModel?: string | null;
   antigravityModel?: string | null;
   claudeModel?: string | null;

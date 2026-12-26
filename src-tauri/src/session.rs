@@ -204,14 +204,14 @@ impl RoomSession {
     /// `alone`: the service takes one request at a time, and its translation goes first.
     pub fn next_compaction(&mut self, provider: ProviderId, alone: bool, budget: usize) -> Option<Job> {
         let room = self.room.as_ref()?;
-        if alone && self.translator.waiting() { return None; }
+        if alone && self.translator.goes_first() { return None; }
         let memory = MemoryCheckpoint { memory: room.memory.clone(), through: room.memory_through };
         self.compactor.next_job(&room.id, provider, alone, &self.conversation.entries(), memory, &room.prep, budget)
     }
     /// Whether the next part of `job` may go. Background compression spends the limit only while listening runs, and in
     /// a service that takes one request at a time the translation goes first.
     pub fn compaction_may_go_on(&self, job: &Job) -> bool {
-        self.compactor.listening() && !(job.alone && self.translator.waiting())
+        self.compactor.listening() && !(job.alone && self.translator.goes_first())
     }
     /// Saves a part of `job` as the memory of the open room, if the job still belongs to it and to its memory.
     pub fn save_compaction(&mut self, job: &Job, checkpoint: MemoryCheckpoint) -> Result<(), Failure> {

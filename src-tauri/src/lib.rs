@@ -277,11 +277,11 @@ impl Backend {
             put(view)
         })
     }
-    /// A choice was made and saved. `before`: the settings as they were. The service that answered until now is asked
-    /// no more, and its phrases go to the new one. The caller shows the links and wakes the loops.
+    /// A choice was made and saved. `before`: the settings as they were. A service that was left is asked no more, and
+    /// its phrases go to the new one. The caller shows the links and wakes the loops.
     fn take_choice(&self, before: &Settings) {
         let now = self.view.lock().unwrap().settings.clone();
-        if let Some(left) = chosen_service(before).filter(|left| chosen_service(&now) != Some(*left)) { self.turns.leave(left); }
+        self.turns.leave(before, &now);
         let mut session = self.session.lock().unwrap();
         lift_stops(&mut session, before, &now);
         self.sync_room(&session);
@@ -381,7 +381,8 @@ impl Backend {
         { let mut logins = self.login_cancel.lock().unwrap();
           if logins.get(&provider).is_some_and(|active| Arc::ptr_eq(active, cancel)) { logins.remove(&provider); } }
         if let Ok(catalog) = self.clients().catalog_snapshot(provider) { self.apply_catalog(provider, catalog); }
-        // Whoever signs in while nobody answers wants this service. A change of the room at this moment does not matter.
+        // Whoever signs in while nobody answers wants this service, unless it only translates. A change of the room at this
+        // moment does not matter.
         if result.is_ok() {
             match choose_after_login(&self.settings_lock, &self.view, provider, || self.persist_unlocked()) {
                 Ok(Some(before)) => { self.take_choice(&before); self.journal_choice(Some(provider)); }
@@ -740,23 +741,26 @@ fn state_of(link: &Link, provider: ProviderId, card: &ProviderState) -> (Phase, 
     (phase, line)
 }
 
-/// Puts the phases and their reasons on the cards and tells translation whether the chosen service takes requests now.
-/// True: what waited for the service may go, so the loops of translation and background compression are to be woken.
+/// Puts the phases and their reasons on the cards and tells translation whether its service takes requests now.
+/// True: what waited for a service may go, so the loops of translation and background compression are to be woken.
 fn apply_links(session: &mut RoomSession, view: &mut AppState, links: &mut Links) -> bool {
-    let chosen = chosen_service(&view.settings);
+    let (answers, translates) = (chosen_service(&view.settings), translating_service(&view.settings));
+    session.translator.set_apart(translates != answers);
     let mut may_go = false;
     for provider in view.settings.services() {
         let (card, link) = (view.providers.of_mut(provider), links.of(provider));
         let before = card.phase;
         (card.phase, card.status) = state_of(link, provider, card);
-        if chosen != Some(provider) { continue; }
+        // Background compression waits for the one that answers.
+        may_go |= answers == Some(provider) && card.phase == Phase::Working && before != Phase::Working;
+        if translates != Some(provider) { continue; }
         let own_model = translation_model(&view.settings, provider).is_some();
         let wait = link.wait(&view.settings.title_of(provider), provider, card.phase, own_model);
-        may_go = wait.is_none() && (session.translator.waits_for_service() || card.phase != before);
+        may_go |= wait.is_none() && (session.translator.waits_for_service() || card.phase != before);
         session.translator.service_waits(wait);
     }
     // Nobody translates: a phrase said now is missed and waits for «Перевести» of the service chosen later.
-    if chosen.is_none() { session.translator.service_waits(Some(Wait { text: None, keep_queue: false })); }
+    if translates.is_none() { session.translator.service_waits(Some(Wait { text: None, keep_queue: false })); }
     view.translation = session.translation_view();
     may_go
 }
@@ -787,9 +791,14 @@ fn outcome(took: Option<Duration>, result: Result<(), &Failure>) -> Vec<(&'stati
     details
 }
 
-/// Who answers, sums up, translates and compresses. None: only transcription.
+/// Who answers, sums up and compresses. None: nobody.
 fn chosen_service(settings: &Settings) -> Option<ProviderId> {
     settings.last_service().filter(|_| !settings.only_transcription)
+}
+
+/// Who translates speech: the one that answers until another one is chosen for it. None: nobody.
+fn translating_service(settings: &Settings) -> Option<ProviderId> {
+    if settings.translation_provider.is_none() { chosen_service(settings) } else { settings.own_translator() }
 }
 
 /// Says in the rows of the linked chats how much of each goes with the next answer.
@@ -1009,12 +1018,14 @@ impl Turns {
         hold.gate = Some(way.gate.lock_owned().await);
         hold
     }
-    /// Nobody asks `provider` any more: its translation and its background compression stop at once, and nothing is
-    /// waited for. The phrases come back to the queue. Called after the choice has changed: see `next_translation`.
-    fn leave(&self, provider: ProviderId) {
+    /// Another choice was made. A service that translates no more loses its translation request, one that answers no more
+    /// its background compression: both stop at once, and nothing is waited for. The phrases come back to the queue.
+    /// Called after the choice has changed: see `next_translation`.
+    fn leave(&self, before: &Settings, now: &Settings) {
+        let left = |role: fn(&Settings) -> Option<ProviderId>| role(before).filter(|left| role(now) != Some(*left));
         let mut session = self.session.lock().unwrap();
-        session.translator.cancel(provider);
-        session.compactor.cancel(provider);
+        if let Some(provider) = left(translating_service) { session.translator.cancel(provider); }
+        if let Some(provider) = left(chosen_service) { session.compactor.cancel(provider); }
     }
     /// The service for one translation request, unless an answer or a change of connection holds it.
     fn try_translation(&self, provider: ProviderId) -> Option<tokio::sync::OwnedMutexGuard<()>> {
@@ -1051,9 +1062,11 @@ impl Turns {
         let Some(job) = job else {
             lane.idle();
             // Where one request goes at a time, the try held the service translation takes too: a phrase that came
-            // meanwhile found it taken, and its translation waits for a wake. Only a translation that can send now is
-            // woken: waking one that cannot would bring both loops back to each other without end.
-            let ready = alone && self.session.lock().unwrap().translator.ready(provider);
+            // meanwhile found it taken, and its translation waits for a wake. Only a translation that can send here and now
+            // is woken: waking one that cannot would bring both loops back to each other without end.
+            let session = self.session.lock().unwrap();
+            let ready = alone && session.translator.goes_first() && session.translator.ready(provider);
+            drop(session);
             if ready { self.translate.notify_one(); }
             return None;
         };
@@ -1157,14 +1170,17 @@ const CHECK_NAP: Duration = Duration::from_secs(60);
 /// How soon a check tries again when its service is taken.
 const CHECK_RETRY: Duration = Duration::from_secs(1);
 
-/// The login of ChatGPT is to be renewed now, ahead of its end: only while ChatGPT is the one that answers.
+/// The login of ChatGPT is to be renewed now, ahead of its end: only while ChatGPT answers or translates.
 fn renewal_due(view: &AppState, renewal_in: Option<Duration>) -> bool {
-    chosen_service(&view.settings) == Some(ProviderId::Chatgpt) && renewal_in.is_some_and(|left| left.is_zero())
+    let has_work = [chosen_service(&view.settings), translating_service(&view.settings)].contains(&Some(ProviderId::Chatgpt));
+    has_work && renewal_in.is_some_and(|left| left.is_zero())
 }
 
-/// Checks in the background go while a service is chosen, or while the list or the window shows the services.
-/// Otherwise nobody needs them: no program of a service is started and no service is asked.
-fn checks_allowed(settings: &Settings, shown: bool) -> bool { chosen_service(settings).is_some() || shown }
+/// Checks in the background go while a service is chosen to answer, or while the list or the window shows the services.
+/// Otherwise only the one that translates needs them: no program of another is started, and no other is asked.
+fn checks_allowed(settings: &Settings, provider: ProviderId, shown: bool) -> bool {
+    shown || chosen_service(settings).is_some() || translating_service(settings) == Some(provider)
+}
 
 /// How long the checks of a service sleep. Zero: one is to go now.
 fn check_nap(due: Option<Instant>, allowed: bool, now: Instant) -> Duration {
@@ -1181,7 +1197,7 @@ fn spawn_checks(this: Arc<Backend>, app: tauri::AppHandle, provider: ProviderId)
             if provider == ProviderId::Chatgpt && renewal_due(&this.view.lock().unwrap(), this.clients().chatgpt_renewal_in()) {
                 this.links.lock().unwrap().of(provider).login_ends(Instant::now());
             }
-            let allowed = checks_allowed(&this.view.lock().unwrap().settings, this.services_shown.load(Ordering::Acquire));
+            let allowed = checks_allowed(&this.view.lock().unwrap().settings, provider, this.services_shown.load(Ordering::Acquire));
             let nap = check_nap(this.links.lock().unwrap().of(provider).due(), allowed, Instant::now());
             if !nap.is_zero() {
                 let _ = tokio::time::timeout(nap, wake.notified()).await;
@@ -1272,11 +1288,12 @@ fn translation_model_slot(settings: &mut Settings, provider: ProviderId) -> Opti
     })
 }
 
-/// Who answers, the six models, for answers and for translation, and the connections with theirs have commands of their own:
-/// they always come from `current`.
+/// Who answers, who translates, the six models, for answers and for translation, and the connections with theirs have
+/// commands of their own: they always come from `current`.
 fn keep_choice(new: &mut Settings, current: &Settings) {
     new.provider = current.provider.clone();
     new.only_transcription = current.only_transcription;
+    new.translation_provider = current.translation_provider.clone();
     new.chatgpt_model = current.chatgpt_model.clone();
     new.antigravity_model = current.antigravity_model.clone();
     new.claude_model = current.claude_model.clone();
@@ -1287,11 +1304,13 @@ fn keep_choice(new: &mut Settings, current: &Settings) {
 }
 
 /// The client of `provider` has refused a model that is saved already: the choice becomes what it was `before`. Connections
-/// may have come and gone since, so of them only the model goes back.
+/// may have come and gone since, so of them only the model goes back. Who translates is not a part of that choice, and
+/// another one may have been chosen since.
 fn undo_choice(now: &mut Settings, before: &Settings, provider: ProviderId) {
     let connections = std::mem::take(&mut now.connections);
+    let translator = now.translation_provider.take();
     keep_choice(now, before);
-    now.connections = connections;
+    (now.connections, now.translation_provider) = (connections, translator);
     if let Some(slot) = answer_model_slot(now, provider) { *slot = answer_model(before, provider); }
 }
 
@@ -1369,26 +1388,36 @@ fn put_service(view: &mut AppState, provider: Option<ProviderId>, model: Option<
     Ok(())
 }
 
+/// Who translates from now on. None: the one that answers, whoever that is.
+fn put_translator(view: &mut AppState, provider: Option<ProviderId>) -> Result<(), String> {
+    if provider.is_some_and(|provider| !view.settings.has(provider)) { return Err(providers::GONE.into()); }
+    view.settings.translation_provider = provider.map(ProviderId::code);
+    Ok(())
+}
+
 /// A sign-in is done: if nobody was chosen, its service answers from now on, and the settings as they were come back.
-/// None: a service answers already, also when it was chosen at this very moment.
+/// None: a service answers already, also when it was chosen at this very moment, or this one was chosen to translate and
+/// nothing else.
 fn choose_after_login(lock: &Mutex<()>, view: &Mutex<AppState>, provider: ProviderId,
     persist: impl Fn() -> Result<(), String>) -> Result<Option<Settings>, String> {
     let mut chosen = false;
     let before = change_choice(lock, view, |view| {
-        chosen = chosen_service(&view.settings).is_some();
+        chosen = chosen_service(&view.settings).is_some() || view.settings.own_translator() == Some(provider);
         if chosen { Err(String::new()) } else { put_service(view, Some(provider), None) }
     }, persist);
     if chosen { Ok(None) } else { before.map(Some) }
 }
 
-/// A stop of translation or of background compression belonged to the model in use. A choice that changes the service
-/// in use or one of its two models lifts both. The missed phrases keep waiting for «Перевести».
+/// A stop of translation belonged to the service that translates, a stop of background compression to the one that answers.
+/// A choice that changes this service or one of its two models lifts the stop. The missed phrases keep waiting for "Перевести".
 fn lift_stops(session: &mut RoomSession, before: &Settings, now: &Settings) {
-    let in_use = |settings: &Settings| chosen_service(settings)
-        .map(|provider| (provider, answer_model(settings, provider), translation_model(settings, provider)));
-    if in_use(before) == in_use(now) { return; }
-    session.translator.resume();
-    session.compactor.start_anew();
+    let changes = |role: fn(&Settings) -> Option<ProviderId>| {
+        let in_use = |settings: &Settings| role(settings)
+            .map(|provider| (provider, answer_model(settings, provider), translation_model(settings, provider)));
+        in_use(before) != in_use(now)
+    };
+    if changes(translating_service) { session.translator.resume(); }
+    if changes(chosen_service) { session.compactor.start_anew(); }
 }
 
 /// What the journal says about a choice: the service and its model for answers, saved or picked by its client.
@@ -1406,7 +1435,7 @@ fn model_name(model: Option<&str>) -> String {
 /// The next translation request for `provider`. None also when another choice was made since the loop looked:
 /// a request begun after `Turns::leave` would be seen by nobody and would hold the queue to its end.
 fn next_translation(session: &mut RoomSession, view: &Mutex<AppState>, provider: ProviderId) -> Option<translation::Batch> {
-    if chosen_service(&view.lock().unwrap().settings) != Some(provider) { return None; }
+    if translating_service(&view.lock().unwrap().settings) != Some(provider) { return None; }
     session.next_translation(provider)
 }
 
@@ -1418,7 +1447,7 @@ fn spawn_translation(this: Arc<Backend>, app: tauri::AppHandle) {
             while !this.closing.load(Ordering::Acquire) {
                 let (provider, model) = {
                     let view = this.view.lock().unwrap();
-                    let Some(provider) = chosen_service(&view.settings) else { break };
+                    let Some(provider) = translating_service(&view.settings) else { break };
                     (provider, translation_model(&view.settings, provider))
                 };
                 // An answer or a change of connection holds the service: its end wakes translation again.
@@ -1657,7 +1686,7 @@ fn read_chats(this: &Arc<Backend>, app: &tauri::AppHandle) {
 /// The person wants a translation now: the pauses of the service start anew, and a silent one is checked at once.
 /// Goes before the change of the room: in a long wait «Перевести» would have nothing to send with.
 fn try_translation_now(app: &tauri::AppHandle, this: &Backend) {
-    let Some(provider) = chosen_service(&this.view.lock().unwrap().settings) else { return };
+    let Some(provider) = translating_service(&this.view.lock().unwrap().settings) else { return };
     this.links.lock().unwrap().of(provider).tried_by_hand(Instant::now());
     this.show_links(app);
 }
@@ -1687,6 +1716,20 @@ fn select_translation_model(provider: ProviderId, model_id: Option<String>, app:
     backend.take_choice(&before);
     journal::write(journal::Part::Connection, "выбор", &[("сервис", provider.code()), ("модель_перевода", model)]);
     // With a model of its own translation does not wait for the model for answers.
+    backend.show_links(&app);
+    backend.turns.wake();
+    Ok(())
+}
+
+/// Who translates from now on. `provider: None`: the one that answers, whoever that is. An answer on its way goes on.
+#[tauri::command]
+fn choose_translator(provider: Option<ProviderId>, app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
+    let before = backend.save_choice(&app, |view| {
+        if backend.closes() { return Err("Окно закрывается".into()); }
+        put_translator(view, provider)
+    })?;
+    backend.take_choice(&before);
+    journal::write(journal::Part::Connection, "выбор", &[("переводит", provider.map_or("тот же".into(), ProviderId::code))]);
     backend.show_links(&app);
     backend.turns.wake();
     Ok(())
@@ -3115,7 +3158,7 @@ pub fn run() {
             connect_chatgpt, sign_out_chatgpt, connect_provider, cancel_provider_login, confirm_budget, confirm_claude_subscription, open_provider_usage,
             refresh_models, show_services, choose_service, select_model, update_settings, update_window_appearance,
             set_answer_out, set_lone_keys, show_models,
-            set_room_language, set_room_translation, set_room_prep, list_chats, link_chat, unlink_chat, continue_translation, translate_missed, select_translation_model,
+            set_room_language, set_room_translation, set_room_prep, list_chats, link_chat, unlink_chat, continue_translation, translate_missed, select_translation_model, choose_translator,
             open_journal_folder, retry_recognition, install_recognition, cancel_recognition_install,
             turbo_action, open_nvidia_license, api_connections::api_services, api_connections::look_up_api, api_connections::connect_api,
             api_connections::cancel_api_check, api_connections::disconnect_api, api_connections::open_api_page])
@@ -3254,8 +3297,8 @@ pub fn run() {
             {
                 let view = backend.view.lock().unwrap();
                 let mut links = backend.links.lock().unwrap();
-                // Nobody answers: the services wait until the person looks at them.
-                for provider in view.settings.services().into_iter().filter(|_| chosen_service(&view.settings).is_some()) {
+                // A service that has nothing to do waits until the person looks at it.
+                for provider in view.settings.services().into_iter().filter(|provider| checks_allowed(&view.settings, *provider, false)) {
                     links.of(provider).window_opened(provider, view.providers.of(provider), Instant::now());
                 }
             }
@@ -3337,13 +3380,18 @@ mod close_tests {
         assert_eq!(state_of(&Link::default(), ProviderId::Chatgpt, &card), (Phase::SignedOut, "Вход стёрт на компьютере".into()));
     }
     #[test]
-    fn the_login_of_chatgpt_is_renewed_ahead_only_when_it_answers() {
+    fn the_login_of_chatgpt_is_renewed_ahead_only_while_it_has_work() {
         let mut view = AppState::new(Settings::defaults(Path::new("C:/test")));
         view.settings.provider = "chatgpt".into();
         assert!(renewal_due(&view, Some(Duration::ZERO)));
         assert!(!renewal_due(&view, Some(Duration::from_secs(1))) && !renewal_due(&view, None));
         view.settings.provider = "claude".into();
         assert!(!renewal_due(&view, Some(Duration::ZERO)));
+        // It translates: beside Claude, then while nobody answers.
+        view.settings.translation_provider = Some("chatgpt".into());
+        assert!(renewal_due(&view, Some(Duration::ZERO)));
+        view.settings.only_transcription = true;
+        assert!(renewal_due(&view, Some(Duration::ZERO)));
     }
     #[test]
     fn only_transcription_asks_no_service() {
@@ -3395,6 +3443,39 @@ mod close_tests {
         assert_eq!(choice(&view), ("chatgpt", false, Some("opus")), "сервис без модели оставляет модели как есть");
     }
     #[test]
+    fn who_translates_is_who_answers_until_another_one_is_chosen() {
+        let (ours, mut view) = (ProviderId::Api(3), connected());
+        for (answers, chosen, translates) in [
+            (Some(ProviderId::Claude), None, Some(ProviderId::Claude)),
+            (None, None, None),
+            (Some(ProviderId::Claude), Some("api-3"), Some(ours)),
+            (None, Some("api-3"), Some(ours)),
+            (Some(ours), Some("api-3"), Some(ours)),
+            // The one that was chosen is gone: whoever answers does not step in.
+            (Some(ProviderId::Claude), Some("nobody"), None),
+            (Some(ProviderId::Claude), Some("api-7"), None),
+        ] {
+            put_service(&mut view, answers, None).unwrap();
+            view.settings.translation_provider = chosen.map(Into::into);
+            assert_eq!([chosen_service(&view.settings), translating_service(&view.settings)], [answers, translates], "{answers:?} {chosen:?}");
+        }
+    }
+    #[test]
+    fn a_translator_is_chosen_apart_from_who_answers() {
+        let mut view = connected();
+        let roles = |view: &AppState| [chosen_service(&view.settings), translating_service(&view.settings)];
+        put_translator(&mut view, Some(ProviderId::Claude)).unwrap();
+        assert_eq!(roles(&view), [Some(ProviderId::Api(3)), Some(ProviderId::Claude)]);
+        assert_eq!(put_translator(&mut view, Some(ProviderId::Api(7))), Err(providers::GONE.into()));
+        assert_eq!(roles(&view), [Some(ProviderId::Api(3)), Some(ProviderId::Claude)], "отказ ничего не меняет");
+        // A choice of its own stays its own, even while the same service answers.
+        put_service(&mut view, Some(ProviderId::Claude), None).unwrap();
+        put_service(&mut view, Some(ProviderId::Chatgpt), None).unwrap();
+        assert_eq!(roles(&view), [Some(ProviderId::Chatgpt), Some(ProviderId::Claude)]);
+        put_translator(&mut view, None).unwrap();
+        assert_eq!(roles(&view), [Some(ProviderId::Chatgpt); 2]);
+    }
+    #[test]
     fn another_model_of_a_service_leaves_who_answers() {
         let mut view = choosing();
         put_model(&mut view, ProviderId::Claude, "opus").unwrap();
@@ -3417,6 +3498,9 @@ mod close_tests {
         let before = change_choice(&lock, &view, |view| put_service(view, Some(ProviderId::Claude), Some("opus")), || Ok(())).unwrap();
         assert_eq!((before.provider.as_str(), before.only_transcription), ("chatgpt", true), "настройки, какими они были");
         assert_eq!(choice(&view.lock().unwrap()), ("claude", false, Some("opus")));
+        // Who translates goes back the same way.
+        change_choice(&lock, &view, |view| put_translator(view, Some(ProviderId::Antigravity)), || Err("Не удалось сохранить настройки".into())).unwrap_err();
+        assert_eq!(view.lock().unwrap().settings.translation_provider, None);
     }
     #[test]
     fn a_sign_in_chooses_its_service_only_when_nobody_was_chosen() {
@@ -3431,6 +3515,17 @@ mod close_tests {
         // Another service answers already: it stays, and there is nothing to save.
         assert!(choose_after_login(&lock, &view, ProviderId::Chatgpt, || panic!("нечего сохранять")).unwrap().is_none());
         assert_eq!(choice(&view.lock().unwrap()), ("claude", false, None));
+    }
+    #[test]
+    fn a_sign_in_to_the_translator_does_not_make_it_answer() {
+        let (lock, view) = (Mutex::new(()), Mutex::new(choosing()));
+        put_service(&mut view.lock().unwrap(), None, None).unwrap();
+        put_translator(&mut view.lock().unwrap(), Some(ProviderId::Claude)).unwrap();
+        let answers = || chosen_service(&view.lock().unwrap().settings);
+        assert!(choose_after_login(&lock, &view, ProviderId::Claude, || panic!("нечего сохранять")).unwrap().is_none());
+        assert_eq!(answers(), None, "человек чинит перевод, а отвечать никого не просил");
+        assert!(choose_after_login(&lock, &view, ProviderId::Chatgpt, || Ok(())).unwrap().is_some());
+        assert_eq!(answers(), Some(ProviderId::Chatgpt), "вход в другой сервис выбирает его, как раньше");
     }
     #[test]
     fn a_connection_is_chosen_with_its_models_like_a_subscription() {
@@ -3485,6 +3580,15 @@ mod close_tests {
         assert_eq!([answer_model(&view.settings, ours).as_deref(), view.settings.claude_model.as_deref()], [Some("coder"), None]);
     }
     #[test]
+    fn a_translator_chosen_while_the_client_refuses_a_model_stays() {
+        let (ours, before) = (ProviderId::Api(3), connected());
+        let mut view = connected();
+        put_model(&mut view, ours, "coder").unwrap();
+        put_translator(&mut view, Some(ProviderId::Antigravity)).unwrap();
+        undo_choice(&mut view.settings, &before.settings, ours);
+        assert_eq!((answer_model(&view.settings, ours).as_deref(), translating_service(&view.settings)), (Some("chat"), Some(ProviderId::Antigravity)));
+    }
+    #[test]
     fn a_model_of_a_connection_that_is_not_saved_goes_back_on_the_disk_too() {
         let (lock, view, written) = (Mutex::new(()), Mutex::new(connected()), Mutex::new(Vec::new()));
         // The connections are written before the settings, and it is the settings that fail.
@@ -3522,16 +3626,23 @@ mod close_tests {
         assert_eq!(line(None), "сервис=никто");
     }
     #[test]
-    fn services_are_checked_only_while_one_is_chosen_or_they_are_shown() {
+    fn services_are_checked_only_while_they_have_work_or_are_shown() {
         let now = Instant::now();
         assert_eq!(check_nap(Some(now), true, now), Duration::ZERO);
         assert_eq!(check_nap(Some(now + Duration::from_secs(5)), true, now), Duration::from_secs(5));
         assert_eq!(check_nap(Some(now + Duration::from_secs(300)), true, now), CHECK_NAP, "долгая пауза делится на части");
         assert_eq!((check_nap(Some(now), false, now), check_nap(None, true, now)), (CHECK_NAP, CHECK_NAP));
+        let all = ProviderId::SUBSCRIPTIONS.to_vec();
+        let checked = |settings: &Settings, shown| all.iter().copied().filter(|provider| checks_allowed(settings, *provider, shown)).collect::<Vec<_>>();
         let mut settings = Settings::defaults(Path::new("C:/test"));
-        assert!(checks_allowed(&settings, false));
+        assert_eq!(checked(&settings, false), all);
         settings.only_transcription = true;
-        assert!(!checks_allowed(&settings, false) && checks_allowed(&settings, true));
+        assert_eq!([checked(&settings, false), checked(&settings, true)], [vec![], all.clone()]);
+        // One of them translates while nobody answers: the others stay out of it.
+        settings.translation_provider = Some("claude".into());
+        assert_eq!([checked(&settings, false), checked(&settings, true)], [vec![ProviderId::Claude], all.clone()]);
+        settings.only_transcription = false;
+        assert_eq!(checked(&settings, false), all);
     }
     #[test]
     fn background_compression_asks_what_the_answer_button_asks() {
@@ -4492,6 +4603,23 @@ mod turn_tests {
         fn show(&self) -> bool {
             apply_links(&mut self.session.lock().unwrap(), &mut self.view.lock().unwrap(), &mut self.links.lock().unwrap())
         }
+        fn settings(&self) -> Settings { self.view.lock().unwrap().settings.clone() }
+        /// A choice as the window makes it. True as in `show`.
+        fn choose(&self, put: impl FnOnce(&mut AppState) -> Result<(), String>) -> bool {
+            let before = self.settings();
+            put(&mut self.view.lock().unwrap()).unwrap();
+            let now = self.settings();
+            self.turns.leave(&before, &now);
+            lift_stops(&mut self.session.lock().unwrap(), &before, &now);
+            self.show()
+        }
+        /// The history is past the threshold of background compression, and listening is on.
+        fn grow_long(&self) {
+            let mut session = self.session.lock().unwrap();
+            // Every phrase is saved with the whole room, so a few long ones are quicker. The last ones are never compressed.
+            for index in 0..20 { session.add_utterance("user", &format!("{index}: {}", "слово ".repeat(if index < 10 { 500 } else { 5 })), Instant::now()).unwrap(); }
+            session.compactor.set_listening(true);
+        }
         /// The id of a phrase said now.
         fn say(&self, text: &str) -> String {
             let mut session = self.session.lock().unwrap();
@@ -4514,10 +4642,8 @@ mod turn_tests {
         let talk = Talk::new();
         talk.say("How are you?");
         let batch = talk.next(ProviderId::Claude).expect("фраза ждёт перевода");
-        talk.view.lock().unwrap().settings.only_transcription = true;
-        talk.turns.leave(ProviderId::Claude);
+        assert!(!talk.choose(|view| put_service(view, None, None)));
         assert!(batch.cancel.load(Ordering::Acquire), "идущий перевод отменён");
-        assert!(!talk.show());
         talk.session.lock().unwrap().finish_translation(&batch, Outcome::Failed(Failure::cancelled())).unwrap();
         assert!(!talk.show());
         assert_eq!(talk.view.lock().unwrap().translation, TranslationView { missed: 1, ..Default::default() });
@@ -4539,13 +4665,14 @@ mod turn_tests {
     #[test]
     fn a_request_never_goes_to_a_service_that_is_no_longer_chosen() {
         // The loop looked at the choice, then another one was made and `leave` found nothing to cancel.
-        let talk = Talk::new();
-        let phrase = talk.say("How are you?");
-        talk.turns.leave(ProviderId::Claude);
-        talk.view.lock().unwrap().settings.provider = "antigravity".into();
-        assert!(talk.next(ProviderId::Claude).is_none(), "его отмену уже никто не поставит");
-        assert_eq!(talk.next(ProviderId::Antigravity).expect("фразу берёт новый сервис").ids, [phrase]);
-        talk.end();
+        for put in [|view: &mut AppState| put_service(view, Some(ProviderId::Antigravity), None), |view: &mut AppState| put_translator(view, Some(ProviderId::Antigravity))] {
+            let talk = Talk::new();
+            let phrase = talk.say("How are you?");
+            talk.choose(put);
+            assert!(talk.next(ProviderId::Claude).is_none(), "его отмену уже никто не поставит");
+            assert_eq!(talk.next(ProviderId::Antigravity).expect("фразу берёт новый сервис").ids, [phrase]);
+            talk.end();
+        }
     }
 
     #[test]
@@ -4554,8 +4681,7 @@ mod turn_tests {
         talk.say("How are you?");
         let batch = talk.next(ProviderId::Claude).expect("фраза ждёт перевода");
         // Claude is silent, and the person turns to Antigravity.
-        put_service(&mut talk.view.lock().unwrap(), Some(ProviderId::Antigravity), None).unwrap();
-        talk.turns.leave(ProviderId::Claude);
+        talk.choose(|view| put_service(view, Some(ProviderId::Antigravity), None));
         assert!(batch.cancel.load(Ordering::Acquire), "молчащий сервис больше не ждут");
         talk.session.lock().unwrap().finish_translation(&batch, Outcome::Failed(Failure::cancelled())).unwrap();
         talk.show();
@@ -4565,13 +4691,200 @@ mod turn_tests {
     }
 
     #[test]
+    fn a_choice_stops_only_the_work_it_takes_away() {
+        use ProviderId::{Antigravity, Chatgpt, Claude};
+        type Put = fn(&mut AppState) -> Result<(), String>;
+        // Who translates, the choice, whether it stops the translation, whether it stops the compression of Claude.
+        let choices: [(&str, Option<ProviderId>, Put, bool, bool); 8] = [
+            ("отвечает и переводит другой", None, |view| put_service(view, Some(Antigravity), None), true, true),
+            ("отвечать и переводить некому", None, |view| put_service(view, None, None), true, true),
+            ("отвечает другой, переводит отдельный", Some(Antigravity), |view| put_service(view, Some(Chatgpt), None), false, true),
+            ("отвечать некому, переводит отдельный", Some(Antigravity), |view| put_service(view, None, None), false, true),
+            ("отдельный теперь и отвечает", Some(Antigravity), |view| put_service(view, Some(Antigravity), None), false, true),
+            ("переводит другой", None, |view| put_translator(view, Some(Antigravity)), true, false),
+            ("переводит снова отвечающий", Some(Antigravity), |view| put_translator(view, None), true, false),
+            ("отвечающий выбран и для перевода", None, |view| put_translator(view, Some(Claude)), false, false),
+        ];
+        for (name, translator, put, translation, compression) in choices {
+            let talk = Talk::new();
+            talk.grow_long();
+            talk.choose(|view| put_translator(view, translator));
+            talk.say("How are you?");
+            let batch = talk.next(translator.unwrap_or(Claude)).expect("фраза ждёт перевода");
+            let (lane, job) = talk.turns.background_job(Claude, BUDGET, || true).expect("история перешла порог");
+            talk.choose(put);
+            assert_eq!([&batch.cancel, &job.cancel].map(|cancel| cancel.load(Ordering::Acquire)), [translation, compression], "{name}");
+            drop(lane);
+            talk.end();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_leaves_the_translation_of_another_service_alone() {
+        let talk = Talk::new();
+        talk.choose(|view| put_translator(view, Some(ProviderId::Antigravity)));
+        talk.say("How are you?");
+        let gate = talk.turns.try_translation(ProviderId::Antigravity).unwrap();
+        let batch = talk.next(ProviderId::Antigravity).expect("переводит отдельный сервис");
+        let answer = tokio::time::timeout(Duration::from_secs(1), talk.turns.hold_for_answer(ProviderId::Claude)).await.expect("ответ не ждёт чужого перевода");
+        assert!(!batch.cancel.load(Ordering::Acquire), "и не отменяет его");
+        let reply = format!("{{\"{}\":\"Как дела?\"}}", batch.ids[0]);
+        talk.session.lock().unwrap().finish_translation(&batch, Outcome::Reply(reply)).unwrap();
+        drop(gate);
+        // The answer is still written, and the next phrase goes.
+        let phrase = talk.say("What time is it?");
+        let _gate = talk.turns.try_translation(ProviderId::Antigravity).expect("сервис перевода свободен");
+        assert_eq!(talk.next(ProviderId::Antigravity).expect("фраза не ждёт конца ответа").ids, [phrase]);
+        drop(answer);
+        talk.end();
+    }
+
+    #[tokio::test]
+    async fn another_translator_takes_the_phrases_during_an_answer() {
+        let talk = Talk::new();
+        let phrase = talk.say("How are you?");
+        let gate = talk.turns.try_translation(ProviderId::Claude).unwrap();
+        let batch = talk.next(ProviderId::Claude).expect("фраза ждёт перевода");
+        let answer = tokio::spawn({ let turns = talk.turns.clone(); async move { turns.hold_for_answer(ProviderId::Claude).await } });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        talk.choose(|view| put_translator(view, Some(ProviderId::Antigravity)));
+        drop(gate);
+        talk.session.lock().unwrap().finish_translation(&batch, Outcome::Failed(Failure::cancelled())).unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(1), answer).await.expect("Claude отвечает").unwrap();
+        talk.show();
+        let _gate = talk.turns.try_translation(ProviderId::Antigravity).expect("сервис перевода свободен");
+        assert_eq!(talk.next(ProviderId::Antigravity).expect("фраза не ждёт конца ответа").ids, [phrase]);
+        drop(answer);
+        talk.end();
+    }
+
+    #[test]
+    fn phrases_wait_for_a_choice_once_the_translator_is_gone() {
+        let talk = Talk::new();
+        talk.choose(|view| put_translator(view, Some(ProviderId::Antigravity)));
+        talk.say("How are you?");
+        let batch = talk.next(ProviderId::Antigravity).expect("фраза ждёт перевода");
+        // As `Settings::forget_gone` leaves it.
+        assert!(!talk.choose(|view| { view.settings.translation_provider = Some("nobody".into()); Ok(()) }));
+        assert!(batch.cancel.load(Ordering::Acquire));
+        talk.session.lock().unwrap().finish_translation(&batch, Outcome::Failed(Failure::cancelled())).unwrap();
+        // Claude works, but it was not asked to translate: it gets nothing by itself, by "Продолжить" or by "Перевести".
+        talk.say("What time is it?");
+        talk.session.lock().unwrap().resume_translation(&talk.room_id).unwrap();
+        talk.session.lock().unwrap().translate_missed(&talk.room_id).unwrap();
+        talk.show();
+        assert_eq!([ProviderId::Claude, ProviderId::Antigravity].map(|provider| talk.next(provider).is_none()), [true; 2]);
+        assert_eq!(talk.view.lock().unwrap().translation, TranslationView { missed: 2, ..Default::default() });
+        // The person chooses: new phrases go, the missed ones wait for the button.
+        assert!(talk.choose(|view| put_translator(view, None)));
+        let phrase = talk.say("See you tomorrow");
+        assert_eq!(talk.next(ProviderId::Claude).expect("новая фраза уходит").ids, [phrase]);
+        talk.end();
+    }
+
+    #[test]
+    fn a_translator_of_its_own_works_while_nobody_answers() {
+        let talk = Talk::new();
+        talk.choose(|view| put_service(view, None, None));
+        assert!(talk.choose(|view| put_translator(view, Some(ProviderId::Antigravity))), "перевод больше не ждёт");
+        let phrase = talk.say("How are you?");
+        assert!(talk.next(ProviderId::Claude).is_none());
+        assert_eq!(talk.next(ProviderId::Antigravity).expect("переводит отдельный сервис").ids, [phrase]);
+        assert!(compaction_service(&talk.view.lock().unwrap()).is_none(), "сжимать историю не для кого");
+        talk.end();
+    }
+
+    #[test]
+    fn translation_waits_for_its_own_service_and_not_for_the_one_that_answers() {
+        let talk = Talk::new();
+        talk.choose(|view| put_translator(view, Some(ProviderId::Antigravity)));
+        let is_silent = |provider| talk.links.lock().unwrap().of(provider).request_done(Err(&Failure::unavailable("Нет связи")), Instant::now());
+        let works = |provider| {
+            let mut links = talk.links.lock().unwrap();
+            let check = links.of(provider).check_started(false);
+            links.of(provider).check_done(&check, Ok(()), Instant::now());
+        };
+        let waiting = || talk.view.lock().unwrap().translation.waiting.clone();
+        is_silent(ProviderId::Claude);
+        assert_eq!((talk.show(), waiting()), (false, None));
+        talk.say("How are you?");
+        assert!(talk.session.lock().unwrap().translator.ready(ProviderId::Antigravity));
+        // Its compression has waited for Claude, and nobody else would wake it.
+        works(ProviderId::Claude);
+        assert_eq!([talk.show(), talk.show()], [true, false]);
+        is_silent(ProviderId::Antigravity);
+        assert_eq!((talk.show(), waiting().as_deref()), (false, Some("Перевод ждёт: Antigravity не отвечает")));
+        works(ProviderId::Antigravity);
+        assert_eq!((talk.show(), waiting()), (true, None));
+        talk.end();
+    }
+
+    #[tokio::test]
+    async fn a_compression_waits_only_for_a_translation_in_its_own_service() {
+        let talk = Talk::new();
+        talk.grow_long();
+        // Antigravity takes one request at a time. It answers, and Claude translates.
+        talk.choose(|view| put_service(view, Some(ProviderId::Antigravity), None));
+        talk.choose(|view| put_translator(view, Some(ProviderId::Claude)));
+        talk.say("How are you?");
+        let compress = || talk.turns.background_job(ProviderId::Antigravity, BUDGET, || true);
+        let (lane, job) = compress().expect("фраза ждёт другой сервис");
+        assert!(talk.session.lock().unwrap().compaction_may_go_on(&job));
+        // From now on Antigravity translates too: the next part of the history waits for the phrase.
+        talk.choose(|view| put_translator(view, None));
+        assert!(!talk.session.lock().unwrap().compaction_may_go_on(&job));
+        talk.session.lock().unwrap().finish_compaction(&job, Ok(()));
+        drop(lane);
+        assert!(compress().is_none());
+        // With another translator an empty try wakes nobody: the phrase waits for Claude, busy with a check, and the
+        // two loops would bring each other back without end.
+        talk.choose(|view| put_translator(view, Some(ProviderId::Claude)));
+        talk.session.lock().unwrap().compactor.set_listening(false);
+        let _ = tokio::time::timeout(Duration::from_millis(50), talk.turns.translate.notified()).await;
+        assert!(compress().is_none());
+        assert!(tokio::time::timeout(Duration::from_millis(100), talk.turns.translate.notified()).await.is_err());
+        talk.end();
+    }
+
+    #[test]
+    fn a_stop_goes_only_with_its_own_service_and_its_models() {
+        let talk = Talk::new();
+        talk.grow_long();
+        talk.choose(|view| put_translator(view, Some(ProviderId::Antigravity)));
+        let before = talk.settings();
+        // What changes, whether translation goes on, whether compression does.
+        let changes: [(&str, fn(&mut Settings), bool, bool); 8] = [
+            ("модель того, кто отвечает", |settings| settings.claude_model = Some("opus".into()), false, true),
+            ("отвечает другой", |settings| settings.provider = "chatgpt".into(), false, true),
+            ("отвечать некому", |settings| settings.only_transcription = true, false, true),
+            ("модель для перевода", |settings| settings.antigravity_translation_model = Some("flash".into()), true, false),
+            ("модель того, кто переводит", |settings| settings.antigravity_model = Some("gemini-pro".into()), true, false),
+            ("переводит тот, кто отвечает", |settings| settings.translation_provider = None, true, false),
+            ("переводчика отключили", |settings| settings.translation_provider = Some("nobody".into()), true, false),
+            ("модель третьего сервиса", |settings| settings.chatgpt_model = Some("gpt".into()), false, false),
+        ];
+        for (name, change, translation, compression) in changes {
+            talk.say("How are you?");
+            let batch = talk.next(ProviderId::Antigravity).expect("новая фраза уходит");
+            let (lane, job) = talk.turns.background_job(ProviderId::Claude, BUDGET, || true).expect("история перешла порог");
+            drop(lane);
+            let mut session = talk.session.lock().unwrap();
+            session.finish_translation(&batch, Outcome::Failed(Failure::refused("Кончились деньги на счёте"))).unwrap();
+            session.finish_compaction(&job, Err(Failure::refused("Лимит исчерпан")));
+            let mut now = before.clone();
+            change(&mut now);
+            lift_stops(&mut session, &before, &now);
+            assert_eq!([session.translation_view().stopped.is_none(), session.compaction_view().is_none()], [translation, compression], "{name}");
+            session.translator.resume();
+            session.compactor.start_anew();
+        }
+        talk.end();
+    }
+
+    #[test]
     fn only_a_change_of_the_model_in_use_lifts_the_stops() {
         let talk = Talk::new();
-        {
-            let mut session = talk.session.lock().unwrap();
-            for index in 0..200 { session.add_utterance("user", &format!("{index}: {}", "слово ".repeat(25)), Instant::now()).unwrap(); }
-            session.compactor.set_listening(true);
-        }
+        talk.grow_long();
         let changes: [(&str, fn(&mut Settings)); 4] = [
             ("другая модель для ответов", |settings| settings.claude_model = Some("opus".into())),
             ("другая модель для перевода", |settings| settings.claude_translation_model = Some("haiku".into())),
@@ -4606,9 +4919,10 @@ mod turn_tests {
     async fn a_service_that_is_left_stops_its_compression_and_gets_no_new_one() {
         let (directory, session, turns) = long_room();
         let (lane, job) = turns.background_job(ProviderId::Claude, BUDGET, || true).expect("история перешла порог");
-        turns.leave(ProviderId::Antigravity);
+        let answers = |provider: ProviderId| Settings { provider: provider.code(), ..Settings::defaults(Path::new("C:/test")) };
+        turns.leave(&answers(ProviderId::Antigravity), &answers(ProviderId::Claude));
         assert!(!job.cancel.load(Ordering::Acquire), "чужое сжатие идёт дальше");
-        turns.leave(ProviderId::Claude);
+        turns.leave(&answers(ProviderId::Claude), &answers(ProviderId::Antigravity));
         assert!(job.cancel.load(Ordering::Acquire));
         session.lock().unwrap().finish_compaction(&job, Err(Failure::cancelled()));
         drop(lane);
@@ -4754,6 +5068,7 @@ mod turn_tests {
         current.claude_model = Some("claude-answers".into());
         current.chatgpt_translation_model = Some("gpt-translation".into());
         current.claude_translation_model = Some("claude-translation".into());
+        current.translation_provider = Some("antigravity".into());
         let mut form = Settings::defaults(Path::new("C:/test"));
         form.chatgpt_model = Some("stale".into());
         form.antigravity_model = Some("stale".into());
@@ -4761,7 +5076,7 @@ mod turn_tests {
         form.claude_translation_model = Some("stale".into());
         form.whisper_hint = "Омск".into();
         keep_choice(&mut form, &current);
-        assert_eq!((form.provider.as_str(), form.only_transcription), ("claude", true));
+        assert_eq!((form.provider.as_str(), form.only_transcription, form.translation_provider.as_deref()), ("claude", true, Some("antigravity")));
         assert_eq!([form.chatgpt_model.as_deref(), form.antigravity_model.as_deref(), form.claude_model.as_deref()],
             [Some("gpt-answers"), Some("agy-answers"), Some("claude-answers")]);
         assert_eq!([form.chatgpt_translation_model.as_deref(), form.antigravity_translation_model.as_deref(), form.claude_translation_model.as_deref()],

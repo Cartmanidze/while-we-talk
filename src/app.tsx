@@ -37,6 +37,7 @@ import { chatgptLimit, serviceName } from './provider-connection';
 import type { CardAction } from './card-view';
 import { asksToChoose, cardView } from './recognition';
 import { ModelRows } from './model-rows';
+import { otherTranslator, translatingService, translatorGone } from './translator';
 import { turboCard } from './turbo';
 
 export function App() {
@@ -47,8 +48,8 @@ export function App() {
   const [settingsOnPrograms, setSettingsOnPrograms] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [modelsOpen, setModelsOpen] = useState(false);
-  /** The service the window «Модели» is opened on. null: the chosen one. */
-  const [modelsFocus, setModelsFocus] = useState<ProviderId | null>(null);
+  /** What the window "Модели" is opened on: a service, or the list of who translates. null: the service that answers. */
+  const [modelsFocus, setModelsFocus] = useState<ProviderId | 'translator' | null>(null);
   /** The form of a connection by a key, over the window of models, which closes it too. null: it is closed. */
   const [connectionForm, setConnectionForm] = useState<ApiCode | 'new' | null>(null);
   const [modelsListOpen, setModelsListOpen] = useState(false);
@@ -93,7 +94,7 @@ export function App() {
   // Without a model neither a pause nor a phrase would help, so that is said first.
   const summaryNeedsModel = summarySetup(state);
   const summaryBlockedReason = nobody ? summaryNeedsModel! : roomBlockedReason || (!state.historyTotal ? 'Чтобы подвести итог, добавь в комнату хотя бы одну реплику.' : summaryNeedsModel ?? '');
-  const provider = state.providers[state.settings.provider];
+  const translator = translatingService(state.settings);
   const hasSource = hasAudioSource(state);
   const sound = soundStatus(state);
   const turbo = state.turbo && turboCard(state.turbo);
@@ -110,7 +111,7 @@ export function App() {
   const updateSettings = useCallback((settings: Settings) => run('update_settings', { settings }), [run]);
   const requestAnswer = useCallback((detailed = false) => { if (canAnswer) void run('request_answer', { detailed }); }, [canAnswer, run]);
   async function createRoom() { if (await run('create_room')) setFocusRequest(null); }
-  function openModels(service: ProviderId | null) { setModelsListOpen(false); setControlsOpen(false); setSettingsOpen(false); setTrashOpen(false); setModelsFocus(service); setModelsOpen(true); }
+  function openModels(service: ProviderId | 'translator' | null) { setModelsListOpen(false); setControlsOpen(false); setSettingsOpen(false); setTrashOpen(false); setModelsFocus(service); setModelsOpen(true); }
   function openComponents(programs: boolean) { setControlsOpen(false); setModelsOpen(false); setTrashOpen(false); setSettingsOnPrograms(programs); setSettingsOpen(true); }
   /** A button of a card or of a model's row. */
   function pressCard(action: CardAction) {
@@ -192,7 +193,7 @@ export function App() {
               <div className="room-heading">
                 <RoomHeader key={state.activeRoomId} roomId={state.activeRoomId} title={state.roomTitle} locked={roomLocked} renaming={pending.has('rename_room')} exporting={!connected || pending.has('export_room')} onRename={title => run('rename_room', { title })} onExport={() => exportRoom(state.activeRoomId!)} onDelete={() => setDeleteTarget({ id: state.activeRoomId!, title: state.roomTitle, entryCount: state.historyTotal })} />
                 {/* Listening, an answer and a summary leave the language and translation of the room open. */}
-                <RoomLanguageBar roomId={state.activeRoomId} language={state.roomLanguage} translate={state.roomTranslate} translation={state.translation} nobody={nobody} servicePhase={provider.phase} limits={chatgptLimit(state.translation.stopped, state.limitText) ? openLimits : null} locked={!connected || roomPending} pending={pending} run={run} />
+                <RoomLanguageBar roomId={state.activeRoomId} language={state.roomLanguage} translate={state.roomTranslate} translation={state.translation} servicePhase={translator && state.providers[translator].phase} translator={otherTranslator(state.settings)} translatorGone={translatorGone(state.settings)} onTranslator={() => openModels('translator')} limits={chatgptLimit(state.translation.stopped, state.limitText) ? openLimits : null} locked={!connected || roomPending} pending={pending} run={run} />
               </div>
               <div className="recording-controls">
                 <span className={`listening-status${state.listening ? ' active' : ''}${sound.trouble ? ' trouble' : ''}`} role="status" title={state.recognition ? undefined : state.audioStatus}><span className={`status-dot ${state.listening ? 'online' : ''}`} /><span>{sound.text}{sound.percent && <span aria-hidden="true">: {sound.percent}</span>}</span></span>

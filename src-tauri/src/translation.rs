@@ -137,6 +137,8 @@ pub struct Translator {
     stopped: Option<String>,
     /// The translating service takes no requests now. It belongs to the service, not to the room.
     wait: Option<Wait>,
+    /// Another service translates than the one that answers.
+    apart: bool,
     /// Answers and connection changes that hold each service.
     paused: HashMap<ProviderId, usize>,
     /// How many replies skipped a phrase.
@@ -175,6 +177,8 @@ impl Translator {
     /// The translating service takes no requests now.
     pub fn waits_for_service(&self) -> bool { self.wait.is_some() }
     fn waits_long(&self) -> bool { self.wait.as_ref().is_some_and(|wait| !wait.keep_queue) }
+    /// Whether phrases go to another service than questions do.
+    pub fn set_apart(&mut self, apart: bool) { self.apart = apart; }
     /// «Продолжить»: new phrases are translated again. The missed ones keep waiting for «Перевести».
     pub fn resume(&mut self) {
         self.stopped = None;
@@ -208,6 +212,9 @@ impl Translator {
     pub fn waiting(&self) -> bool {
         self.running.is_some() || !self.live.is_empty() || self.missed_requested
     }
+    /// Translation has work in the service that answers. One that takes one request at a time does it before background
+    /// compression.
+    pub fn goes_first(&self) -> bool { !self.apart && self.waiting() }
     /// Nothing runs, stops or pauses translation, and `provider` takes requests.
     fn may_send(&self, provider: ProviderId) -> bool {
         self.running.is_none() && self.stopped.is_none() && self.wait.is_none() && !self.paused.contains_key(&provider)

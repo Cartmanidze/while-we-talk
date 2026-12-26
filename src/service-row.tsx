@@ -1,20 +1,33 @@
-import { useState, type ReactNode } from 'react';
+import { useState, type KeyboardEvent, type ReactNode } from 'react';
 import { commandPending } from './command-pending';
 import { Icon } from './icons';
 import { chosenService, currentModel, NOBODY, translationModel } from './model-choice';
 import { ModelPicker } from './model-picker';
 import { canCheckNow, connectionOf, connectionPhase, serviceName } from './provider-connection';
 import { ServiceState } from './service-state';
+import { lossOf } from './translator';
 import type { ApiCode, ApiConnection, AppState, ProviderId, ProviderState, RunCommand } from './types';
 
 interface RowProps { state: AppState; connected: boolean; pending: Set<string>; run: RunCommand }
 
+/** A browser chooses a circle by an arrow at once, and the service on the way would get the next answer and the phrases to translate.
+ * As in the quick list, the arrows only walk here, and Enter chooses. A space does it by itself. */
+function walk(event: KeyboardEvent<HTMLInputElement>) {
+  if (event.ctrlKey || event.altKey || event.metaKey) return;
+  const circle = event.currentTarget;
+  const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
+  if (step) {
+    event.preventDefault();
+    const circles = [...circle.closest('[role="radiogroup"]')!.querySelectorAll<HTMLInputElement>('input[type="radio"]:enabled')];
+    circles.at((circles.indexOf(circle) + step) % circles.length)!.focus();
+  } else if (event.key === 'Enter') circle.click();
+}
 /** The circle that says who answers. The words beside it may be pressed too. `id`: null is nobody. */
 export function AnswerChoice({ id, state, connected, pending, run, children }: RowProps & { id: ProviderId | null; children: ReactNode }) {
   const name = `answering-${id ?? 'nobody'}`;
   const closed = !connected || state.busy || state.summaryBusy || (id !== null && !connectionPhase(id, state.providers[id]).canChoose);
   return <label className="service-choice">
-    <input type="radio" name="answering" aria-labelledby={name} aria-describedby={`${name}-state`} checked={chosenService(state.settings) === id} disabled={closed}
+    <input type="radio" name="answering" aria-labelledby={name} aria-describedby={`${name}-state`} checked={chosenService(state.settings) === id} disabled={closed} onKeyDown={walk}
       // `run` drops a second choice while one is being saved. A disabled circle would lose the focus, and the arrows with it.
       aria-disabled={pending.has('choose_service') || undefined} onChange={() => void run('choose_service', { provider: id, modelId: null })} />
     <span><span id={name} className="service-name">{id === null ? NOBODY : serviceName(state.settings, id)}</span><span id={`${name}-state`} className="service-note" role="status">{children}</span></span>
@@ -46,13 +59,13 @@ function ClaudePaidUse({ provider, locked, run }: { provider: ProviderState; loc
 }
 
 /** "Отключить" erases the key, so it asks first. The keyboard waits at "Оставить": a key held for too long presses once more. */
-function Disconnect({ connection, answering, locked, going, onConfirm }: { connection: ApiConnection; answering: boolean; locked: boolean; going: boolean; onConfirm: () => void }) {
+function Disconnect({ connection, loss, locked, going, onConfirm }: { connection: ApiConnection; /** What stops with it. */ loss: string; locked: boolean; going: boolean; onConfirm: () => void }) {
   /** null: not asked yet. After "Оставить" the keyboard goes back to where it was. */
   const [asked, setAsked] = useState<boolean | null>(null);
   if (!asked) return <button className="text-button" type="button" autoFocus={asked === false} disabled={locked} onClick={() => setAsked(true)}>Отключить</button>;
   return <div className="disconnect-question" role="group" aria-label={`Отключить "${connection.name}"?`}
     onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setAsked(false); } }}>
-    <p>{connection.keyed ? 'Ключ сотрётся с этого компьютера.' : 'Приложение забудет это подключение.'}{answering && ' Отвечать будет некому: останется только расшифровка.'}</p>
+    <p>{connection.keyed ? 'Ключ сотрётся с этого компьютера.' : 'Приложение забудет это подключение.'}{loss && ` ${loss}`}</p>
     <button className="button button-primary" type="button" disabled={locked} onClick={onConfirm}>{going ? 'Отключаю...' : 'Отключить'}</button>
     <button autoFocus className="text-button" type="button" disabled={going} onClick={() => setAsked(false)}>Оставить</button>
   </div>;
@@ -109,7 +122,7 @@ export function ServiceRow({ id, state, connected, pending, run, expanded, onExp
         {connection && <>
           {link('Изменить', () => onConnection(connection.code), changing)}
           {connection.page && link('Ключи и расходы', () => void run('open_api_page', { service: connection.service }))}
-          <Disconnect connection={connection} answering={chosenService(state.settings) === id} locked={changing} going={disconnecting} onConfirm={() => void run('disconnect_api', { provider: id })} />
+          <Disconnect connection={connection} loss={lossOf(state.settings, id)} locked={changing} going={disconnecting} onConfirm={() => void run('disconnect_api', { provider: id })} />
         </>}
         {(id === 'chatgpt' ? provider.registered && !provider.authPending : id === 'claude' && offersModels) && link('Войти другим аккаунтом', () => connect(true), loginLocked)}
         {id === 'chatgpt' && provider.connected && !provider.authPending && link('Выйти', () => void run('sign_out_chatgpt'), loginLocked)}

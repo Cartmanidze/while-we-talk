@@ -243,7 +243,7 @@ mockIPC(async (command, payload) => {
       // As update_settings in lib.rs: who answers, the models and the window's look have commands of their own. A browser
       // check of this proves nothing about the backend; the Rust test the_choice_never_comes_from_the_settings_form does.
       const previous = state.settings;
-      state.settings = { ...(args.settings as AppState['settings']), provider: previous.provider, onlyTranscription: previous.onlyTranscription, connections: previous.connections, chatgptModel: previous.chatgptModel, antigravityModel: previous.antigravityModel, claudeModel: previous.claudeModel,
+      state.settings = { ...(args.settings as AppState['settings']), provider: previous.provider, onlyTranscription: previous.onlyTranscription, translationProvider: previous.translationProvider, connections: previous.connections, chatgptModel: previous.chatgptModel, antigravityModel: previous.antigravityModel, claudeModel: previous.claudeModel,
         chatgptTranslationModel: previous.chatgptTranslationModel, antigravityTranslationModel: previous.antigravityTranslationModel, claudeTranslationModel: previous.claudeTranslationModel,
         hideFromCapture: previous.hideFromCapture, windowOpacity: previous.windowOpacity, loneKeys: previous.loneKeys, answerOut: previous.answerOut };
       break;
@@ -299,6 +299,14 @@ mockIPC(async (command, payload) => {
       if (isApi(id)) connectionOf(state.settings, id)!.translationModel = modelId; else state.settings[`${id}TranslationModel`] = modelId;
       break;
     }
+    // As choose_translator in lib.rs: who answers stays, and an answer on its way does not mind. A stop of the one before is lifted.
+    case 'choose_translator': {
+      const id = args.provider as ProviderId | null;
+      if (id !== null && !serviceIds(state.settings).includes(id)) throw new Error('Этого подключения больше нет');
+      state.settings.translationProvider = id;
+      Object.assign(state.translation, { stopped: null, waiting: null });
+      break;
+    }
     case 'update_window_appearance':
       state.settings.hideFromCapture = Boolean(args.hideFromCapture);
       state.settings.windowOpacity = Number(args.windowOpacity);
@@ -337,7 +345,7 @@ mockIPC(async (command, payload) => {
         Object.assign(provider, { connected: true, authPending: false, budgetConfirmed: false, models: [{ id: `${id}-test`, name: names[id] }], selectedModel: `${id}-test` });
         if (id === 'chatgpt') provider.registered = true;
         // As choose_after_login in lib.rs.
-        if (state.settings.onlyTranscription) Object.assign(state.settings, { provider: id, onlyTranscription: false });
+        if (state.settings.onlyTranscription && state.settings.translationProvider !== id) Object.assign(state.settings, { provider: id, onlyTranscription: false });
         if (id === 'claude') { provider.extraUsage = 'unknown'; provider.overageSeen = false; hearExtraUsage(provider); }
         void publish();
       }, authDelays.get(id) ?? 120);
@@ -386,6 +394,7 @@ mockIPC(async (command, payload) => {
       state.settings.connections = state.settings.connections.filter(connection => connection.code !== id);
       delete state.providers[id]; forced.delete(id);
       if (state.settings.provider === id) Object.assign(state.settings, { provider: 'chatgpt', onlyTranscription: true });
+      if (state.settings.translationProvider === id) state.settings.translationProvider = 'nobody';
       break;
     }
     case 'open_provider_usage': break;

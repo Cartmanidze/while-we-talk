@@ -42,7 +42,7 @@ function dialog(value, extra = {}) {
 function row(id, value, extra = {}) {
   return renderToStaticMarkup(createElement(ServiceRow, { id, state: value, connected: true, pending: new Set(), run, expanded: true, onExpand: nothing, onPrograms: nothing, onConnection: nothing, ...extra }));
 }
-const text = html => html.replace(/<option[^]*?<\/option>/g, '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+const text = html => html.replace(/<option[^]*?<\/option>/g, '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').replaceAll('&quot;', '"').trim();
 /** The button with these words, or null. */
 function button(html, words) {
   const found = [...html.matchAll(/<button([^>]*)>([^]*?)<\/button>/g)].find(([, , inside]) => text(inside) === words);
@@ -72,6 +72,40 @@ test('the window says who answers, in the order of the list, and does nothing by
   value.settings.onlyTranscription = false;
   assert.equal(calls, 0); assert.deepEqual(value, before);
   assert.doesNotMatch(html, /type="password"|type="email"/);
+});
+
+test('under the services stands who translates, and what goes where', () => {
+  const value = withKey();
+  const translator = (extra = {}) => select(dialog(value, extra), 'Кто переводит');
+  const all = ['Тот же, кто отвечает', 'Claude Code', 'ChatGPT', 'Antigravity', 'Работа'];
+  assert.deepEqual(translator(), { disabled: false, options: all, chosen: 'Тот же, кто отвечает', closed: [] });
+  assert.ok(text(dialog(value)).endsWith('Подключить по API Кто переводит Фразы для перевода, ответы, итоги и сжатие уходят в "Antigravity".'));
+  value.settings.translationProvider = 'claude';
+  assert.equal(translator().chosen, 'Claude Code');
+  assert.ok(text(dialog(value)).endsWith('в "Claude Code" уходит каждая новая фраза и до шести предыдущих. Ответы, итоги и сжатие - в "Antigravity".'));
+  // The translator was removed: that is not a choice, the person makes one.
+  value.settings.translationProvider = 'nobody';
+  assert.deepEqual(translator(), { disabled: false, options: ['Выбери, кто переводит', ...all], chosen: 'Выбери, кто переводит', closed: ['Выбери, кто переводит'] });
+  // An answer on its way does not mind the choice, and a choice being saved keeps the keyboard here.
+  Object.assign(value, { busy: true });
+  assert.equal(translator().disabled, false);
+  assert.deepEqual([translator({ connected: false }).disabled, translator({ pending: new Set(['choose_translator']) }).disabled], [true, false]);
+  assert.match(dialog(value, { pending: new Set(['choose_translator']) }), /<select[^>]*id="translator"[^>]*aria-disabled="true"/);
+});
+
+test('a service that lacks something cannot be chosen to translate, and the list says why', () => {
+  const value = withKey({ phase: 'signedOut' }); value.settings.translationProvider = 'claude';
+  Object.assign(value.providers.chatgpt, { phase: 'missing' });
+  const lacks = ['ChatGPT - не найден', 'Работа - ключ не принят'];
+  assert.deepEqual(select(dialog(value), 'Кто переводит'), { disabled: false, options: ['Тот же, кто отвечает', 'Claude Code', lacks[0], 'Antigravity', lacks[1]], chosen: 'Claude Code', closed: lacks });
+  for (const phase of phases) {
+    Object.assign(value.providers.claude, { phase });
+    const { chosen, closed } = select(dialog(value), 'Кто переводит');
+    const { canChoose, label } = connectionPhase('claude', value.providers.claude);
+    // The chosen one stays chosen whatever happens to it.
+    const words = canChoose ? 'Claude Code' : `Claude Code - ${label[0].toLowerCase()}${label.slice(1)}`;
+    assert.deepEqual([chosen, closed.includes(words)], [words, !canChoose], phase);
+  }
 });
 
 test('one row is open: the one the window was opened on, else the service that answers', () => {

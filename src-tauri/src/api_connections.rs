@@ -176,9 +176,7 @@ impl Desk<'_> {
                 return Err(providers::GONE.into());
             }
             view.settings.connections.retain(|known| known.id != id);
-            if view.settings.last_service().is_none() {
-                view.settings.nobody_answers();
-            }
+            view.settings.forget_gone();
             Ok(())
         };
         // The key goes first: whatever the disk refuses after that, no key is left behind.
