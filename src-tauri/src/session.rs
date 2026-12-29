@@ -109,14 +109,16 @@ impl RoomSession {
         if added { self.save()?; }
         Ok(added)
     }
-    /// A phrase of speech decoded in `language`. In a room that translates it waits for a translation.
+    /// A phrase of speech that `began` then, decoded in `language`. In a room that translates it waits for a translation.
     /// `shown` runs once the phrase is in the room in memory and before the room is written: the window is told
     /// there. Translation learns about the phrase after the write, also when the write fails (the error is returned).
     /// Returns whether the phrase was new: empty or invalid speech is ignored and `shown` does not run for it.
-    pub fn add_speech_shown(&mut self, source: &str, text: &str, language: &str, when: Instant,
+    pub fn add_speech_shown(&mut self, source: &str, text: &str, language: &str, began: Instant,
         shown: impl FnOnce(&RoomSession)) -> Result<bool, String> {
-        let translate = self.room.as_ref().ok_or("Сначала создай или открой комнату")?.translate;
-        let Some(id) = self.conversation.add_speech(source, text, language, translate, when) else { return Ok(false); };
+        let room = self.room.as_ref().ok_or("Сначала создай или открой комнату")?;
+        // The memory and the mark of the shown screenshots count the first entries, so none may come among those.
+        let settled = room.memory_through.max(room.screenshots_through).max(self.compactor.retelling());
+        let Some(id) = self.conversation.add_speech(source, text, language, room.translate, began, settled) else { return Ok(false); };
         self.refresh();
         self.showing = Some(id.clone());
         shown(self);
@@ -130,8 +132,8 @@ impl RoomSession {
     }
     /// A phrase of speech that nobody waits to see: straight into the room and to disk.
     #[cfg(test)]
-    pub fn add_speech(&mut self, source: &str, text: &str, language: &str, when: Instant) -> Result<bool, String> {
-        self.add_speech_shown(source, text, language, when, |_| {})
+    pub fn add_speech(&mut self, source: &str, text: &str, language: &str, began: Instant) -> Result<bool, String> {
+        self.add_speech_shown(source, text, language, began, |_| {})
     }
     /// The speech language of the open room `room_id`. Phrases decoded after this use it.
     pub fn set_language(&mut self, room_id: &str, language: SpeechLanguage) -> Result<(), String> {
@@ -243,17 +245,19 @@ impl RoomSession {
     fn open_room(&mut self, room_id: &str) -> Result<&mut Room, String> {
         self.room.as_mut().filter(|room| room.id == room_id).ok_or_else(|| ROOM_CHANGED.to_string())
     }
-    /// Saves the picture next to the room and adds the screenshot to its history.
-    pub fn add_screenshot(&mut self, png: &[u8]) -> Result<(), String> {
+    /// Saves the picture `taken` then next to the room and adds the screenshot to its history.
+    pub fn add_screenshot(&mut self, png: &[u8], taken: Instant) -> Result<(), String> {
         let id = self.room.as_ref().ok_or("Сначала создай или открой комнату")?.id.clone();
         let name = self.store.save_screenshot(&id, png)?;
-        self.conversation.add_screenshot(&name);
+        self.conversation.add_screenshot(&name, taken);
         self.save()
     }
-    /// A model has seen the screenshots among the first `through` entries. The next save keeps this.
-    pub fn screenshots_shown(&mut self, through: usize) {
-        let length = self.conversation.entries().len();
-        if let Some(room) = self.room.as_mut() { room.screenshots_through = room.screenshots_through.max(through.min(length)); }
+    /// A model has seen the screenshots up to the entry `last`. The next save keeps this.
+    /// By its id and not by its place: a phrase that came since then may stand above it.
+    pub fn screenshots_shown(&mut self, last: &str) {
+        let Some(room) = self.room.as_mut() else { return; };
+        let through = room.entries.iter().rposition(|entry| entry.id == last).map_or(0, |place| place + 1);
+        room.screenshots_through = room.screenshots_through.max(through);
     }
     pub fn add_answer(&mut self, answer: AnswerState) -> Result<(), String> {
         let room = self.room.as_mut().ok_or("Комната не открыта")?;
@@ -270,6 +274,12 @@ impl RoomSession {
         self.save()?;
         self.compactor.start_anew();
         Ok(())
+    }
+    /// Saves what the button has retold of `copy`, the open room as it was when the request began. A phrase that came since
+    /// then may stand among the retold ones: such a memory is without it, so it serves that request alone.
+    pub fn save_button_compaction(&mut self, copy: &Room, checkpoint: MemoryCheckpoint) -> Result<(), String> {
+        if !self.room.as_ref().is_some_and(|open| open.begins_like(copy, checkpoint.through)) { return Ok(()); }
+        self.set_memory(checkpoint.memory, checkpoint.through)
     }
     pub fn set_summary(&mut self, text: String, through: usize) -> Result<(), String> {
         let room = self.room.as_mut().ok_or("Комната не открыта")?;
@@ -324,6 +334,62 @@ mod tests {
         drop(session);
         cleanup(path);
     }
+    fn place(session: &RoomSession, text: &str) -> usize {
+        session.room.as_ref().unwrap().entries.iter().position(|entry| entry.text == text).unwrap()
+    }
+    #[test]
+    fn a_late_phrase_stays_below_what_is_retold_and_what_is_being_retold() {
+        let path = std::env::temp_dir().join(format!("sobesednik-compaction-{:032x}", rand::random::<u128>()));
+        // It began before everything in the room, so only the compression keeps it from the top.
+        let began = Instant::now();
+        let mut session = long_room(&path);
+        let job = session.next_compaction(ProviderId::Claude, false, 52_428).expect("история перешла порог");
+        session.add_speech("system", "Пока идёт сжатие", "ru", began).unwrap();
+        assert_eq!(place(&session, "Пока идёт сжатие"), job.target);
+        session.save_compaction(&job, MemoryCheckpoint { memory: "Пересказ".into(), through: job.target }).unwrap();
+        session.finish_compaction(&job, Ok(()));
+        // The one that began earlier still may go above the first phrase, but not among the retold.
+        session.add_speech("system", "После сжатия", "ru", began - Duration::from_secs(1)).unwrap();
+        assert_eq!((place(&session, "После сжатия"), place(&session, "Пока идёт сжатие")), (job.target, job.target + 1));
+        drop(session);
+        cleanup(path);
+    }
+    #[test]
+    fn the_button_saves_no_memory_in_which_a_phrase_that_came_meanwhile_would_count_as_retold() {
+        let path = std::env::temp_dir().join(format!("sobesednik-compaction-{:032x}", rand::random::<u128>()));
+        let began = Instant::now();
+        let mut session = RoomSession::new(RoomStore::open(path.clone()).unwrap());
+        session.create().unwrap();
+        for index in 0..4 { session.add_utterance("user", &format!("Реплика {index}"), began + Duration::from_secs(1)).unwrap(); }
+        // The room as it was when the request began.
+        let copy = session.room.clone().unwrap();
+        let retold = |text: &str, through| MemoryCheckpoint { memory: text.into(), through };
+        let memory = |session: &RoomSession| { let room = session.room.as_ref().unwrap(); (room.memory.clone(), room.memory_through) };
+        session.add_speech("microphone", "Новая фраза", "ru", began + Duration::from_secs(2)).unwrap();
+        session.save_button_compaction(&copy, retold("Одна реплика", 1)).unwrap();
+        assert_eq!(memory(&session), ("Одна реплика".into(), 1));
+        // It goes right below the retold one, above the others that the request has.
+        session.add_speech("system", "Ранняя фраза", "ru", began).unwrap();
+        assert_eq!(place(&session, "Ранняя фраза"), 1);
+        session.save_button_compaction(&copy, retold("Три реплики", 3)).unwrap();
+        assert_eq!(memory(&session), ("Одна реплика".into(), 1));
+        drop(session);
+        cleanup(path);
+    }
+    #[test]
+    fn a_compression_of_another_room_does_not_hold_the_phrases_of_this_one() {
+        let path = std::env::temp_dir().join(format!("sobesednik-compaction-{:032x}", rand::random::<u128>()));
+        let mut session = long_room(&path);
+        let job = session.next_compaction(ProviderId::Claude, false, 52_428).expect("история перешла порог");
+        session.create().unwrap();
+        let began = Instant::now();
+        session.add_speech("microphone", "Угу", "ru", began + Duration::from_secs(5)).unwrap();
+        session.add_speech("system", "Длинный вопрос", "ru", began).unwrap();
+        assert_eq!((place(&session, "Длинный вопрос"), place(&session, "Угу")), (0, 1));
+        session.finish_compaction(&job, Ok(()));
+        drop(session);
+        cleanup(path);
+    }
     #[test]
     fn a_memory_that_the_button_saved_lets_the_background_compression_go_again() {
         let path = std::env::temp_dir().join(format!("sobesednik-compaction-{:032x}", rand::random::<u128>()));
@@ -352,6 +418,7 @@ mod tests {
         drop(session);
         cleanup(path);
     }
+    fn last(session: &RoomSession) -> String { session.room.as_ref().unwrap().entries.last().unwrap().id.clone() }
     fn unseen(session: &RoomSession) -> Vec<Vec<u8>> {
         let room = session.room.as_ref().unwrap();
         room.unseen_screenshots().into_iter().map(|(_, name)| session.store.read_screenshot(&room.id, name).unwrap()).collect()
@@ -547,10 +614,10 @@ mod tests {
     fn a_screenshot_is_saved_with_its_room_and_survives_a_restart() {
         let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
         let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());
-        assert!(session.add_screenshot(b"\x89PNG without a room").is_err());
+        assert!(session.add_screenshot(b"\x89PNG without a room",Instant::now()).is_err());
         session.create().unwrap();let id=session.room.as_ref().unwrap().id.clone();
         session.add_utterance("user","Что на экране?",Instant::now()).unwrap();
-        session.add_screenshot(b"\x89PNG first").unwrap();
+        session.add_screenshot(b"\x89PNG first",Instant::now()).unwrap();
         let shot=session.conversation.entries()[1].clone();
         assert_eq!(shot.source,"screenshot");
         assert_eq!(session.store.read_screenshot(&id,shot.image.as_deref().unwrap()).unwrap(),b"\x89PNG first");
@@ -564,13 +631,13 @@ mod tests {
         let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
         let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());session.create().unwrap();
         let id=session.room.as_ref().unwrap().id.clone();
-        session.add_screenshot(b"first").unwrap();
+        session.add_screenshot(b"first",Instant::now()).unwrap();
         assert_eq!(unseen(&session),[b"first".to_vec()]);
         // The answer is asked with what the room holds at that moment.
         // A screenshot taken while the answer is written waits for the next request.
-        let asked=session.conversation.entries().len();
-        session.add_screenshot(b"second").unwrap();
-        session.screenshots_shown(asked);
+        let asked=last(&session);
+        session.add_screenshot(b"second",Instant::now()).unwrap();
+        session.screenshots_shown(&asked);
         session.add_answer(AnswerState { text: "Ответ".into(), ..Default::default() }).unwrap();
         assert_eq!(unseen(&session),[b"second".to_vec()]);
         drop(session);
@@ -579,17 +646,35 @@ mod tests {
         drop(session);cleanup(path);
     }
     #[test]
+    fn a_phrase_that_goes_above_a_seen_screenshot_does_not_show_it_again() {
+        let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
+        let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());session.create().unwrap();
+        let began=Instant::now();
+        session.add_screenshot(b"first",began+Duration::from_secs(1)).unwrap();
+        let asked=last(&session);
+        // While the answer is written comes the text of a phrase that was said before the screenshot, and one more screenshot.
+        session.add_speech("system","Посмотри на экран","ru",began).unwrap();
+        assert_eq!(place(&session,"Посмотри на экран"),0);
+        session.add_screenshot(b"second",began+Duration::from_secs(2)).unwrap();
+        session.screenshots_shown(&asked);
+        assert_eq!(unseen(&session),[b"second".to_vec()]);
+        // Without an answer in the history nothing but the mark itself keeps the next phrase below.
+        session.add_speech("system","И сюда","ru",began).unwrap();
+        assert_eq!(unseen(&session),[b"second".to_vec()]);
+        drop(session);cleanup(path);
+    }
+    #[test]
     fn the_mark_of_shown_screenshots_moves_only_forward_and_stays_in_the_history() {
         let path=std::env::temp_dir().join(format!("sobesednik-session-{:032x}",rand::random::<u128>()));
         let mut session=RoomSession::new(RoomStore::open(path.clone()).unwrap());session.create().unwrap();
-        session.add_screenshot(b"first").unwrap();
-        session.screenshots_shown(1);
-        // A request that saw less does not bring a picture back.
-        session.screenshots_shown(0);
+        session.add_utterance("user","Что на экране?",Instant::now()).unwrap();
+        let before=last(&session);
+        session.add_screenshot(b"first",Instant::now()).unwrap();
+        session.screenshots_shown(&last(&session));
+        // A request that saw less does not bring a picture back, nor does one about an entry that is not here.
+        for other in [before.as_str(),"404"] { session.screenshots_shown(other); }
         assert!(unseen(&session).is_empty());
-        // A mark past the history would keep the room from saving.
-        session.screenshots_shown(5);
-        assert_eq!(session.room.as_ref().unwrap().screenshots_through,1);
+        assert_eq!(session.room.as_ref().unwrap().screenshots_through,2);
         session.add_answer(AnswerState { text: "Ответ".into(), ..Default::default() }).unwrap();
         drop(session);cleanup(path);
     }

@@ -546,10 +546,10 @@ Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
     await publish();
   },
   // A transcribed phrase from either source, optionally at a given time and in a given language.
-  // In a room that translates it waits for its translation.
-  speech: async (source: 'microphone' | 'system', text: string, at?: string, language?: 'ru' | 'en') => {
+  // In a room that translates it waits for its translation. `above`: how many of the last entries began after it.
+  speech: async (source: 'microphone' | 'system', text: string, at?: string, language?: 'ru' | 'en', above = 0) => {
     const room = current();
-    room.entries.push({ id: `speech-${room.entries.length}`, source, text, at: at ?? new Date().toISOString(),
+    room.entries.splice(room.entries.length - above, 0, { id: `speech-${room.entries.length}`, source, text, at: at ?? new Date().toISOString(),
       ...(language ? { language } : {}), ...(language && room.translate ? { awaitingTranslation: true } : {}) });
     await publish();
   },

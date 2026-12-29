@@ -95,6 +95,12 @@ impl Room {
         if title.is_empty() || title.chars().count() > 120 { return Err("Название должно содержать от 1 до 120 символов".into()); }
         self.title = title; self.title_manual = true; self.updated_at = now(); Ok(())
     }
+    /// Whether the first `through` entries are those of `copy`, which was taken earlier. Entries only join the history, so
+    /// the last of them tells: with one more above it, it would not stand in its place.
+    pub fn begins_like(&self, copy: &Room, through: usize) -> bool {
+        let (Some(ours), Some(theirs)) = (self.entries.get(..through), copy.entries.get(..through)) else { return false; };
+        self.id == copy.id && ours.last().map(|entry| &entry.id) == theirs.last().map(|entry| &entry.id)
+    }
     /// The screenshots no model has seen yet: their places in the history and their pictures.
     pub fn unseen_screenshots(&self) -> Vec<(usize, &str)> {
         self.entries.iter().enumerate().skip(self.screenshots_through)

@@ -630,7 +630,7 @@ fn room_with_a_screenshot() -> (rooms::Room, Arc<rooms::RoomStore>, PathBuf) {
     let folder = std::env::temp_dir().join(format!("while-we-talk-shot-{:032x}", rand::random::<u128>()));
     let mut session = RoomSession::new(rooms::RoomStore::open(folder.clone()).unwrap());
     session.create().unwrap();
-    session.add_screenshot(b"picture").unwrap();
+    session.add_screenshot(b"picture", Instant::now()).unwrap();
     (session.room.clone().unwrap(), session.store.clone(), folder)
 }
 

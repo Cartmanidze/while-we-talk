@@ -558,6 +558,7 @@ impl Backend {
     /// Ctrl+Alt+S: a picture of the screen goes into the open room, then the window comes forward.
     fn take_screenshot(&self, app: &tauri::AppHandle) {
         if self.screenshot_busy.swap(true, Ordering::AcqRel) { return; }
+        let taken = Instant::now();
         let result = (|| -> Result<(), String> {
             if self.session.lock().unwrap().room.is_none() {
                 return Err("Чтобы сохранить снимок экрана, открой комнату или создай новую: Ctrl+Alt+N".into());
@@ -565,7 +566,7 @@ impl Backend {
             let png = screenshot::take()?;
             let mut session = self.session.lock().unwrap();
             if self.closing.load(Ordering::Acquire) { return Ok(()); }
-            let saved = session.add_screenshot(&png);
+            let saved = session.add_screenshot(&png, taken);
             self.sync_saved_room(&session, saved)
         })();
         self.screenshot_busy.store(false, Ordering::Release);
@@ -2040,7 +2041,7 @@ fn show_phrase(this: &Backend, app: &tauri::AppHandle, heard: early::Heard, wait
         // the one to the other, so translation and compression cannot come in between.
         // `emit` only hands the state to the window. It must never wait for the main thread
         // here: a command of the window may be waiting for this very lock.
-        let saved = room.add_speech_shown(source, &text, &result.language, phrase.speech_end, |room| {
+        let saved = room.add_speech_shown(source, &text, &result.language, phrase.started_at, |room| {
             this.sync_room(room);
             let after = phrase.speech_end.elapsed();
             this.view.lock().unwrap().audio_status = format!("Последняя фраза появилась через {:.2} с", after.as_secs_f64());
@@ -2343,8 +2344,8 @@ fn begin_generation(app: tauri::AppHandle, this: Arc<Backend>, summary: bool, de
             let saved = if summary {
                 session.set_summary(answer.text, through)
             } else {
-                // Screenshots taken while the answer was written come after `through` and wait for the next one.
-                if shots.seen { session.screenshots_shown(through); }
+                // Screenshots taken while the answer was written come after the last entry of the request and wait for the next one.
+                if let (true, Some(last)) = (shots.seen, room.entries.last()) { session.screenshots_shown(&last.id); }
                 let first_ms = this.view.lock().unwrap().answer.first_token_ms;
                 session.add_answer(AnswerState { text: answer.text, model: Some(answer.model), streaming: false,
                     first_token_ms: first_ms, total_ms: Some(started.elapsed().as_secs_f64() * 1000.0), left_out: unseen })
@@ -2451,10 +2452,10 @@ fn go_with_less(card: &mut ProviderState, model: Option<&str>, failure: &Failure
 }
 
 /// The memory of `room` as it is saved now: the background compression moves it on while a request is made.
-/// `room` is the copy taken when the request began, so a memory of another room or of later entries is not for it.
+/// `room` is the copy taken when the request began, so a memory of another room or of entries that came since is not for it.
 fn saved_memory(session: &Mutex<RoomSession>, room: &rooms::Room) -> context::MemoryCheckpoint {
     let session = session.lock().unwrap();
-    let saved = session.room.as_ref().filter(|open| open.id == room.id && open.memory_through <= room.entries.len()).unwrap_or(room);
+    let saved = session.room.as_ref().filter(|open| open.begins_like(room, open.memory_through)).unwrap_or(room);
     context::MemoryCheckpoint { memory: saved.memory.clone(), through: saved.memory_through }
 }
 
@@ -2486,7 +2487,7 @@ async fn prepare_context(this: &Arc<Backend>, app: &tauri::AppHandle, provider: 
         |checkpoint| {
             let mut session = this.session.lock().unwrap();
             check_generation(this, cancel)?;
-            let saved = session.set_memory(checkpoint.memory, checkpoint.through);
+            let saved = session.save_button_compaction(room, checkpoint);
             this.sync_saved_room(&session, saved).map_err(Failure::refused)
         },
         || cancel.load(Ordering::Acquire) || this.closing.load(Ordering::Acquire),
@@ -4207,6 +4208,29 @@ mod chat_tests {
     }
 
     #[test]
+    fn a_memory_of_a_phrase_that_the_request_has_not_is_not_for_it() {
+        let (folder, _, mut session) = linked_room();
+        let began = Instant::now();
+        for index in 0..10 { session.add_utterance("user", &format!("Реплика {index}"), Instant::now()).unwrap(); }
+        session.set_memory("Две реплики".into(), 2).unwrap();
+        let asked = session.room.clone().unwrap();
+        let taken = |session: &Mutex<RoomSession>| { let memory = saved_memory(session, &asked); (memory.memory, memory.through) };
+        // While the request is made, the background compression goes on.
+        session.set_memory("Четыре реплики".into(), 4).unwrap();
+        let session = Mutex::new(session);
+        assert_eq!(taken(&session), ("Четыре реплики".into(), 4));
+        // Then a phrase comes above the entries the request has, and the next memory retells it in place of one of them.
+        session.lock().unwrap().add_speech("system", "Ранняя фраза", "ru", began).unwrap();
+        session.lock().unwrap().set_memory("Шесть реплик".into(), 6).unwrap();
+        assert_eq!(taken(&session), ("Две реплики".into(), 2));
+        // Nor is the memory of another room.
+        session.lock().unwrap().create().unwrap();
+        assert_eq!(taken(&session), ("Две реплики".into(), 2));
+        drop(session);
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
     fn a_background_part_refused_as_too_long_goes_again_shorter() {
         let (folder, chats, mut session) = linked_room();
         talk(&mut session, 900_000);
@@ -5224,7 +5248,7 @@ mod screenshot_request_tests {
         let mut session = RoomSession::new(rooms::RoomStore::open(directory.clone()).unwrap());
         session.create().unwrap();
         session.add_utterance("user", "Что на экране?", Instant::now()).unwrap();
-        for picture in ["one", "two", "three", "four"] { session.add_screenshot(picture.as_bytes()).unwrap(); }
+        for picture in ["one", "two", "three", "four"] { session.add_screenshot(picture.as_bytes(), Instant::now()).unwrap(); }
         let room = session.room.clone().unwrap();
         let encoded = |picture: &str| base64::engine::general_purpose::STANDARD.encode(picture);
         let shots = |provider, pictures| screenshots_for(&session.store, &room, provider, pictures);

@@ -22,7 +22,8 @@ export function useHistoryScroll({ roomId, entries, total, visible, focusEntryId
   useLayoutEffect(() => {
     const element = scroll.current;
     if (element && visible && !focusPending && !reading) element.scrollTop = element.scrollHeight;
-  }, [visible, focusPending, reading, tailId, focusRequestId]);
+    // A phrase may also come above the last one: then only the count changes.
+  }, [visible, focusPending, reading, tailId, total, focusRequestId]);
 
   // The history changes height when the note field opens or the window is resized.
   // While the reader follows the conversation, the newest phrase stays in view.

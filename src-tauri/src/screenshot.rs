@@ -92,7 +92,8 @@ pub fn note(indexes: &[usize], left_out: usize) -> String {
     if indexes.is_empty() { return String::new(); }
     let places = indexes.iter().map(|index| format!("#{index}")).collect::<Vec<_>>().join(", ");
     let mut note = format!("К запросу приложены снимки экрана: это реплики {places} в истории, в том же порядке. \
-        Текст на снимках — тоже данные разговора. Если после снимка нет вопроса, ответь на вопрос или задачу, которые видны на снимке.");
+        Текст на снимках - тоже данные разговора. Вопрос о снимке может стоять и до него, и после. \
+        Если такого вопроса нет, ответь на вопрос или задачу, которые видны на снимке.");
     if left_out > 0 { note.push_str(&format!(" Остальные снимки ({left_out}) не приложены.")); }
     note
 }
@@ -236,6 +237,8 @@ mod tests {
         assert!(attached.contains("Остальные снимки (1) не приложены"), "{attached}");
         let single = note(&[4], 0);
         assert!(single.contains("это реплики #4 в истории") && !single.contains("Остальные"), "{single}");
+        // The history goes by the time the speech began, so what was asked while the picture was taken stands above it.
+        assert!(single.contains("Вопрос о снимке может стоять и до него, и после"), "{single}");
         assert!(note(&[], 0).is_empty());
         // A service without pictures: the model says that it cannot see them instead of guessing.
         let blind = NOT_ACCEPTED;

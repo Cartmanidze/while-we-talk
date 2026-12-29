@@ -75,6 +75,8 @@ struct Running {
     room_id: String,
     /// The memory the room must have for the next part to be saved: the one the job began with or its own last part.
     expected: MemoryCheckpoint,
+    /// How many first entries the memory will cover.
+    target: usize,
 }
 
 /// The parts that a silent service failed in a row. The connection has pauses of its own, but a translation that works
@@ -164,9 +166,13 @@ impl Compactor {
         let cancel = Arc::new(AtomicBool::new(false));
         self.serial += 1;
         self.running = Some(Running { serial: self.serial, generation: self.generation, provider, cancel: cancel.clone(),
-            room_id: room_id.to_owned(), expected: memory.clone() });
+            room_id: room_id.to_owned(), expected: memory.clone(), target });
         let limits = Limits::of(prep, entries.len(), budget);
         Some(Job { provider, alone, entries: entries.to_vec(), checkpoint: memory, target, limits, cancel, serial: self.serial })
+    }
+    /// How many first entries of the open room the running job retells. A phrase put among them would count as retold.
+    pub fn retelling(&self) -> usize {
+        self.running.as_ref().filter(|running| running.generation == self.generation).map_or(0, |running| running.target)
     }
     /// Whether a part of `job` may become the memory of the room `room_id`, whose memory is now `memory_now`:
     /// only over the memory the job began with or its own last part. No: the job is cancelled.

@@ -129,7 +129,7 @@ struct Running {
 
 #[derive(Default)]
 pub struct Translator {
-    /// New phrases of the open room in the order they were said. Only they are translated without a click.
+    /// New phrases of the open room in the order their texts came. Only they are translated without a click.
     live: VecDeque<String>,
     /// «Перевести» was pressed: the missed phrases go after the live ones.
     missed_requested: bool,
@@ -230,7 +230,8 @@ impl Translator {
         let by_id: HashMap<&str, &TranscriptEntry> = entries.iter().map(|entry| (entry.id.as_str(), entry)).collect();
         // Translated phrases, phrases given up and phrases that are gone leave the queue.
         self.live.retain(|id| by_id.get(id.as_str()).is_some_and(waiting));
-        let mut candidates: Vec<&TranscriptEntry> = self.live.iter().filter_map(|id| by_id.get(id.as_str()).copied()).collect();
+        // In the order of the conversation: a phrase that began first may get its text, and its place in the queue, last.
+        let mut candidates: Vec<&TranscriptEntry> = entries.iter().filter(|entry| self.live.contains(&entry.id)).collect();
         if candidates.is_empty() && self.missed_requested {
             candidates = entries.iter().filter(waiting).filter(|entry| !self.live.contains(&entry.id)).collect();
             if candidates.is_empty() { self.missed_requested = false; }
@@ -433,6 +434,17 @@ mod tests {
         assert_eq!(finished, Finished { translated: vec![("1".into(), "Один".into())], ..Default::default() });
         apply(&mut entries, &finished);
         assert_eq!(ids(&t.next_batch(ROOM, ProviderId::Claude, &entries).unwrap()), ["2", "3"]);
+    }
+
+    #[test]
+    fn phrases_go_in_the_order_of_the_conversation_and_not_of_their_texts() {
+        let mut t = Translator::default();
+        // The long question began first, and its text came last.
+        let entries = [said(1, "Before"), said(4, "A long question"), said(2, "Yes"), said(3, "I see")];
+        for id in ["1", "2", "3", "4"] { t.phrase_added(id); }
+        let batch = t.next_batch(ROOM, ProviderId::Claude, &entries).unwrap();
+        assert_eq!(ids(&batch), ["1", "4", "2", "3"]);
+        assert!(batch.prompt.find("A long question").unwrap() < batch.prompt.find("Yes").unwrap());
     }
 
     #[test]

@@ -496,6 +496,29 @@ test('new speech keeps the reading position, ignores old pages and resumes follo
   await expect(page.locator('.jump-latest')).toHaveCount(0);
 });
 
+test('a phrase that comes above the last one leaves the last one in view', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 650 });
+  await createRoom(page);
+  await page.evaluate(async () => {
+    for (let number = 1; number <= 12; number++) await window.__SOBESEDNIK_TEST__.speech(number % 2 ? 'system' : 'microphone', `Фраза номер ${number} в разговоре.`);
+  });
+  await page.getByRole('button', { name: 'Начать расшифровку' }).click();
+  const log = page.getByRole('log', { name: 'История комнаты' });
+  const last = log.getByText('Фраза номер 12 в разговоре.', { exact: true });
+  await expect(last).toBeInViewport({ ratio: 1 });
+  // It began before the short reply that is already here, and its text came after it.
+  const above = text => page.evaluate(text => window.__SOBESEDNIK_TEST__.speech('system', text, undefined, undefined, 1), text);
+  await above('Длинный вопрос собеседника. '.repeat(20).trim());
+  await expect(log.locator('[data-entry-id]').nth(-2)).toContainText('Длинный вопрос собеседника.');
+  await expect(last).toBeInViewport({ ratio: 1 });
+  // The one who reads above is told about such a phrase as about any other.
+  await log.evaluate(element => { element.scrollTop = 0; element.dispatchEvent(new Event('scroll')); });
+  await above('Ещё один вопрос.');
+  await page.getByRole('button', { name: '1 новая реплика' }).click();
+  await expect(log.locator('[data-entry-id]').nth(-2)).toContainText('Ещё один вопрос.');
+  await expect(last).toBeInViewport({ ratio: 1 });
+});
+
 test('an older search response cannot replace results of a newer query', async ({ page }) => {
   await page.evaluate(async () => { await window.__SOBESEDNIK_TEST__.seedLong(450); window.__SOBESEDNIK_TEST__.delaySearch('АЛЬФА', 900); });
   const input = page.getByRole('searchbox', { name: /Поиск/ });

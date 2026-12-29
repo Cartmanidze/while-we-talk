@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize, Serializer};
-use std::{collections::{BTreeMap, VecDeque}, path::Path, sync::LazyLock, time::Instant};
+use std::{collections::{BTreeMap, VecDeque}, path::Path, sync::LazyLock, time::{Duration, Instant}};
 use crate::providers::{api::Connection, ProviderId};
 use crate::recognition::Card;
 
@@ -361,6 +361,10 @@ pub struct TranscriptEntry {
     /// Recorded while the room translated, and not translated yet.
     #[serde(rename = "awaitingTranslation", default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_translation: bool,
+    /// When a phrase began, or a note or a screenshot was made: a phrase whose text comes later finds its place by it.
+    /// Known only while the room stays open. An answer has none.
+    #[serde(skip)]
+    pub began: Option<Instant>,
 }
 /// The language a room's speech is decoded in. In "ru+en" each phrase is decoded in the more likely of the two.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -588,20 +592,20 @@ impl Conversation {
         }
         result
     }
-    pub fn add_utterance(&mut self, source: &str, text: &str, _when: Instant) -> bool {
+    pub fn add_utterance(&mut self, source: &str, text: &str, when: Instant) -> bool {
         if !["microphone", "system", "user"].contains(&source) || text.trim().is_empty() { return false; }
         // A matching transcript can be another speaker answering. The echo check needs
         // the original sound and runs before recognition, never on a room's text.
-        self.push(source, text);
+        self.insert(source, text, Some(when), 0);
         true
     }
-    /// A phrase of speech decoded in `language`. Returns the id of the new entry; None for an empty phrase,
-    /// a source that is not speech. Only a phrase in Russian or English
-    /// can wait for a translation.
-    pub fn add_speech(&mut self, source: &str, text: &str, language: &str, awaiting_translation: bool, when: Instant) -> Option<String> {
-        if !["microphone", "system"].contains(&source) || !self.add_utterance(source, text, when) { return None; }
+    /// A phrase of speech that `began` then, decoded in `language`. Returns the id of the new entry; None for an empty
+    /// phrase, a source that is not speech. Only a phrase in Russian or English
+    /// can wait for a translation. The first `settled` entries keep their places.
+    pub fn add_speech(&mut self, source: &str, text: &str, language: &str, awaiting_translation: bool, began: Instant, settled: usize) -> Option<String> {
+        if !["microphone", "system"].contains(&source) || text.trim().is_empty() { return None; }
         let known = ["ru", "en"].contains(&language);
-        let entry = self.entries.back_mut()?;
+        let entry = self.insert(source, text, Some(began), settled);
         entry.language = known.then(|| language.to_owned());
         entry.awaiting_translation = awaiting_translation && known;
         Some(entry.id.clone())
@@ -626,12 +630,12 @@ impl Conversation {
         self.entries.iter_mut().rev().find(|entry| entry.id == id && entry.awaiting_translation)
     }
     pub fn add_answer(&mut self, text: &str) {
-        if !text.trim().is_empty() { self.push("assistant", text); }
+        if !text.trim().is_empty() { self.insert("assistant", text, None, 0); }
     }
-    /// A screenshot whose picture is already saved under `image`.
-    pub fn add_screenshot(&mut self, image: &str) {
-        self.push("screenshot", SCREENSHOT_TEXT);
-        if let Some(entry) = self.entries.back_mut() { entry.image = Some(image.into()); }
+    /// A screenshot `taken` then, whose picture is already saved under `image`. It goes last, and a phrase finds its place
+    /// by the moment it was taken.
+    pub fn add_screenshot(&mut self, image: &str, taken: Instant) {
+        self.insert("screenshot", SCREENSHOT_TEXT, Some(taken), self.entries.len()).image = Some(image.into());
     }
     fn fresh_id(&mut self)->String {
         loop {
@@ -640,12 +644,17 @@ impl Conversation {
             if self.used_ids.insert(id.clone()){return id;}
         }
     }
-    fn push(&mut self, source: &str, text: &str) {
-        let id=self.fresh_id();
-        self.entries.push_back(TranscriptEntry {
-            id, source: source.into(), text:text.to_owned(),
-            at: chrono::Utc::now().to_rfc3339(), ..Default::default()
-        });
+    /// Adds an entry to the end or, when others that began later came before it, above them: a phrase gets its text only
+    /// after its pause, and the other source may have said something shorter meanwhile. It never goes above an answer, which
+    /// has not seen it, above an entry from the file or among the first `settled` entries.
+    fn insert(&mut self, source: &str, text: &str, began: Option<Instant>, settled: usize) -> &mut TranscriptEntry {
+        let later = began.map_or(0, |began| self.entries.iter().skip(settled).rev()
+            .take_while(|entry| entry.began.is_some_and(|other| other > began)).count());
+        let place = self.entries.len() - later;
+        let at = chrono::Utc::now() - began.map_or(Duration::ZERO, |began| began.elapsed());
+        let entry = TranscriptEntry { id: self.fresh_id(), source: source.into(), text: text.to_owned(), at: at.to_rfc3339(), began, ..Default::default() };
+        self.entries.insert(place, entry);
+        &mut self.entries[place]
     }
     fn render(&self) -> String {
         self.entries.iter().map(|e| format!("{}: {}", match e.source.as_str() {
@@ -799,7 +808,7 @@ mod tests {
     fn a_screenshot_joins_the_history_with_its_picture() {
         let mut c = Conversation::default();
         c.add_utterance("user", "Что на экране?", Instant::now());
-        c.add_screenshot("0123456789abcdef0123456789abcdef.png");
+        c.add_screenshot("0123456789abcdef0123456789abcdef.png", Instant::now());
         let entries = c.entries();
         assert_eq!((entries[1].source.as_str(), entries[1].text.as_str()), ("screenshot", "Снимок экрана"));
         assert_eq!(entries[1].image.as_deref(), Some("0123456789abcdef0123456789abcdef.png"));
@@ -810,15 +819,73 @@ mod tests {
         // A screenshot is not speech: it never hides a phrase as an echo.
         assert!(c.add_utterance("system", "Снимок экрана", Instant::now()));
     }
+    fn texts(c: &Conversation) -> Vec<String> { c.entries().into_iter().map(|entry| entry.text).collect() }
+    #[test]
+    fn a_phrase_stands_where_it_began_however_late_its_text_comes() {
+        let (mut c, now) = (Conversation::default(), Instant::now());
+        let ago = |seconds| now - Duration::from_secs(seconds);
+        c.add_speech("system", "Начало", "ru", false, ago(20), 0).unwrap();
+        // Short replies end, and get their text, before the long phrase they were said over.
+        c.add_speech("microphone", "Угу", "ru", false, ago(8), 0).unwrap();
+        c.add_speech("microphone", "Понятно", "ru", false, ago(3), 0).unwrap();
+        let long = c.add_speech("system", "A long question", "en", true, ago(15), 0).unwrap();
+        assert_eq!(texts(&c), ["Начало", "A long question", "Угу", "Понятно"]);
+        let entries = c.entries();
+        assert_eq!((&entries[1].id, entries[1].language.as_deref(), entries[1].awaiting_translation), (&long, Some("en"), true));
+        assert!([0, 2, 3].iter().all(|&other| entries[other].language.as_deref() == Some("ru") && !entries[other].awaiting_translation));
+        // The time beside a phrase is the time it began, so the times go in order too.
+        let times: Vec<_> = entries.iter().map(|entry| chrono::DateTime::parse_from_rfc3339(&entry.at).unwrap().timestamp_millis()).collect();
+        for (pair, seconds) in times.windows(2).zip([5, 7, 5]) {
+            assert!((pair[1] - pair[0] - seconds * 1000).abs() < 500, "{times:?}");
+        }
+        assert!((chrono::Utc::now().timestamp_millis() - times[3] - 3000).abs() < 500, "{times:?}");
+    }
+    #[test]
+    fn phrases_that_began_together_stand_in_the_order_they_came() {
+        let (mut c, now) = (Conversation::default(), Instant::now());
+        for text in ["Первая", "Вторая"] { c.add_speech("system", text, "ru", false, now, 0).unwrap(); }
+        assert_eq!(texts(&c), ["Первая", "Вторая"]);
+    }
+    #[test]
+    fn a_phrase_never_goes_above_an_answer_that_has_not_seen_it() {
+        let (mut c, now) = (Conversation::default(), Instant::now());
+        let at = |seconds| now + Duration::from_secs(seconds);
+        c.add_speech("microphone", "Угу", "ru", false, at(5), 0).unwrap();
+        c.add_answer("Ответ");
+        c.add_speech("microphone", "Понятно", "ru", false, at(9), 0).unwrap();
+        c.add_speech("system", "Длинный вопрос", "ru", false, at(0), 0).unwrap();
+        assert_eq!(texts(&c), ["Угу", "Ответ", "Длинный вопрос", "Понятно"]);
+    }
+    #[test]
+    fn a_phrase_stands_above_or_below_a_screenshot_by_the_moment_it_was_taken() {
+        let (mut c, now) = (Conversation::default(), Instant::now());
+        let ago = |seconds| now - Duration::from_secs(seconds);
+        // The picture took a while to save, and the second phrase began meanwhile.
+        c.add_screenshot("0123456789abcdef0123456789abcdef.png", ago(5));
+        c.add_speech("system", "Что тут не так?", "ru", false, ago(4), 0).unwrap();
+        c.add_speech("system", "Смотри на экран", "ru", false, ago(6), 0).unwrap();
+        assert_eq!(texts(&c), ["Смотри на экран", "Снимок экрана", "Что тут не так?"]);
+        assert_eq!(c.entries().iter().map(|entry| entry.image.is_some()).collect::<Vec<_>>(), [false, true, false]);
+    }
+    #[test]
+    fn a_phrase_never_goes_among_the_entries_of_the_file() {
+        let now = Instant::now();
+        let mut before = Conversation::default();
+        before.add_speech("system", "Вчера", "ru", false, now + Duration::from_secs(5), 0).unwrap();
+        let file = serde_json::to_string(&before.entries()).unwrap();
+        let mut c = Conversation::from_entries(serde_json::from_str(&file).unwrap());
+        c.add_speech("microphone", "Сегодня", "ru", false, now, 0).unwrap();
+        assert_eq!(texts(&c), ["Вчера", "Сегодня"]);
+    }
     #[test]
     fn speech_keeps_its_language_and_its_mark_for_translation() {
         let mut c = Conversation::default(); let now = Instant::now();
-        let id = c.add_speech("system", "Hello", "en", true, now).unwrap();
+        let id = c.add_speech("system", "Hello", "en", true, now, 0).unwrap();
         let entry = c.entries()[0].clone();
         assert_eq!((entry.id, entry.language.as_deref(), entry.awaiting_translation), (id, Some("en"), true));
         // Only speech waits for a translation, and only in a language there is a translation for.
-        assert_eq!(c.add_speech("user", "Hello", "en", true, now), None);
-        let unknown = c.add_speech("microphone", "Bonjour", "fr", true, now).unwrap();
+        assert_eq!(c.add_speech("user", "Hello", "en", true, now, 0), None);
+        let unknown = c.add_speech("microphone", "Bonjour", "fr", true, now, 0).unwrap();
         let entry = c.entries().into_iter().find(|entry| entry.id == unknown).unwrap();
         assert_eq!((entry.language, entry.awaiting_translation), (None, false));
         assert_eq!(c.entries().len(), 2);
@@ -826,8 +893,8 @@ mod tests {
     #[test]
     fn matching_replies_have_independent_translation_ids() {
         let mut c = Conversation::default(); let now = Instant::now();
-        assert!(c.add_speech("microphone", "Hello there", "en", true, now).is_some());
-        assert!(c.add_speech("system", "Hello there", "en", true, now + Duration::from_secs(1)).is_some());
+        assert!(c.add_speech("microphone", "Hello there", "en", true, now, 0).is_some());
+        assert!(c.add_speech("system", "Hello there", "en", true, now + Duration::from_secs(1), 0).is_some());
         let entries = c.entries();
         assert_eq!(entries.len(), 2);
         assert_ne!(entries[0].id, entries[1].id);
@@ -836,14 +903,14 @@ mod tests {
     #[test]
     fn a_translation_replaces_the_mark_only_on_a_waiting_phrase() {
         let mut c = Conversation::default();
-        let id = c.add_speech("system", "Sister", "en", true, Instant::now()).unwrap();
+        let id = c.add_speech("system", "Sister", "en", true, Instant::now(), 0).unwrap();
         assert!(c.set_translation(&id, "Сестра"));
         let entry = c.entries()[0].clone();
         assert_eq!((entry.translation.as_deref(), entry.awaiting_translation), (Some("Сестра"), false));
         assert!(!c.set_translation(&id, "Другой перевод"));
         assert_eq!(c.entries()[0].translation.as_deref(), Some("Сестра"));
         assert!(!c.set_translation("404", "Нет"));
-        let skipped = c.add_speech("system", "Brother", "en", true, Instant::now()).unwrap();
+        let skipped = c.add_speech("system", "Brother", "en", true, Instant::now(), 0).unwrap();
         assert!(c.stop_awaiting_translation(&skipped));
         let entry = c.entries()[1].clone();
         assert_eq!((entry.translation, entry.awaiting_translation), (None, false));
