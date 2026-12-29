@@ -1,9 +1,6 @@
-import { useLayoutEffect, useRef, type ReactNode } from 'react';
+import type { ReactNode } from 'react';
 import type { CardAction, CardView } from './card-view';
-
-/** For so long after a change, in milliseconds, the buttons do nothing: the second press of a double click on
-    "Установить" would otherwise fall on "Отменить", which takes its place. */
-const SETTLE = 400;
+import { useSteadyButtons } from './use-steady-buttons';
 
 /** What recognition or one of its models has to say and what can be done about it: a card at the top of the window or the
     row of a model. Without a view it takes no place. `label`: its name for a screen reader. `stage`: tells one state from
@@ -14,27 +11,14 @@ export function RecognitionCard({ label, stage, view, row = false, locked = fals
   locked?: boolean;
   onPress: (action: CardAction) => void; onLink?: () => void; children?: ReactNode;
 }) {
-  const panel = useRef<HTMLDivElement>(null);
-  const leading = useRef<HTMLButtonElement>(null);
-  const focused = useRef(false);
-  const changed = useRef(0);
-  useLayoutEffect(() => {
-    changed.current = performance.now();
-    // A button that is gone takes the focus with it, and the keyboard would start again from the top of the window.
-    if (focused.current && !panel.current?.contains(document.activeElement)) (leading.current ?? panel.current)?.focus();
-  }, [stage]);
+  const { panel, leading, settled } = useSteadyButtons(stage);
   const actions = view?.actions ?? [];
   const lead = actions.find(({ main }) => main) ?? actions[0];
   // Not `disabled`: such a button would lose the focus.
   const rests = (action: CardAction) => locked && 'turbo' in action && action.turbo !== 'cancel' && action.turbo !== 'keep';
-  const press = (action: CardAction) => { if (!rests(action) && performance.now() - changed.current >= SETTLE) onPress(action); };
-  return <div ref={panel} className={view ? `recognition-card${row ? ' recognition-row' : ''}${view.trouble ? ' trouble' : ''}` : undefined}
-    role={view ? 'region' : undefined} aria-label={view ? label : undefined} tabIndex={view ? -1 : undefined}
-    onFocus={() => { focused.current = true; }}
-    // When the whole window loses the focus, the button keeps its place, and a download is just the time to look elsewhere.
-    onBlur={event => { if (!event.currentTarget.contains(document.activeElement)) focused.current = false; }}
-    // A key held down goes on pressing the button, also after the button has got its next work.
-    onKeyDown={event => { if (event.repeat && event.key === 'Enter') event.preventDefault(); }}>
+  const press = (action: CardAction) => { if (!rests(action) && settled()) onPress(action); };
+  return <div {...panel} className={view ? `recognition-card${row ? ' recognition-row' : ''}${view.trouble ? ' trouble' : ''}` : undefined}
+    role={view ? 'region' : undefined} aria-label={view ? label : undefined} tabIndex={view ? -1 : undefined}>
     <div className="recognition-words">
       {/* Here without a card too: a screen reader reads out changes only in a place it already knows. */}
       <div role="status">{view && <>

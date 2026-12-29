@@ -16,6 +16,8 @@ if (-not $outputRoot.StartsWith($buildRoot + [IO.Path]::DirectorySeparatorChar, 
 $originalPath = $env:PATH
 $originalCargoTarget = $env:CARGO_TARGET_DIR
 $originalRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
+$originalUpdateSite = $env:WWT_UPDATE_SITE
+$originalUpdateKey = $env:WWT_UPDATE_KEY
 
 if (-not (Test-Path -LiteralPath (Join-Path $cargoBin 'cargo.exe') -PathType Leaf)) {
     throw 'Rust Cargo was not found in the current user .cargo\bin directory.'
@@ -29,6 +31,9 @@ try {
     $env:PATH = $cargoBin + [IO.Path]::PathSeparator + $originalPath
     # Keep the expected output path even when another project set CARGO_TARGET_DIR.
     $env:CARGO_TARGET_DIR = $targetRoot
+    # Only for checks: a build with them takes its updates from another place and trusts another key.
+    $env:WWT_UPDATE_SITE = $null
+    $env:WWT_UPDATE_KEY = $null
     # Rust keeps the source paths of libraries in the program for its error messages. Those sources lie
     # in the user folder, so its name would ship in every build: the flag writes that folder as ~.
     # The encoded form keeps a user folder with spaces in one flag.
@@ -113,5 +118,7 @@ try {
     $env:PATH = $originalPath
     $env:CARGO_TARGET_DIR = $originalCargoTarget
     $env:CARGO_ENCODED_RUSTFLAGS = $originalRustFlags
+    $env:WWT_UPDATE_SITE = $originalUpdateSite
+    $env:WWT_UPDATE_KEY = $originalUpdateKey
     Pop-Location
 }

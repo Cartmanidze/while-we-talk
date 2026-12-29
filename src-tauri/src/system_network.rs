@@ -1,5 +1,5 @@
 //! The network as Windows sets it up for browsers, and the free space on a disk.
-// Elsewhere the app downloads nothing by itself so far.
+// Elsewhere the app only asks for its newest version, and such a computer has neither this proxy nor these disks.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use std::path::Path;

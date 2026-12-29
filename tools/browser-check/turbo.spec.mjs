@@ -31,7 +31,7 @@ const downloading = { stage: 'downloading', saved: 950000000, total: TOTAL, retr
 const failed = { stage: 'failed', reason: 'Не хватило памяти видеокарты. Закрой игры и другие программы, которые её занимают.', again: false };
 const working = { stage: 'working', name: NAME };
 
-/** Puts a state of Turbo on the screen and waits until its buttons answer: see SETTLE in recognition-card.tsx. */
+/** Puts a state of Turbo on the screen and waits until its buttons answer: see SETTLE in use-steady-buttons.ts. */
 async function show(page, turbo) { await harness(page, 'turbo', turbo); await page.waitForTimeout(450); }
 async function createRoom(page) {
   await button(page, 'Создать комнату').click();

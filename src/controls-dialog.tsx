@@ -4,6 +4,7 @@ import { ErrorBanner } from './error-banner';
 import { SourcePanel } from './source-panel';
 import { buttonLabel } from './model-choice';
 import { transcriber } from './recognition';
+import { VersionLine } from './update-notice';
 import { WindowAppearancePanel } from './window-appearance-panel';
 import type { AppState, RunCommand, Settings } from './types';
 
@@ -19,6 +20,7 @@ export function ControlsDialog({ open, state, connected, pending, run, changingS
   useEffect(() => { if (open && connected) void run('refresh_devices'); }, [open, connected, run]);
   return <dialog className="settings-dialog controls-dialog" ref={dialog} onCancel={onClose} onClose={() => { if (!dialog.current?.open) onClose(); }} aria-labelledby="controls-title">
     <div className="dialog-heading"><h2 id="controls-title">Настройки</h2><button className="icon-button" type="button" aria-label="Закрыть настройки" onClick={onClose}><Icon name="close" /></button></div>
+    <VersionLine state={state} onPress={action => void run('update_action', { action })} />
     <ErrorBanner error={error} limits={limits} onDismiss={onDismissError} />
     <div className="controls-dialog-grid"><SourcePanel state={state} locked={!connected || state.listening || state.busy || state.summaryBusy || changingSettings || pending.has('start_listening') || pending.has('stop_listening')} change={onChange} />
       <div className="choice-sections">

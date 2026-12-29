@@ -83,6 +83,9 @@ pub struct Download {
     pub timing: Timing,
     /// What else will need room on the disk after this download.
     pub also: u64,
+    /// The part of the journal that tells of the download, and what it calls the thing.
+    pub part: Part,
+    pub what: &'static str,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -130,11 +133,11 @@ impl Download {
     /// Brings what is missing, checks it and gives the model its name.
     pub async fn run(&self, cancel: watch::Receiver<bool>, report: impl Fn(Step)) -> Result<(), Stop> {
         let started = Instant::now();
-        journal::write(Part::Whisper, "загрузка начата", &[("модель", self.model.name.clone()), ("скачано", megabytes(self.saved()))]);
+        journal::write(self.part, "загрузка начата", &[(self.what, self.model.name.clone()), ("скачано", megabytes(self.saved()))]);
         let result = self.bring(&cancel, &report).await;
         let outcome = match &result { Ok(()) => "готова", Err(Stop::Cancelled) => "отменена", Err(Stop::Failed(_)) => "ошибка" };
         let saved = if result.is_ok() { self.model.total() } else { self.saved() };
-        journal::write(Part::Whisper, "загрузка окончена", &[("исход", outcome.to_owned()), ("скачано", megabytes(saved)), ("длительность", journal::seconds(started.elapsed()))]);
+        journal::write(self.part, "загрузка окончена", &[("исход", outcome.to_owned()), ("скачано", megabytes(saved)), ("длительность", journal::seconds(started.elapsed()))]);
         result
     }
 
@@ -246,9 +249,7 @@ impl Download {
         let wrong = tokio::task::spawn_blocking(move || -> io::Result<Vec<String>> {
             let mut wrong = Vec::new();
             for (path, sum) in files {
-                let mut hasher = Sha256::new();
-                io::copy(&mut fs::File::open(&path)?, &mut hasher)?;
-                let is = format!("{:x}", hasher.finalize());
+                let is = sum_of(&path)?;
                 if is != sum { fs::remove_file(&path)?; wrong.push(format!("{}: {is}", path.display())); }
             }
             Ok(wrong)
@@ -271,10 +272,17 @@ impl Download {
 
     /// Tells the journal. `raw`: the words of the library or the system.
     pub fn trouble(&self, failure: Failure, at: Option<&Url>, raw: String) -> Stop {
-        journal::write(Part::Whisper, "загрузка прервалась",
+        journal::write(self.part, "загрузка прервалась",
             &[("причина", format!("{failure:?}")), ("сайт", site(at)), ("скачано", megabytes(self.saved())), (journal::RAW, raw)]);
         Stop::Failed(failure)
     }
+}
+
+/// The SHA-256 of a file, in the words of `ModelFile`.
+pub fn sum_of(file: &Path) -> io::Result<String> {
+    let mut hasher = Sha256::new();
+    io::copy(&mut fs::File::open(file)?, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// Does something with the files that have just come. An antivirus may still hold one: then it goes a little later.
@@ -357,7 +365,7 @@ fn site(address: Option<&Url>) -> String { address.and_then(Url::host_str).unwra
 fn megabytes(bytes: u64) -> String { format!("{}МБ", bytes / 1_000_000) }
 
 /// The letter of the disk with this folder.
-fn disk_of(folder: &Path) -> Option<char> {
+pub fn disk_of(folder: &Path) -> Option<char> {
     let Component::Prefix(prefix) = folder.components().next()? else { return None; };
     match prefix.kind() { Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => Some(char::from(letter).to_ascii_uppercase()), _ => None }
 }
@@ -382,7 +390,7 @@ pub mod tests {
     }
     const TOTAL: u64 = 6000;
 
-    struct Desk { files: Vec<(&'static str, Vec<u8>)>, moves: VecDeque<Move>, ranges: Vec<Option<String>>, names: Vec<String> }
+    struct Desk { files: Vec<(&'static str, Vec<u8>)>, moves: VecDeque<Move>, ranges: Vec<Option<String>>, names: Vec<String>, paths: Vec<String> }
     /// A site with the model. It remembers which part of which file each request wanted.
     pub struct Site { pub address: String, desk: Arc<Mutex<Desk>> }
     impl Site {
@@ -390,14 +398,19 @@ pub mod tests {
         pub async fn with(files: Vec<(&'static str, Vec<u8>)>, moves: &[Move]) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = format!("http://{}/models", listener.local_addr().unwrap());
-            let desk = Arc::new(Mutex::new(Desk { files, moves: moves.iter().copied().collect(), ranges: Vec::new(), names: Vec::new() }));
+            let desk = Arc::new(Mutex::new(Desk { files, moves: moves.iter().copied().collect(), ranges: Vec::new(), names: Vec::new(), paths: Vec::new() }));
             let shared = desk.clone();
             tokio::spawn(async move { while let Ok((stream, _)) = listener.accept().await { tokio::spawn(serve(stream, shared.clone())); } });
             Self { address, desk }
         }
-        fn ranges(&self) -> Vec<Option<String>> { self.desk.lock().unwrap().ranges.clone() }
+        /// What the site does with the next requests.
+        pub fn next(&self, moves: &[Move]) { self.desk.lock().unwrap().moves = moves.iter().copied().collect(); }
+        /// The site has another file under this name from now on.
+        pub fn give(&self, name: &str, bytes: Vec<u8>) { self.desk.lock().unwrap().files.iter_mut().find(|(file, _)| *file == name).unwrap().1 = bytes; }
+        pub fn ranges(&self) -> Vec<Option<String>> { self.desk.lock().unwrap().ranges.clone() }
         /// What the requests have asked for, and what else was noted between them.
         pub fn names(&self) -> Vec<String> { self.desk.lock().unwrap().names.clone() }
+        pub fn paths(&self) -> Vec<String> { self.desk.lock().unwrap().paths.clone() }
         /// Notes something else that happens, in its place between the requests.
         pub fn note(&self) -> impl Fn(&str) + Send + Sync + 'static {
             let desk = self.desk.clone();
@@ -411,13 +424,15 @@ pub mod tests {
             match stream.read(&mut part).await? { 0 => return Ok(()), length => request.extend_from_slice(&part[..length]) }
         }
         let request = String::from_utf8(request).unwrap();
-        let name = request.split_whitespace().nth(1).unwrap().rsplit('/').next().unwrap().to_owned();
+        let path = request.split_whitespace().nth(1).unwrap().to_owned();
+        let name = path.rsplit('/').next().unwrap().to_owned();
         let range = request.lines().find_map(|line| line.to_lowercase().strip_prefix("range: ").map(str::to_owned));
         let (next, mut bytes) = {
             let mut desk = desk.lock().unwrap();
             let bytes = desk.files.iter().find(|(file, _)| *file == name).unwrap().1.clone();
             desk.ranges.push(range.clone());
             desk.names.push(name);
+            desk.paths.push(path);
             (desk.moves.pop_front(), bytes)
         };
         match next {
@@ -478,6 +493,8 @@ pub mod tests {
             free_space: |_| None,
             timing: quick(),
             also: 0,
+            part: Part::Whisper,
+            what: "модель",
         }
     }
     /// The pauses of a test.

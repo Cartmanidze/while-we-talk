@@ -124,7 +124,7 @@ mod tests {
     fn install(folder: &Folder, site: &Site) -> Install {
         let (unpacked, checked, files) = (site.note(), site.note(), tiny(folder));
         let download = |folder, model: &Model| Download { folder, model: Model { sources: vec![site.address.clone()], ..model.clone() },
-            client: Box::new(reqwest::Client::builder), free_space: |_| None, timing: quick(), also: 0 };
+            client: Box::new(reqwest::Client::builder), free_space: |_| None, timing: quick(), also: 0, part: crate::journal::Part::Whisper, what: "модель" };
         Install {
             archive: download(files.whisper.clone(), &files.archive), model: download(files.models(), &files.model),
             way: None, files: files.clone(),

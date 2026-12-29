@@ -4,6 +4,46 @@
 ; must not mix, and Python adds files of its own that the uninstaller does not know. The file set.json in it says that
 ; the folder is ours.
 
+; When somebody holds a file, the installer asks whether to try again or to stop. A third answer, to leave the file out, would
+; make an app of two versions that passes for a whole one.
+AllowSkipFiles off
+
+; The app starts the installer of an update with /P: a small window with a bar and no questions. Like the window of the app
+; it is not seen on a shared screen, and it has no button in the taskbar.
+!define MUI_CUSTOMFUNCTION_GUIINIT WwtHideFromOthers
+Function WwtHideFromOthers
+  ClearErrors
+  ${GetOptions} $CMDLINE "/P" $R9
+  ${IfNot} ${Errors}
+    ; WDA_EXCLUDEFROMCAPTURE
+    System::Call 'user32::SetWindowDisplayAffinity(p $HWNDPARENT, i 0x11)'
+    ; WS_EX_TOOLWINDOW instead of WS_EX_APPWINDOW
+    System::Call 'user32::GetWindowLong(p $HWNDPARENT, i -20) i .R9'
+    IntOp $R9 $R9 & 0xFFFBFFFF
+    IntOp $R9 $R9 | 0x80
+    System::Call 'user32::SetWindowLong(p $HWNDPARENT, i -20, i R9)'
+  ${EndIf}
+FunctionEnd
+
+; The folder of the update, where the app and the installer leave marks for each other. Empty until an update begins.
+Var WwtUpdate
+
+; An update has stopped half-way, and the person closes its window. If the app was to open in the end, or somebody has opened it
+; meanwhile, it opens now and says that the update did not work. The mark tells it that this installer, which is still there,
+; changes nothing any more.
+Function .onInstFailed
+  ${If} $WwtUpdate != ""
+    FileOpen $R9 "$WwtUpdate\failed" w
+    FileClose $R9
+    ClearErrors
+    ${GetOptions} $CMDLINE "/R" $R9
+    ${IfNot} ${Errors}
+    ${OrIf} ${FileExists} "$WwtUpdate\opened"
+      Call RunMainBinary
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
 ; Closes the app, waits for its speech process and removes the folder. The generated script asks about a running app
 ; only after these hooks, so the question is asked here: a person who refuses stops with nothing changed.
 !macro WWT_REMOVE_WHISPER
@@ -38,6 +78,9 @@
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
+  ${If} $PassiveMode = 1
+    StrCpy $WwtUpdate "$LOCALAPPDATA\${BUNDLEID}\update"
+  ${EndIf}
   ${DirState} "$INSTDIR\whisper" $R9
   ${If} $R9 = 1
   ${AndIfNot} ${FileExists} "$INSTDIR\whisper\set.json"
@@ -56,6 +99,22 @@
   CreateDirectory "$INSTDIR\whisper"
   FileOpen $R9 "$INSTDIR\whisper\set.json" w
   FileClose $R9
+!macroend
+
+; The last step. The app goes by these marks: STARTED, OPENED and FAILED in update.rs.
+!macro NSIS_HOOK_POSTINSTALL
+  ; Everything is in its place.
+  Delete "$LOCALAPPDATA\${BUNDLEID}\update\started"
+  ; The app was opened while its files were being changed, and it went away. With /R the script opens it anyway.
+  ${If} $PassiveMode = 1
+  ${AndIf} ${FileExists} "$LOCALAPPDATA\${BUNDLEID}\update\opened"
+    Delete "$LOCALAPPDATA\${BUNDLEID}\update\opened"
+    ClearErrors
+    ${GetOptions} $CMDLINE "/R" $R9
+    ${If} ${Errors}
+      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+    ${EndIf}
+  ${EndIf}
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL

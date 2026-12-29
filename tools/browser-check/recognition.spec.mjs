@@ -28,7 +28,7 @@ const turboOffer = { stage: 'offer', name: 'NVIDIA GeForce RTX 5060', saved: 0, 
 const downloading = { stage: 'downloading', saved: 212000000, total: TOTAL, retrying: false };
 const NO_ANSWER = 'Сайт с моделью не отвечает. Проверь интернет. Если другие сайты открываются, включи или выключи VPN.';
 
-/** Puts a card on the screen and waits until its button answers: see SETTLE in recognition-card.tsx. */
+/** Puts a card on the screen and waits until its button answers: see SETTLE in use-steady-buttons.ts. */
 async function show(page, state) { await harness(page, 'recognition', state); await page.waitForTimeout(450); }
 async function createRoom(page) {
   await page.getByRole('button', { name: 'Создать комнату', exact: true }).click();

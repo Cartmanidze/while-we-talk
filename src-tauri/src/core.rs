@@ -437,10 +437,14 @@ pub struct AppState {
     pub focus_entry_id: Option<String>,
     pub window_appearance_applied: bool,
     pub platform: &'static str,
+    /// The number a person tells in a report.
+    pub version: &'static str,
     /// Why recognition does not work yet and what to do about it. None: no card.
     pub recognition: Option<Card>,
     /// What there is to say about Turbo. `Backend::snapshot` puts it here anew for every look at the state.
     pub turbo: Option<crate::turbo::View>,
+    /// How far it is with a newer version of the app. Put here for every look at the state too.
+    pub update: crate::update::View,
     /// What each source listens to while a capture runs, or what it is waiting for.
     pub microphone_status: Option<String>,
     pub system_output_status: Option<String>,
@@ -472,7 +476,7 @@ impl AppState {
     pub fn new(settings: Settings) -> Self {
         let mut providers = ProviderStates::default();
         for provider in settings.services() { providers.add(provider); }
-        Self { listening: false, audio_ready: false, audio_status: STARTING.into(), recognition: None, turbo: None,
+        Self { listening: false, audio_ready: false, audio_status: STARTING.into(), recognition: None, turbo: None, update: crate::update::View::default(),
             busy: false, providers, settings, devices: Devices::default(),
             levels: Levels::default(), transcript: vec![], answer: AnswerState::default(), error: None,
             rooms: vec![], active_room_id: None, room_title: String::new(), room_summary: String::new(),
@@ -481,6 +485,7 @@ impl AppState {
             focus_entry_id: None,
             window_appearance_applied: false,
             platform: std::env::consts::OS,
+            version: env!("CARGO_PKG_VERSION"),
             microphone_status: None, system_output_status: None,
             menu_request_id: 0, hotkey_error: None, models_request_id: 0,
             trash_rooms: vec![], deletion_notice: None,
@@ -1156,6 +1161,14 @@ mod tests {
         // Without a preference (other systems) the automatic choice is the system default.
         let plain = Devices::from(DeviceCatalog { microphones: vec![device("usb", false), device("laptop", true)], ..Default::default() });
         assert_eq!(plain.default_microphone_id.as_deref(), Some("laptop"));
+    }
+    /// The installer and the program take their numbers from different files.
+    #[test]
+    fn the_window_knows_the_version_the_installer_has() {
+        let installer: serde_json::Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let state = serde_json::to_value(AppState::new(Settings::defaults(Path::new("C:/test")))).unwrap();
+        assert!(installer["version"].is_string());
+        assert_eq!(state["version"], installer["version"]);
     }
     #[test]
     fn the_window_state_starts_with_an_empty_preparation() {

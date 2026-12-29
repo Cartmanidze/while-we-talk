@@ -164,6 +164,7 @@ export interface AppState {
   hotkeyError: string | null;
   windowAppearanceApplied: boolean;
   platform?: string;
+  version: string;
   /** While listening: the device each source listens to, or what it is waiting for. */
   microphoneStatus?: string | null;
   systemOutputStatus?: string | null;
@@ -200,6 +201,7 @@ export interface AppState {
   recognition: RecognitionCard | null;
   /** Recognition on a graphics card of NVIDIA. null: there is nothing to say about it. */
   turbo: TurboView | null;
+  update: UpdateView;
   busy: boolean;
   providers: Record<ProviderId, ProviderState>;
   settings: Settings;
@@ -261,18 +263,33 @@ export type TurboView = {
 );
 export type TurboAction = 'install' | 'downloadAgain' | 'cancel' | 'dismiss' | 'retry' | 'switchOn' | 'switchOff' | 'remove';
 
+/** What is known of a newer version of the app: `View` in update.rs. Sizes are in bytes. */
+export type UpdateView = {
+  /** This copy does not replace itself: the button opens the page of the release. */
+  byHand: boolean;
+} & (
+  | { stage: 'quiet' | 'checking' | 'latest' }
+  | { stage: 'checkFailed'; reason: string }
+  /** `version` and `bytes`: of the newer one. */
+  | { stage: 'offer' | 'verifying' | 'ready'; version: string; bytes: number }
+  | { stage: 'downloading'; version: string; bytes: number; saved: number; retrying: boolean }
+  /** `reason`: empty when nobody knows why it was not installed. */
+  | { stage: 'downloadFailed' | 'notInstalled'; version: string; bytes: number; reason: string }
+);
+export type UpdateAction = 'check' | 'install' | 'cancel' | 'restart' | 'news';
+
 export type RunCommand = (command: string, args?: Record<string, unknown>) => Promise<boolean>;
 
 const emptyProvider = (): ProviderState => ({ connected: false, loading: false, models: [], selectedModel: null, phase: 'signedOut', status: '', budgetConfirmed: false, authPending: false });
 export const emptyState: AppState = {
   menuRequestId: 0, modelsRequestId: 0, hotkeyError: null,
-  windowAppearanceApplied: false,
+  windowAppearanceApplied: false, version: '',
   rooms: [], trashRooms: [], deletionNotice: null, activeRoomId: null, focusEntryId: null, roomRecoveries: [], recoveryNotice: null,
   roomTitle: '', roomSummary: '', summaryStale: false,
   roomLanguage: 'ru', roomTranslate: false, translation: { working: false, stopped: null, missed: 0, missedRunning: false, waiting: null },
   roomPrep: { goal: '', context: '', answerStyle: '', terms: '' }, linkedChats: [],
   summaryBusy: false, historyTotal: 0, historyLimit: 200, contextStatus: '', limitText: '', compaction: null,
-  listening: false, listeningNotice: null, audioReady: false, audioStatus: 'Готовлю распознавание речи…', recognition: null, turbo: null, busy: false,
+  listening: false, listeningNotice: null, audioReady: false, audioStatus: 'Готовлю распознавание речи…', recognition: null, turbo: null, update: { stage: 'quiet', byHand: false }, busy: false,
   providers: { chatgpt: emptyProvider(), antigravity: emptyProvider(), claude: emptyProvider() },
   settings: { micEnabled: true, systemEnabled: true, micDeviceId: null, systemDeviceId: null, provider: 'chatgpt', onlyTranscription: false, connections: [], antigravityPath: '', hideFromCapture: true, windowOpacity: 100, loneKeys: true, answerOut: false },
   devices: { microphones: [], system: [], defaultMicrophoneId: null, defaultSystemId: null },

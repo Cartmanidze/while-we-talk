@@ -1,17 +1,19 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { availableSearchHits, filterRooms } from './room-helpers';
 import { Icon } from './icons';
-import type { RoomInfo, RoomTrashInfo } from './types';
+import type { AppState, RoomInfo, RoomTrashInfo, UpdateAction } from './types';
 import { MarkdownPreview } from './markdown-content';
 import { useRoomSearch } from './use-room-search';
 import type { SearchRooms } from './room-search-controller';
+import { UpdateNotice } from './update-notice';
 
 function dateLabel(value: string) {
   const date = new Date(value);
   return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' });
 }
 
-export function RoomsPanel({ rooms, trashRooms, deletionNotice, activeId, locked, blockedReason, creating, searchRooms, onCreate, onOpen, onPin, onDelete, onOpenTrash, onModels, onSettings, onHotkeys }: {
+export function RoomsPanel({ state, rooms, trashRooms, deletionNotice, activeId, locked, blockedReason, creating, searchRooms, onCreate, onOpen, onPin, onDelete, onUpdate, onOpenTrash, onModels, onSettings, onHotkeys }: {
+  state: AppState; onUpdate: (action: UpdateAction) => void;
   rooms: RoomInfo[]; activeId: string | null; locked: boolean; blockedReason: string;
   creating: boolean; searchRooms: SearchRooms; onCreate: () => void; onOpen: (roomId: string, entryId?: string | null) => void; onPin: (roomId: string, pinned: boolean) => void;
   trashRooms: RoomTrashInfo[]; deletionNotice: string | null; onDelete: (room: RoomInfo) => void; onOpenTrash: () => void; onModels: () => void; onSettings: () => void; onHotkeys: () => void;
@@ -59,6 +61,7 @@ export function RoomsPanel({ rooms, trashRooms, deletionNotice, activeId, locked
     </div>
     </div>
     <div className="rooms-local-note">
+      <UpdateNotice state={state} folded={collapsed} onUnfold={() => { setCollapsed(false); toggle.current?.focus(); }} onPress={onUpdate} />
       <button className="text-button" type="button" onClick={onOpenTrash} aria-label={collapsed ? 'Корзина' : undefined} title="Корзина"><Icon name="trash" size={16} /><span className="rail-caption">Корзина</span>{trashRooms.length > 0 && <span>{trashRooms.length}</span>}</button>
       <button className="text-button" type="button" onClick={onModels} aria-label="Модели" title="Модели"><Icon name="message" size={16} /><span className="rail-caption">Модели</span></button>
       <button className="text-button" type="button" onClick={onSettings} aria-label="Настройки" aria-keyshortcuts="Control+Alt+M" title="Настройки · Ctrl+Alt+M"><Icon name="settings" size={16} /><span className="rail-caption">Настройки</span></button>

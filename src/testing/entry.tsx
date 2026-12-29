@@ -4,7 +4,7 @@ import { mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { App } from '../app';
 import { AnswerWindow } from '../answer-window';
-import { emptyState, type ApiCode, type ApiConnection, type AppState, type ChatInfo, type ExtraUsage, type LinkedChat, type Phase, type ModelOption, type ProviderId, type ProviderState, type RecognitionCard, type RoomInfo, type RoomPrep, type SpeechLanguage, type Subscription, type TranscriptEntry, type TranslationState, type TurboView } from '../types';
+import { emptyState, type ApiCode, type ApiConnection, type AppState, type ChatInfo, type ExtraUsage, type LinkedChat, type Phase, type ModelOption, type ProviderId, type ProviderState, type RecognitionCard, type RoomInfo, type RoomPrep, type SpeechLanguage, type Subscription, type TranscriptEntry, type TranslationState, type TurboView, type UpdateView } from '../types';
 import { connectionOf, isApi, serviceIds, serviceName } from '../provider-connection';
 import { CUSTOM, formats, type ApiDraft, type ApiField, type ApiFormError, type ApiPlace, type ApiService } from '../api-connections';
 import { savedModel } from '../model-choice';
@@ -148,7 +148,7 @@ function reset() {
   Object.assign(state, { menuRequestId: Number.isSafeInteger(initialMenuId) && initialMenuId >= 0 ? initialMenuId : 0, hotkeyError: new URLSearchParams(location.search).get('hotkeyError') });
   menuRequestSequence = initialMenuId || 0;
   state.windowAppearanceApplied = true;
-  state.platform = 'windows';
+  state.platform = 'windows'; state.version = '0.9.1';
   state.settings.provider = 'antigravity';
   Object.assign(state.settings, { whisperHint: '', claudePath: 'claude.exe' });
   state.devices = { microphones: [{ id: 'test-mic', name: 'Тестовый микрофон' }], system: [{ id: 'test-system', name: 'Тестовый системный звук' }], defaultMicrophoneId: 'test-mic', defaultSystemId: 'test-system' };
@@ -436,6 +436,19 @@ mockIPC(async (command, payload) => {
       }
       break;
     }
+    // As Updates::press in update.rs, with what the app does next.
+    case 'update_action': {
+      const { update } = state; const { byHand } = update;
+      const newer = 'version' in update ? { version: update.version, bytes: update.bytes, byHand } : null;
+      switch (args.action) {
+        case 'check': state.update = { stage: 'checking', byHand }; break;
+        case 'install': if (newer && !byHand) state.update = update.stage === 'notInstalled' ? { ...newer, stage: 'ready' } : { ...newer, stage: 'downloading', saved: 0, retrying: false }; break;
+        case 'cancel': if (newer) state.update = { ...newer, stage: 'offer' }; break;
+        case 'restart': case 'news': break;
+        default: throw new Error(`Unknown button of the update: ${String(args.action)}`);
+      }
+      break;
+    }
     case 'open_nvidia_license':
     case 'open_journal_folder': break;
     case 'dismiss_error': state.error = null; break;
@@ -520,6 +533,8 @@ Object.defineProperty(window, '__SOBESEDNIK_TEST__', { value: {
   },
   /** What the app says of Turbo. null: nothing. */
   turbo: async (view: Record<string, unknown> | null) => { turbo = view && turboState(view); await publish(); },
+  /** What the app knows of a newer version. */
+  update: async (view: UpdateView) => { state.update = view; await publish(); },
   platform: async (platform: AppState['platform']) => { state.platform = platform; await publish(); },
   clearAudioSources: async () => {
     state.settings.micEnabled = false; state.settings.systemEnabled = false;

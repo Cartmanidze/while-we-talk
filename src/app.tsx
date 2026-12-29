@@ -30,7 +30,7 @@ import { RoomRecoveryPanel } from './room-recovery-panel';
 import { RoomDeleteConfirm } from './room-delete-confirm';
 import { RoomTrashDialog } from './room-trash-dialog';
 import { RoomDeletionNotice } from './room-deletion-notice';
-import type { ApiCode, LinkedChat, ProviderId, RoomInfo, Settings } from './types';
+import type { ApiCode, LinkedChat, ProviderId, RoomInfo, Settings, UpdateAction } from './types';
 import { nextRoomTab, type RoomTab } from './room-tabs';
 import { answerSetup, chosenService, summarySetup } from './model-choice';
 import { chatgptLimit, serviceName } from './provider-connection';
@@ -125,6 +125,7 @@ export function App() {
     }
   }
   const openLicense = () => void run('open_nvidia_license');
+  const pressUpdate = (action: UpdateAction) => void run('update_action', { action });
   async function deleteRoom() {
     if (deletingRoom && !roomLocked && await run('trash_room', { roomId: deletingRoom.id })) setDeleteTarget(null);
   }
@@ -172,7 +173,7 @@ export function App() {
 
   return <div className="desktop-shell">
     <div className="workspace rooms-workspace">
-      <RoomsPanel rooms={state.rooms} trashRooms={trashRooms} deletionNotice={state.deletionNotice ?? null} activeId={state.activeRoomId} locked={roomLocked} blockedReason={roomBlockedReason} creating={pending.has('create_room')} searchRooms={searchRooms} onCreate={() => void createRoom()} onOpen={(roomId, entryId) => void openRoom(roomId, entryId)} onPin={(roomId, pinned) => void run('pin_room', { roomId, pinned })} onDelete={setDeleteTarget} onOpenTrash={() => { setModelsListOpen(false); setTrashOpen(true); }} onModels={() => openModels(null)} onSettings={() => { setModelsListOpen(false); setControlsOpen(true); }} onHotkeys={() => { setModelsListOpen(false); setHotkeysOpen(true); }} />
+      <RoomsPanel state={state} onUpdate={pressUpdate} rooms={state.rooms} trashRooms={trashRooms} deletionNotice={state.deletionNotice ?? null} activeId={state.activeRoomId} locked={roomLocked} blockedReason={roomBlockedReason} creating={pending.has('create_room')} searchRooms={searchRooms} onCreate={() => void createRoom()} onOpen={(roomId, entryId) => void openRoom(roomId, entryId)} onPin={(roomId, pinned) => void run('pin_room', { roomId, pinned })} onDelete={setDeleteTarget} onOpenTrash={() => { setModelsListOpen(false); setTrashOpen(true); }} onModels={() => openModels(null)} onSettings={() => { setModelsListOpen(false); setControlsOpen(true); }} onHotkeys={() => { setModelsListOpen(false); setHotkeysOpen(true); }} />
       <main className="main-area rooms-main">
         <ErrorBanner error={error} limits={limits} onDismiss={dismissError} />
         <RecognitionCard label="Распознавание речи" stage={state.recognition?.stage} view={state.recognition && cardView(state.recognition, state.turbo)} onPress={pressCard}>

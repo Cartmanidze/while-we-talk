@@ -26,6 +26,8 @@ mod graphics_card;
 mod turbo_files;
 mod turbo_install;
 mod turbo;
+mod release;
+mod update;
 mod chats;
 
 use crate::core::*;
@@ -69,6 +71,12 @@ struct Backend {
     downloads: model_download::DownloadGate,
     turbo: turbo::Turbo,
     turbo_downloads: model_download::DownloadGate,
+    updates: update::Updates,
+    /// The window was closed by its cross or by the button of the update, and the room is saved. When Windows shuts down, the
+    /// app ends without it.
+    closed_by_person: AtomicBool,
+    /// The installer of the update opens the app again.
+    reopens: AtomicBool,
     audio_init_threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
     settings_file: PathBuf,
     /// Where the connections by a key lie, and the keys.
@@ -90,8 +98,9 @@ struct Backend {
 impl Backend {
     fn snapshot(&self) -> AppState {
         let mut state = self.view.lock().unwrap().clone();
-        // Both follow from the rest of the state, so they are worked out for each snapshot.
+        // These follow from the rest of the state, so they are worked out for each snapshot.
         state.turbo = self.turbo.view(&state);
+        state.update = self.updates.view();
         show_chat_rooms(&mut state);
         state
     }
@@ -619,9 +628,32 @@ impl Backend {
         self.view.lock().unwrap().warn_listening(message);
         self.emit(app);
     }
+    /// A talk or an answer goes on: the app must not close by itself.
+    fn occupied(&self) -> bool { let view = self.view.lock().unwrap(); view.listening || view.busy }
+    /// "Перезапустить и обновить": the window closes as by its cross, and the installer opens the app again.
+    fn restart_to_update(self: &Arc<Self>, app: &tauri::AppHandle) {
+        let (this, app) = (self.clone(), app.clone());
+        tauri::async_runtime::spawn_blocking(move || {
+            // Its file is read before the window closes: without it the app would be gone, and nothing would open it again.
+            if this.updates.whole_installer().is_none() { return this.emit(&app); }
+            let Some(window) = app.get_webview_window("main").filter(|_| !this.occupied()) else { return; };
+            this.reopens.store(true, Ordering::Release);
+            let _ = window.close();
+        });
+    }
+    /// The last thing the app does: everything is saved, and Whisper is gone.
+    #[cfg(windows)]
+    fn install_update(&self) {
+        let waits = || !self.closed_by_person.load(Ordering::Acquire) || update::windows_ends();
+        let Some(installer) = self.updates.installer(waits) else { return; };
+        let started = std::env::current_exe().and_then(|program| update::installation(&installer, &program, self.reopens.load(Ordering::Acquire)).spawn());
+        let outcome = started.map_or_else(|error| error.to_string(), |_| "да".into());
+        journal::write(journal::Part::App, "установка обновления", &[("началась", outcome)]);
+    }
     fn shutdown(&self) {
         self.closing.store(true, Ordering::Release);
         self.save_answer_place();
+        self.updates.stop();
         self.downloads.cancel();
         self.turbo_downloads.cancel();
         self.audio_generation.fetch_add(1, Ordering::AcqRel);
@@ -639,7 +671,7 @@ impl Backend {
 /// A download as the app does it, into this folder.
 fn download(folder: PathBuf, model: model_download::Model) -> model_download::Download {
     model_download::Download { folder, model, client: Box::new(system_network::client), free_space: system_network::free_space,
-        timing: model_download::Timing::default(), also: 0 }
+        timing: model_download::Timing::default(), also: 0, part: journal::Part::Whisper, what: "модель" }
 }
 
 /// The worker of `Backend` for `listening::Decoder`.
@@ -2752,6 +2784,41 @@ async fn turbo_action(action: turbo::Action, app: tauri::AppHandle, backend: Sta
     Ok(())
 }
 
+/// A button of the update, beside the rooms or in the settings.
+#[tauri::command]
+async fn update_action(action: update::Action, app: tauri::AppHandle, backend: State<'_, Arc<Backend>>) -> Result<(), String> {
+    let this = backend.inner().clone();
+    if this.closes() { return Ok(()); }
+    match this.updates.press(action, this.occupied()) {
+        update::Next::Nothing => {}
+        update::Next::Check => {
+            let (this, app) = (this.clone(), app.clone());
+            tauri::async_runtime::spawn(async move { this.updates.check(true, system_network::client()).await; this.emit(&app); });
+        }
+        update::Next::Download(cancel) => {
+            let (this, app) = (this.clone(), app.clone());
+            tauri::async_runtime::spawn(async move { this.updates.download(cancel, download, || this.emit(&app)).await; });
+        }
+        update::Next::Restart => this.restart_to_update(&app),
+        update::Next::Open(page) => app.opener().open_url(page, None::<&str>).map_err(|_| "Не удалось открыть страницу выпуска".to_string())?,
+    }
+    this.emit(&app);
+    Ok(())
+}
+
+/// Asks GitHub for a newer version, first when the app has started and has settled down.
+fn spawn_update_checks(this: Arc<Backend>, app: tauri::AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        this.updates.clean().await;
+        let mut pause = Duration::from_secs(5);
+        loop {
+            tokio::time::sleep(pause).await;
+            pause = this.updates.check(false, system_network::client()).await;
+            this.emit(&app);
+        }
+    });
+}
+
 /// The libraries of NVIDIA come with Turbo, from NVIDIA itself: this is what it asks for them.
 #[tauri::command]
 fn open_nvidia_license(app: tauri::AppHandle) -> Result<(), String> {
@@ -3121,6 +3188,16 @@ fn save_before_close(session: &mut RoomSession, closing: &AtomicBool) -> Result<
 }
 
 pub fn run() {
+    let context = tauri::generate_context!();
+    // Before anything is open: the installer of an update may be changing the files of the app right now.
+    #[cfg(windows)] {
+        let own = |place: &str| std::env::var_os(place).map(|data| Path::new(&data).join(&context.config().identifier));
+        if std::env::current_exe().ok().zip(own("LOCALAPPDATA")).and_then(|(program, data)| update::folder_for(&program, &data))
+            .is_some_and(|folder| update::installer_opens_the_app(&release::Site::github(), &folder)) {
+            if let Some(data) = own("APPDATA") { journal::init(data.join("logs")); }
+            return journal::write(journal::Part::App, "обновление ещё ставится, приложение откроет установщик", &[]);
+        }
+    }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .on_window_event(|window, event| {
@@ -3149,7 +3226,10 @@ pub fn run() {
             if let Err(error) = result {
                 api.prevent_close();
                 backend.close_requested.store(false, Ordering::Release);
+                backend.reopens.store(false, Ordering::Release);
                 backend.fail(window.app_handle(), format!("{error}. Окно оставлено открытым, чтобы сохранить текст. Используй восстановление комнаты или экспорт Markdown."));
+            } else {
+                backend.closed_by_person.store(true, Ordering::Release);
             }
         })
         .invoke_handler(tauri::generate_handler![get_state, dismiss_error, start_listening, stop_listening, refresh_devices,
@@ -3160,7 +3240,7 @@ pub fn run() {
             set_answer_out, set_lone_keys, show_models,
             set_room_language, set_room_translation, set_room_prep, list_chats, link_chat, unlink_chat, continue_translation, translate_missed, select_translation_model, choose_translator,
             open_journal_folder, retry_recognition, install_recognition, cancel_recognition_install,
-            turbo_action, open_nvidia_license, api_connections::api_services, api_connections::look_up_api, api_connections::connect_api,
+            update_action, turbo_action, open_nvidia_license, api_connections::api_services, api_connections::look_up_api, api_connections::connect_api,
             api_connections::cancel_api_check, api_connections::disconnect_api, api_connections::open_api_page])
         .setup(|app| {
             let workspace = workspace_path();
@@ -3212,6 +3292,9 @@ pub fn run() {
             let room_store = rooms::RoomStore::open(config_dir.join("rooms"))?;
             // Only here: a second copy of the app has stopped above, so it never spends the key of this login.
             clients.open_login();
+            let data = recognition::plain(app.path().app_local_data_dir()?);
+            let updates = update::Updates::open(env!("CARGO_PKG_VERSION").parse()?, release::Site::github(),
+                std::env::current_exe().ok().and_then(|program| update::folder_for(&program, &data)), system_network::free_space);
             let mut initial_view = AppState::new(settings);
             // The clients know these from the disk: ChatGPT its login, a connection its key and its models.
             for provider in initial_view.settings.services().into_iter().filter(|provider| matches!(provider, ProviderId::Chatgpt | ProviderId::Api(_))) {
@@ -3235,6 +3318,7 @@ pub fn run() {
                 closing: Arc::new(AtomicBool::new(false)), close_requested: AtomicBool::new(false), menu_requests: AtomicU64::new(0), audio_generation: AtomicU64::new(0),
                 starts: recognition::StartGate::default(), downloads: model_download::DownloadGate::default(), turbo,
                 turbo_downloads: model_download::DownloadGate::default(), audio_init_threads: Mutex::new(Vec::new()),
+                updates, closed_by_person: AtomicBool::new(false), reopens: AtomicBool::new(false),
                 settings_file, connections, settings_lock: Mutex::new(()), answer_moves: tokio::sync::Mutex::new(()), answer_place_waits: AtomicBool::new(false),
                 #[cfg(windows)]
                 lone_keys: Mutex::default(),
@@ -3264,6 +3348,7 @@ pub fn run() {
             backend.prepare_audio(app.handle().clone());
             spawn_translation(backend.clone(), app.handle().clone());
             spawn_compaction(backend.clone(), app.handle().clone());
+            spawn_update_checks(backend.clone(), app.handle().clone());
             #[cfg(windows)]
             {
                 // Headphones connected later appear in the settings without a restart.
@@ -3307,13 +3392,16 @@ pub fn run() {
             for provider in services { spawn_checks(backend.clone(), app.handle().clone(), provider); }
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("Не удалось запустить While We Talk");
     app.run(|app, event| {
         if let tauri::RunEvent::Exit = event {
             journal::write(journal::Part::App, "закрытие", &[]);
             if let Some(shortcuts) = app.try_state::<tauri_plugin_global_shortcut::GlobalShortcut<tauri::Wry>>() { let _ = shortcuts.unregister_all(); }
-            app.state::<Arc<Backend>>().shutdown();
+            let backend = app.state::<Arc<Backend>>();
+            backend.shutdown();
+            #[cfg(windows)]
+            backend.install_update();
         }
     });
 }
